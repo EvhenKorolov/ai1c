@@ -1,0 +1,112 @@
+//! Настройки: %APPDATA%\ai1c\config.toml
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DockMode {
+    /// Конфигуратор сужается, панель занимает освободившееся место.
+    Beside,
+    /// Панель лежит поверх правой части рабочей области конфигуратора.
+    Inside,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    /// Модель на этом компьютере, код никуда не отправляется.
+    Local,
+    /// Claude API через интернет.
+    Claude,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub backend: Backend,
+    /// Файлы моделей в папке models рядом с программой.
+    pub local_chat: String,
+    pub local_completion: String,
+    /// Считать на видеокарте или встроенном видеоядре (Vulkan).
+    pub gpu: bool,
+    pub chat_model: String,
+    pub completion_model: String,
+    pub panel_width: i32,
+    pub dock: DockMode,
+    pub theme: Theme,
+    /// Проверять код ответов и возвращать ошибки модели.
+    pub check: bool,
+    /// Папка с выгрузкой конфигурации в файлы (для поиска по проекту).
+    pub project_dir: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            backend: Backend::Local,
+            local_chat: "qwen2.5-coder-7b-instruct-q4_k_m.gguf".into(),
+            local_completion: "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf".into(),
+            gpu: true,
+            chat_model: "claude-opus-5-6".into(),
+            completion_model: "claude-opus-5-6".into(),
+            panel_width: 440,
+            dock: DockMode::Beside,
+            theme: Theme::System,
+            check: true,
+            project_dir: String::new(),
+        }
+    }
+}
+
+impl Config {
+    pub fn path() -> PathBuf {
+        let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| ".".into());
+        base.join("ai1c").join("config.toml")
+    }
+
+    /// Второе значение: предупреждение, если файл есть, но прочитать его не удалось.
+    pub fn load() -> (Self, Option<String>) {
+        match std::fs::read_to_string(Self::path()) {
+            Ok(text) => match toml::from_str::<Config>(&text) {
+                Ok(mut c) => {
+                    c.panel_width = c.panel_width.clamp(300, 1200);
+                    (c, None)
+                }
+                Err(e) => (Self::default(), Some(format!("Ошибка в config.toml, взяты настройки по умолчанию: {e}"))),
+            },
+            Err(_) => (Self::default(), None),
+        }
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = Self::path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(path, text).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn roundtrip_and_partial() {
+        let c = Config::default();
+        assert_eq!(toml::from_str::<Config>(&toml::to_string(&c).unwrap()).unwrap(), c);
+        let p: Config = toml::from_str("dock = \"inside\"").unwrap();
+        assert_eq!(p.dock, DockMode::Inside);
+        assert_eq!(p.panel_width, 440);
+        // Настройки прежней версии: движок по умолчанию локальный.
+        assert_eq!(p.backend, Backend::Local);
+    }
+}

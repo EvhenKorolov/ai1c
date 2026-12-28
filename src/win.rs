@@ -1,0 +1,349 @@
+//! Поиск окна конфигуратора и стыковка панели к нему.
+//!
+//! Панель намеренно НЕ делается дочерним или подчинённым окном 1С: такая связь
+//! между процессами объединяет очереди ввода, и зависание панели подвесило бы
+//! конфигуратор. Вместо этого отдельный поток следит за рамкой конфигуратора.
+use crate::config::DockMode;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering::SeqCst};
+use std::time::Duration;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BOOL, PWSTR};
+
+/// HWND не Send, поэтому между потоками передаём число.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Win(pub isize);
+
+impl Win {
+    pub fn h(self) -> HWND {
+        HWND(self.0 as *mut _)
+    }
+    pub fn of(h: HWND) -> Self {
+        Self(h.0 as isize)
+    }
+    pub fn some(self) -> Option<Self> {
+        (self.0 != 0).then_some(self)
+    }
+    pub fn alive(self) -> bool {
+        self.0 != 0 && unsafe { IsWindow(Some(self.h())) }.as_bool()
+    }
+    pub fn rect(self) -> RECT {
+        let mut r = RECT::default();
+        let _ = unsafe { GetWindowRect(self.h(), &mut r) };
+        r
+    }
+    pub fn thread_pid(self) -> (u32, u32) {
+        let mut pid = 0;
+        let tid = unsafe { GetWindowThreadProcessId(self.h(), Some(&mut pid)) };
+        (tid, pid)
+    }
+    pub fn title(self) -> String {
+        let mut b = [0u16; 512];
+        // Не GetWindowTextW: та шлёт сообщение окнам своего процесса и может повиснуть.
+        let n = unsafe { InternalGetWindowText(self.h(), &mut b) };
+        String::from_utf16_lossy(&b[..n.max(0) as usize])
+    }
+    pub fn class(self) -> String {
+        let mut b = [0u16; 128];
+        let n = unsafe { GetClassNameW(self.h(), &mut b) };
+        String::from_utf16_lossy(&b[..n.max(0) as usize])
+    }
+}
+
+pub fn foreground() -> Win {
+    Win::of(unsafe { GetForegroundWindow() })
+}
+
+pub fn is_configurator_title(title: &str) -> bool {
+    ["Конфигуратор", "Конфігуратор", "Designer", "Configurator"].iter().any(|p| title.starts_with(p))
+}
+
+/// Если задан (`--pid`), помощник работает только с этим процессом 1С.
+pub static ONLY_PID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+pub fn is_configurator(w: Win) -> bool {
+    ONLY_PID.get().is_none_or(|p| w.thread_pid().1 == *p) && w.class() == "V8TopLevelFrame" && is_configurator_title(&w.title())
+}
+
+/// Окна конфигуратора в порядке Z (верхнее первым).
+pub fn find_configurators() -> Vec<Win> {
+    unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
+        let list = unsafe { &mut *(l.0 as *mut Vec<Win>) };
+        let w = Win::of(h);
+        if unsafe { IsWindowVisible(h) }.as_bool() && is_configurator(w) {
+            list.push(w);
+        }
+        true.into()
+    }
+    let mut v: Vec<Win> = Vec::new();
+    let _ = unsafe { EnumWindows(Some(cb), LPARAM(&mut v as *mut _ as isize)) };
+    v
+}
+
+/// Окно нашего процесса с заданным заголовком.
+pub fn own_window(title: &str) -> Option<Win> {
+    unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
+        let list = unsafe { &mut *(l.0 as *mut Vec<Win>) };
+        let w = Win::of(h);
+        if w.thread_pid().1 == std::process::id() {
+            list.push(w);
+        }
+        true.into()
+    }
+    let mut v: Vec<Win> = Vec::new();
+    let _ = unsafe { EnumWindows(Some(cb), LPARAM(&mut v as *mut _ as isize)) };
+    v.into_iter().find(|w| w.title() == title)
+}
+
+/// Версия платформы берётся из пути: ...\1cv8\8.3.16.1502\bin\1cv8.exe
+pub fn platform_version(w: Win) -> Option<String> {
+    let (_, pid) = w.thread_pid();
+    let mut buf = [0u16; 1024];
+    let mut n = buf.len() as u32;
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let r = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n);
+        let _ = CloseHandle(p);
+        r.ok()?;
+    }
+    version_from_path(&String::from_utf16_lossy(&buf[..n as usize]))
+}
+
+fn version_from_path(path: &str) -> Option<String> {
+    path.split(['\\', '/'])
+        .find(|s| s.split('.').count() == 4 && s.split('.').all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())))
+        .map(str::to_owned)
+}
+
+pub fn work_area(w: Win) -> RECT {
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let _ = unsafe { GetMonitorInfoW(MonitorFromWindow(w.h(), MONITOR_DEFAULTTONEAREST), &mut mi) };
+    mi.rcWork
+}
+
+/// Прямоугольник панели. `host` - видимая рамка конфигуратора.
+pub fn panel_rect(host: RECT, work: RECT, width: i32, mode: DockMode, scale: f32) -> RECT {
+    match mode {
+        DockMode::Beside => {
+            // Если справа нет места, панель прижимается к краю экрана.
+            let left = host.right.min(work.right - width);
+            RECT { left, top: host.top, right: left + width, bottom: host.bottom }
+        }
+        DockMode::Inside => {
+            // Заголовок, меню и строка состояния конфигуратора остаются открыты.
+            let top = host.top + (84.0 * scale) as i32;
+            let bottom = host.bottom - (28.0 * scale) as i32;
+            let right = host.right - (4.0 * scale) as i32;
+            RECT { left: (right - width).max(host.left), top, right, bottom: bottom.max(top + 200) }
+        }
+    }
+}
+
+fn is_above(panel: Win, host: Win) -> bool {
+    let mut w = host.h();
+    for _ in 0..1000 {
+        match unsafe { GetWindow(w, GW_HWNDPREV) } {
+            Ok(p) if p == panel.h() => return true,
+            Ok(p) => w = p,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Насколько видимая рамка уже полной: у окон Windows есть невидимые поля.
+fn frame_inset(w: Win) -> i32 {
+    let mut p = POINT::default();
+    let _ = unsafe { ClientToScreen(w.h(), &mut p) };
+    (p.x - w.rect().left).clamp(0, 16)
+}
+
+#[derive(Default)]
+pub struct Dock {
+    pub panel: AtomicIsize,
+    pub host: AtomicIsize,
+    pub width: AtomicI32,
+    pub inside: AtomicBool,
+    pub stop: AtomicBool,
+    /// Конфигуратор, чьи размеры изменены нами, и его исходное положение.
+    saved: std::sync::Mutex<Option<(Win, WINDOWPLACEMENT)>>,
+}
+
+impl Dock {
+    pub fn host(&self) -> Option<Win> {
+        Win(self.host.load(SeqCst)).some().filter(|w| w.alive())
+    }
+    pub fn panel(&self) -> Win {
+        Win(self.panel.load(SeqCst))
+    }
+    pub fn mode(&self) -> DockMode {
+        if self.inside.load(SeqCst) { DockMode::Inside } else { DockMode::Beside }
+    }
+
+    /// Вернуть конфигуратору размеры, которые были до стыковки.
+    fn restore_host(&self) {
+        if let Some((w, p)) = self.saved.lock().unwrap().take()
+            && w.alive()
+        {
+            let _ = unsafe { SetWindowPlacement(w.h(), &p) };
+        }
+    }
+
+    fn make_room(&self, host: Win, width: i32) {
+        let work = work_area(host);
+        let inset = frame_inset(host);
+        let r = host.rect();
+        let ours = self.saved.lock().unwrap().as_ref().is_some_and(|(w, _)| *w == host);
+        if !ours && r.right - inset <= work.right - width {
+            return;
+        }
+        {
+            let mut saved = self.saved.lock().unwrap();
+            if saved.as_ref().is_none_or(|(w, _)| *w != host) {
+                let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+                if unsafe { GetWindowPlacement(host.h(), &mut p) }.is_ok() {
+                    *saved = Some((host, p));
+                }
+            }
+        }
+        unsafe {
+            let (left, top, bottom) = if IsZoomed(host.h()).as_bool() {
+                let _ = ShowWindow(host.h(), SW_SHOWNOACTIVATE);
+                (work.left - inset, work.top, work.bottom + inset)
+            } else {
+                (r.left, r.top, r.bottom)
+            };
+            let right = work.right - width + inset;
+            let left = left.min(right - 640);
+            let _ = SetWindowPos(host.h(), None, left, top, right - left, bottom - top, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+
+    /// Поток слежения. `changed` вызывается при смене конфигуратора.
+    pub fn run(&self, changed: impl Fn(Option<Win>)) {
+        let mut last_fg = Win::default();
+        let mut last: Option<(RECT, RECT)> = None;
+        let mut room_for: Option<(Win, i32, bool)> = None;
+        let mut tick = 0u32;
+        while !self.stop.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(15));
+            tick = tick.wrapping_add(1);
+            let panel = self.panel();
+            if !panel.alive() {
+                continue;
+            }
+            let fg = foreground();
+            let mut host = self.host();
+            // Прикрепляемся к тому конфигуратору, с которым работает человек.
+            let candidate = if fg != last_fg && is_configurator(fg) {
+                Some(fg)
+            } else if host.is_none() && tick % 20 == 0 {
+                find_configurators().first().copied()
+            } else {
+                None
+            };
+            if let Some(c) = candidate
+                && host != Some(c)
+            {
+                self.restore_host();
+                self.host.store(c.0, SeqCst);
+                host = Some(c);
+                room_for = None;
+                last = None;
+                changed(host);
+            }
+            let Some(h) = host else {
+                if self.host.swap(0, SeqCst) != 0 {
+                    changed(None);
+                }
+                last_fg = fg;
+                continue;
+            };
+            unsafe {
+                if IsIconic(h.h()).as_bool() {
+                    if IsWindowVisible(panel.h()).as_bool() {
+                        let _ = ShowWindow(panel.h(), SW_HIDE);
+                    }
+                    last = None;
+                    last_fg = fg;
+                    continue;
+                }
+                let width = self.width.load(SeqCst);
+                let inside = self.inside.load(SeqCst);
+                let zoomed = IsZoomed(h.h()).as_bool();
+                let key = (h, width, inside);
+                if inside {
+                    if room_for != Some(key) {
+                        self.restore_host();
+                        room_for = Some(key);
+                    }
+                } else if room_for != Some(key) || zoomed {
+                    self.make_room(h, width);
+                    room_for = Some(key);
+                }
+                let inset = frame_inset(h);
+                let mut r = h.rect();
+                r.left += inset;
+                r.right -= inset;
+                r.bottom -= inset;
+                let scale = windows::Win32::UI::HiDpi::GetDpiForWindow(h.h()) as f32 / 96.0;
+                let want = panel_rect(r, work_area(h), width, self.mode(), scale);
+                if !IsWindowVisible(panel.h()).as_bool() {
+                    let _ = ShowWindow(panel.h(), SW_SHOWNOACTIVATE);
+                    last = None;
+                }
+                // Панель всегда держится над конфигуратором. Порядок окон проверяем
+                // каждый раз: Windows меняет его позже, чем активное окно.
+                let raise = !is_above(panel, h);
+                if raise || last != Some((r, want)) {
+                    let above = GetWindow(h.h(), GW_HWNDPREV).ok().filter(|a| *a != panel.h());
+                    let flags = SWP_NOACTIVATE | if raise { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOZORDER };
+                    let _ = SetWindowPos(
+                        panel.h(),
+                        Some(above.unwrap_or(HWND_TOP)),
+                        want.left,
+                        want.top,
+                        want.right - want.left,
+                        want.bottom - want.top,
+                        flags,
+                    );
+                    last = Some((r, want));
+                }
+            }
+            last_fg = fg;
+        }
+        // Восстанавливает сам поток, иначе его последний проход сузил бы окно снова.
+        self.restore_host();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT { left, top, right, bottom }
+    }
+    #[test]
+    fn version() {
+        assert_eq!(version_from_path(r"C:\Program Files\1cv8\8.3.16.1502\bin\1cv8.exe").as_deref(), Some("8.3.16.1502"));
+        assert_eq!(version_from_path(r"C:\x\1cv8.exe"), None);
+    }
+    #[test]
+    fn beside_glues_and_clamps() {
+        let work = r(0, 0, 1920, 1040);
+        assert_eq!(panel_rect(r(0, 0, 1000, 900), work, 440, DockMode::Beside, 1.0), r(1000, 0, 1440, 900));
+        assert_eq!(panel_rect(r(0, 0, 1920, 1040), work, 440, DockMode::Beside, 1.0), r(1480, 0, 1920, 1040));
+    }
+    #[test]
+    fn inside_stays_in_host() {
+        let p = panel_rect(r(0, 0, 1920, 1040), r(0, 0, 1920, 1040), 440, DockMode::Inside, 1.0);
+        assert!(p.left >= 0 && p.right <= 1920 && p.top > 0 && p.bottom < 1040);
+    }
+    #[test]
+    fn titles() {
+        assert!(is_configurator_title("Конфигуратор - ERP"));
+        assert!(!is_configurator_title("1С:Предприятие"));
+    }
+}
