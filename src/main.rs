@@ -28,6 +28,7 @@ mod query;
 mod recall;
 mod refine;
 mod samples;
+mod screens;
 mod settings;
 mod skd;
 mod spec;

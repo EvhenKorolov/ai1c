@@ -40,6 +40,8 @@ pub enum From {
     View { v: crate::config::View },
     Compact { on: bool },
     Pin { on: bool },
+    /// Поменять экраны конфигуратора и помощника местами.
+    Swap,
     /// Обновить список открытых конфигураторов.
     Hosts,
     Host { id: isize },

@@ -170,7 +170,7 @@ enum Msg {
 }
 
 pub struct Shared {
-    dock: Arc<Dock>,
+    pub dock: Arc<Dock>,
     rt: Runtime,
     tx: Sender<Ev>,
     ctx: egui::Context,
@@ -727,6 +727,7 @@ impl App {
                 Ev::Host(h) => {
                     self.host_title = h.map(|w| w.title());
                     self.version = h.and_then(win::platform_version);
+                    self.compact &= !self.sh.dock.split();
                     self.lay_out();
                     if h.is_some() {
                         if let Some(p) = self.page.as_ref().filter(|p| p.ready) {
@@ -1240,6 +1241,10 @@ impl App {
                 let why = if missing { "Модели для чата нет. Для этого компьютера подойдёт" } else if heavy { "Выбранной модели не хватит памяти. Подойдёт" } else { "Этот компьютер справится с моделью сильнее:" };
                 return Some(("model", format!("{why} {}{size}", best.name), if have { "Выбрать" } else { "Скачать" }));
             }
+        }
+        let own = win::ONLY_PID.get().is_none();
+        if own && !c.screens_asked && c.dock != DockMode::Screens && self.host_title.is_some() && self.sh.dock.count.load(SeqCst) > 1 {
+            return Some(("screens", "Подключено несколько экранов. Развернуть конфигуратор на одном, а помощника на другом?".into(), "Разнести"));
         }
         (!c.auto_asked && win::ONLY_PID.get().is_none() && !crate::start::registered()).then(|| ("auto", "Открывать помощника вместе с конфигуратором 1С?".into(), "Включить"))
     }
@@ -1887,7 +1892,7 @@ impl App {
 
     /// Кромки окна меняют его размер: у прижатой панели левая, у свободного окна все.
     fn edges(&mut self, ui: &mut egui::Ui) {
-        if self.compact {
+        if self.compact || self.sh.dock.split() {
             return;
         }
         let r = ui.max_rect();

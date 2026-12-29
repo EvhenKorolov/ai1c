@@ -52,9 +52,10 @@ function drawTop() {
   const clear = tool('trash', 'Очистить чат', () => send({ type: 'clear' }));
   clear.disabled = S.running || !M.length;
   $('tools').replaceChildren(
-    tool(S.free ? 'pin' : 'dock', S.free ? 'Прижать к конфигуратору' : 'Прижато к конфигуратору. Нажмите, чтобы открепить окно', () => send({ type: 'pin', on: S.free }), !S.free),
-    tool('compact', 'Свернуть в полоску', () => send({ type: 'compact', on: true })), clear,
-    S.loose && tool('minimize', 'Свернуть', () => send({ type: 'minimize' })) || '',
+    S.screens && tool('swap', 'Поменять экраны конфигуратора и помощника местами', () => send({ type: 'swap' })) || '',
+    tool(S.free ? 'pin' : 'dock', S.free ? 'Прижать к конфигуратору' : S.screens ? 'Помощник занимает отдельный экран. Нажмите, чтобы сделать обычным окном' : 'Прижато к конфигуратору. Нажмите, чтобы открепить окно', () => send({ type: 'pin', on: S.free }), !S.free),
+    !S.screens && tool('compact', 'Свернуть в полоску', () => send({ type: 'compact', on: true })) || '', clear,
+    (S.loose || S.screens) && tool('minimize', 'Свернуть', () => send({ type: 'minimize' })) || '',
     tool(S.dark ? 'sun' : 'moon', S.dark ? 'Светлая тема' : 'Тёмная тема', () => send({ type: 'theme' })),
     tool('gear', 'Настройки', () => send({ type: 'settings' })), tool('close', 'Закрыть помощника', () => send({ type: 'close' })));
   const n = $('notice');

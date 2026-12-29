@@ -4,6 +4,7 @@
 //! между процессами объединяет очереди ввода, и зависание панели подвесило бы
 //! конфигуратор. Вместо этого отдельный поток следит за рамкой конфигуратора.
 use crate::config::DockMode;
+use crate::screens::{self, Screen};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, Ordering::SeqCst};
 use std::time::Duration;
 use windows::Win32::Foundation::*;
@@ -248,7 +249,7 @@ pub fn fit_width(work: RECT, width: i32, mode: DockMode) -> i32 {
 /// Прямоугольник панели. `host` - видимая рамка конфигуратора.
 pub fn panel_rect(host: RECT, work: RECT, width: i32, mode: DockMode, scale: f32) -> RECT {
     match mode {
-        DockMode::Beside => {
+        DockMode::Beside | DockMode::Screens => {
             // Если справа нет места, панель прижимается к краю экрана.
             let left = host.right.min(work.right - width);
             RECT { left, top: host.top, right: left + width, bottom: host.bottom }
@@ -342,6 +343,28 @@ pub struct Dock {
     pub stop: AtomicBool,
     /// Конфигуратор, чьи размеры изменены нами, и его исходное положение.
     saved: std::sync::Mutex<Option<(Win, WINDOWPLACEMENT)>>,
+    /// Окна сейчас стоят на разных экранах.
+    pub split: AtomicBool,
+    /// Сколько экранов подключено.
+    pub count: AtomicI32,
+    /// Выбранные экраны конфигуратора и помощника.
+    pub names: std::sync::Mutex<(String, String)>,
+    /// Экраны, на которых окна стоят на самом деле.
+    pub now: std::sync::Mutex<(String, String)>,
+    /// Поставить конфигуратор на его экран ещё раз.
+    pub again: AtomicBool,
+}
+
+/// Что поток стыковки помнит о режиме двух экранов.
+#[derive(Default)]
+struct Stand {
+    screens: Vec<Screen>,
+    /// При каком выборе и каких экранах расставлены конфигураторы.
+    key: ((String, String), Vec<String>),
+    placed: Vec<Win>,
+    /// Когда проверить, что конфигуратор развернулся: он может отменить размер, пока перерисовывается.
+    check: Option<(Win, u32)>,
+    want: Option<RECT>,
 }
 
 impl Dock {
@@ -355,6 +378,7 @@ impl Dock {
         match self.mode.load(SeqCst) {
             1 => DockMode::Inside,
             2 => DockMode::Free,
+            3 => DockMode::Screens,
             _ => DockMode::Beside,
         }
     }
@@ -363,13 +387,99 @@ impl Dock {
             DockMode::Beside => 0,
             DockMode::Inside => 1,
             DockMode::Free => 2,
+            DockMode::Screens => 3,
         };
         self.mode.store(n, SeqCst);
     }
 
     /// Окно двигает человек: отдельный режим или конфигуратора ещё нет.
     pub fn loose(&self) -> bool {
-        self.mode() == DockMode::Free || self.host().is_none()
+        !self.split() && (self.mode() == DockMode::Free || self.host().is_none())
+    }
+
+    pub fn split(&self) -> bool {
+        self.split.load(SeqCst)
+    }
+
+    /// Показать панель поверх окон её экрана, не отбирая ввод. `front`: с чем работал человек.
+    fn lift(&self, front: Win) {
+        let panel = self.panel();
+        unsafe {
+            if IsIconic(panel.h()).as_bool() {
+                let _ = ShowWindow(panel.h(), SW_SHOWNOACTIVATE);
+            }
+            // Окно настроек остаётся над панелью, даже если они оказались на одном экране.
+            let ours = (front != panel && front.alive() && front.thread_pid().1 == std::process::id()).then(|| front.h());
+            if let Some(f) = ours {
+                let _ = SetWindowPos(f, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            let above = ours.or_else(|| self.host().and_then(|h| GetWindow(h.h(), GW_HWNDPREV).ok())).filter(|a| *a != panel.h());
+            let _ = SetWindowPos(panel.h(), Some(above.unwrap_or(HWND_TOP)), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
+    /// Расставить окна по экранам. Ложь: режим выключен или экран один.
+    fn stand(&self, s: &mut Stand, panel: Win, host: Option<Win>, tick: u32) -> bool {
+        let on = self.mode() == DockMode::Screens;
+        if s.screens.is_empty() || tick % if on { 20 } else { 130 } == 0 {
+            s.screens = screens::list();
+            self.count.store(s.screens.len() as i32, SeqCst);
+        }
+        if !on || s.screens.len() < 2 {
+            *s = Stand { screens: std::mem::take(&mut s.screens), ..Default::default() };
+            return false;
+        }
+        // Человек тащит окно или выделяет текст: ждём, пока отпустит кнопку.
+        if unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(1) } < 0 {
+            return true;
+        }
+        let front = foreground();
+        // Размеры прежнего режима возвращаем до переноса.
+        self.restore_host();
+        let key = (self.names.lock().unwrap().clone(), s.screens.iter().map(|x| x.name.clone()).collect());
+        if self.again.swap(false, SeqCst) || s.key != key {
+            s.key = key;
+            s.placed.clear();
+        }
+        s.placed.retain(|w| w.alive());
+        let open = host.filter(|h| !unsafe { IsIconic(h.h()) }.as_bool());
+        let fresh = open.is_none_or(|h| !s.placed.contains(&h));
+        let at = open.and_then(|h| screens::at(&s.screens, h));
+        // Свёрнутый конфигуратор своего экрана не меняет, помощник остаётся на месте.
+        if host.is_some() && open.is_none() && s.want.is_some() {
+            return true;
+        }
+        let Some((h, p)) = screens::split(&s.screens, &s.key.0, at, fresh) else { return false };
+        if let Some(w) = open.filter(|_| fresh) {
+            screens::maximize(w, at == Some(h), &s.screens[h]);
+            s.placed.push(w);
+            s.check = Some((w, tick.wrapping_add(20)));
+        } else if let Some((w, _)) = s.check.filter(|c| tick >= c.1) {
+            s.check = None;
+            if open == Some(w) {
+                screens::maximize(w, at == Some(h), &s.screens[h]);
+            }
+        }
+        *self.now.lock().unwrap() = (s.screens[h].name.clone(), s.screens[p].name.clone());
+        let r = s.screens[p].work;
+        unsafe {
+            if !IsWindowVisible(panel.h()).as_bool() {
+                let _ = ShowWindow(panel.h(), SW_SHOWNOACTIVATE);
+            }
+            if IsIconic(panel.h()).as_bool() {
+                return true;
+            }
+            let moved = s.want != Some(r);
+            // На экране с другим масштабом окно само меняет размер после переноса.
+            if moved || tick % 10 == 0 && panel.rect() != r {
+                let _ = SetWindowPos(panel.h(), None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                s.want = Some(r);
+            }
+            if moved {
+                self.lift(front);
+            }
+        }
+        true
     }
 
     /// Поставить свободное окно. `width`: прошлая ширина, None при первом показе.
@@ -429,6 +539,7 @@ impl Dock {
         let mut free_width = None;
         let mut alone: Option<i32> = None;
         let mut on_taskbar = None;
+        let mut stand = Stand::default();
         let mut tick = 0u32;
         while !self.stop.load(SeqCst) {
             std::thread::sleep(Duration::from_millis(15));
@@ -459,6 +570,30 @@ impl Dock {
                 room_for = None;
                 last = None;
                 changed(host);
+            }
+            let count = self.count.load(SeqCst);
+            let split = self.stand(&mut stand, panel, host, tick);
+            let flipped = self.split.swap(split, SeqCst) != split;
+            if flipped {
+                room_for = None;
+                last = None;
+                alone = None;
+                // Откреплённое окно остаётся там, где стояло.
+                free_width = Some(self.width.load(SeqCst));
+            }
+            if flipped || self.count.load(SeqCst) != count {
+                changed(host);
+            }
+            if split {
+                if host.is_none() && self.host.swap(0, SeqCst) != 0 {
+                    changed(None);
+                }
+                if on_taskbar != Some(true) {
+                    taskbar(panel, true);
+                    on_taskbar = Some(true);
+                }
+                last_fg = fg;
+                continue;
             }
             let Some(h) = host else {
                 if self.host.swap(0, SeqCst) != 0 {
@@ -492,7 +627,7 @@ impl Dock {
                     last_fg = fg;
                     continue;
                 }
-                let mode = self.mode();
+                let mode = if self.mode() == DockMode::Screens { DockMode::Beside } else { self.mode() };
                 if on_taskbar != Some(mode == DockMode::Free) {
                     on_taskbar = Some(mode == DockMode::Free);
                     taskbar(panel, mode == DockMode::Free);

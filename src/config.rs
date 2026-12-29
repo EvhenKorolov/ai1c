@@ -11,6 +11,8 @@ pub enum DockMode {
     Inside,
     /// Отдельное окно: человек сам ставит его, хоть на второй монитор.
     Free,
+    /// Конфигуратор на одном экране, панель на весь другой. С одним экраном панель стоит рядом.
+    Screens,
 }
 
 /// Что показывает панель.
@@ -55,6 +57,11 @@ pub struct Config {
     pub wide_width: i32,
     pub view: View,
     pub dock: DockMode,
+    /// Имена экранов конфигуратора и помощника для режима двух экранов. Пусто: конфигуратор там, где открыт.
+    pub host_screen: String,
+    pub panel_screen: String,
+    /// Предложение разнести окна по экранам уже показано.
+    pub screens_asked: bool,
     pub theme: Theme,
     /// Проверять код ответов и возвращать ошибки модели.
     pub check: bool,
@@ -96,6 +103,9 @@ impl Default for Config {
             wide_width: 1100,
             view: View::Chat,
             dock: DockMode::Beside,
+            host_screen: String::new(),
+            panel_screen: String::new(),
+            screens_asked: false,
             theme: Theme::System,
             check: true,
             update: true,
@@ -115,6 +125,14 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Разнести окна по экранам. На целом экране место есть и чату, и коду.
+    pub fn use_screens(&mut self) {
+        self.dock = DockMode::Screens;
+        if self.view == View::Chat {
+            self.view = View::Split;
+        }
+    }
+
     pub fn path() -> PathBuf {
         let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| ".".into());
         base.join("ai1c").join("config.toml")
@@ -148,6 +166,14 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn two_screens() {
+        let mut c: Config = toml::from_str("dock = \"beside\"").unwrap();
+        assert!(c.host_screen.is_empty() && !c.screens_asked);
+        c.use_screens();
+        assert_eq!((c.dock, c.view), (DockMode::Screens, View::Split));
+        assert!(toml::to_string(&c).unwrap().contains("dock = \"screens\""));
+    }
     #[test]
     fn roundtrip_and_partial() {
         let c = Config::default();

@@ -100,8 +100,9 @@ impl App {
             c.panel_width.max(least(360.0))
         };
         dock.width.store(width, SeqCst);
+        *dock.names.lock().unwrap() = (c.host_screen, c.panel_screen);
         dock.set_mode(c.dock);
-        win::round_corners(dock.panel(), c.dock == DockMode::Free || self.host_title.is_none());
+        win::round_corners(dock.panel(), !dock.split() && (c.dock == DockMode::Free || self.host_title.is_none()));
     }
 
     /// Запомнить ширину, которую выбрали мышью.
@@ -156,7 +157,7 @@ impl App {
     /// Поставить страницу в окно.
     pub(super) fn place_page(&mut self, r: egui::Rect, ctx: &egui::Context) {
         let free = self.sh.dock.loose();
-        let e = if self.compact { 1.0 } else { EDGE };
+        let e = if self.sh.dock.split() { 0.0 } else if self.compact { 1.0 } else { EDGE };
         let r = if free && !self.compact { r.shrink(e) } else { egui::Rect::from_min_max(egui::pos2(r.min.x + e, r.min.y), r.max) };
         let k = ctx.pixels_per_point();
         let px = |v: f32| (v * k).round() as i32;
@@ -237,7 +238,7 @@ impl App {
         json!({
             "type": "state",
             "dark": ctx.global_style().visuals.dark_mode,
-            "view": c.view, "compact": self.compact, "free": c.dock == DockMode::Free, "loose": c.dock == DockMode::Free || self.host_title.is_none(), "launch": c.launch,
+            "view": c.view, "compact": self.compact, "free": c.dock == DockMode::Free, "loose": !self.sh.dock.split() && (c.dock == DockMode::Free || self.host_title.is_none()), "screens": self.sh.dock.split(), "launch": c.launch,
             "bsl": bsl, "local": local, "model": look::model_name(id), "modelId": id,
             "models": if local { self.models.iter().map(|m| json!([m, look::model_name(m)])).collect::<Vec<_>>() } else { vec![] },
             "host": self.host_title.as_deref().map(short), "hostId": self.sh.dock.host().map(|h| h.0), "platform": self.version,
@@ -505,13 +506,20 @@ impl App {
             From::Clear if self.running.is_none() => self.clear(),
             From::View { v } => self.set_view(v),
             From::Compact { on } => {
-                self.compact = on;
+                // На отдельном экране полоска не нужна.
+                self.compact = on && !self.sh.dock.split();
                 self.lay_out();
             }
             From::Pin { on } => {
                 let mut c = self.sh.cfg.lock().unwrap().clone();
                 c.dock = if on { DockMode::Beside } else { DockMode::Free };
                 self.apply(&ctx, c);
+            }
+            From::Swap if self.sh.dock.split() => {
+                let mut c = self.sh.cfg.lock().unwrap().clone();
+                (c.panel_screen, c.host_screen) = self.sh.dock.now.lock().unwrap().clone();
+                self.apply(&ctx, c);
+                self.sh.dock.again.store(true, SeqCst);
             }
             From::Hosts => self.hosts = win::find_configurators(),
             From::Host { id } => {
@@ -582,12 +590,18 @@ impl App {
                     let mut c = self.sh.cfg.lock().unwrap();
                     match id.as_str() {
                         "auto" => (c.auto_asked, c.auto) = (true, yes),
+                        "screens" => c.screens_asked = true,
                         _ if !yes => c.skipped = best.map_or(String::new(), |b| b.file.into()),
                         _ => {}
                     }
                     let _ = c.save();
                 }
                 match (id.as_str(), yes, best) {
+                    ("screens", true, _) => {
+                        let mut c = self.sh.cfg.lock().unwrap().clone();
+                        c.use_screens();
+                        self.apply(&ctx, c);
+                    }
                     ("auto", true, _) => self.notice = crate::start::set_auto(true).err(),
                     ("model", true, Some(b)) => self.download(b, true),
                     _ => {}
@@ -644,7 +658,7 @@ impl App {
             From::Faster { text, line } => self.desk_faster(text, line),
             From::Repair { text, line, about } => self.desk_repair(text, line, about),
             From::Query { n, what, text, about, to } => self.query_job(n, what, text, about, to),
-            From::Detach { .. } | From::Clear | From::Model { .. } | From::Update | From::Drag => {}
+            From::Detach { .. } | From::Clear | From::Model { .. } | From::Update | From::Drag | From::Swap => {}
         }
     }
 }

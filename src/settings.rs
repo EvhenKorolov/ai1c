@@ -5,7 +5,7 @@ use crate::fetch::Step;
 use crate::hw::{self, Fit};
 use crate::look::{self, FIELD, icon, small};
 use crate::update::{self, State};
-use crate::{ai, bsl, engine, patch, project, samples, start, win};
+use crate::{ai, bsl, engine, patch, project, samples, screens, start, win};
 use eframe::egui::{self, FontId, Frame, Margin, RichText, Sense, Ui};
 use std::path::Path;
 
@@ -181,7 +181,7 @@ impl App {
                         Tab::Model => self.model_tab(ui, &mut c),
                         Tab::Start => self.start_tab(ui, &mut c),
                         Tab::Project => self.project_tab(ui, &mut c),
-                        Tab::View => view_tab(ui, &mut c),
+                        Tab::View => view_tab(ui, &mut c, &self.sh.dock),
                         Tab::Samples => self.samples_tab(ui, &mut c),
                         Tab::Edits => edits_tab(ui, &mut c),
                         Tab::Update => self.update_tab(ui, &mut c),
@@ -453,15 +453,25 @@ impl App {
     }
 }
 
-fn view_tab(ui: &mut Ui, c: &mut Config) {
+fn view_tab(ui: &mut Ui, c: &mut Config, dock: &win::Dock) {
+    let many = dock.count.load(std::sync::atomic::Ordering::SeqCst) > 1;
     look::group(ui, "", |ui| {
         look::setting(ui, "Тема", "Цвета редактора кода выбираются в самом редакторе", |ui| look::segmented(ui, &mut c.theme, &[(Theme::System, "Системная"), (Theme::Light, "Светлая"), (Theme::Dark, "Тёмная")]));
         let hint = match c.dock {
             DockMode::Beside => "Конфигуратор сужается, панель не закрывает код. При выходе размер вернётся",
             DockMode::Free => "Обычное окно: двигайте его за заголовок и меняйте размер за края, в том числе на другом мониторе",
             DockMode::Inside => "Размер конфигуратора не меняется, панель закрывает его правую часть",
+            DockMode::Screens if many => "Конфигуратор развёрнут на одном экране, помощник занимает другой. Перетащите конфигуратор, и они поменяются местами",
+            DockMode::Screens => "Сейчас подключён один экран, поэтому панель стоит рядом. Когда появится второй, окна разойдутся сами",
         };
-        look::setting(ui, "Место панели", hint, |ui| look::segmented(ui, &mut c.dock, &[(DockMode::Beside, "Рядом"), (DockMode::Inside, "Поверх"), (DockMode::Free, "Отдельно")]));
+        let was = c.dock;
+        look::setting(ui, "Место панели", hint, |ui| look::segmented(ui, &mut c.dock, &[(DockMode::Beside, "Рядом"), (DockMode::Inside, "Поверх"), (DockMode::Free, "Отдельно"), (DockMode::Screens, "2 экрана")]));
+        if c.dock == DockMode::Screens && was != c.dock {
+            c.use_screens();
+        }
+        if dock.split() && c.dock == DockMode::Screens {
+            choose_screens(ui, c, dock);
+        }
     });
     look::group(ui, "", |ui| {
         look::switch(ui, "Говорить об ошибках", "Короткая фраза, когда что-то не получилось: код с ошибкой, модель не ответила, база закрыта", &mut c.voice, true);
@@ -471,9 +481,40 @@ fn view_tab(ui: &mut Ui, c: &mut Config) {
             }
         });
     });
+    if dock.split() {
+        return;
+    }
     ui.add_space(4.0);
     let p = look::pal(ui);
     ui.label(small("Ширина меняется мышью за левый край панели. Пока конфигуратор закрыт, панель всегда стоит отдельным окном.", &p));
+}
+
+/// Какой экран кому. Показывает, где окна стоят сейчас.
+fn choose_screens(ui: &mut Ui, c: &mut Config, dock: &win::Dock) {
+    let all = screens::list();
+    let labels = screens::labels(&all);
+    let options: Vec<(usize, &str)> = labels.iter().enumerate().map(|(i, l)| (i, l.as_str())).collect();
+    let now = dock.now.lock().unwrap().clone();
+    let at = |n: &str| all.iter().position(|s| s.name == n);
+    let (Some(host), Some(panel)) = (at(&now.0), at(&now.1)) else { return };
+    let about = |i: usize| {
+        let s = &all[i];
+        let size = format!("{} × {}", s.size.0, s.size.1);
+        if s.main { format!("Основной экран Windows, {size}") } else { size }
+    };
+    let hints = (about(host), about(panel));
+    let (mut h, mut p) = (host, panel);
+    look::setting(ui, "Экран конфигуратора", &hints.0, |ui| ui.push_id("h", |ui| look::segmented(ui, &mut h, &options)));
+    look::setting(ui, "Экран помощника", &hints.1, |ui| ui.push_id("p", |ui| look::segmented(ui, &mut p, &options)));
+    if (h, p) == (host, panel) {
+        return;
+    }
+    // Занятый экран отдаём в обмен на прежний.
+    if h == p {
+        if h != host { p = host } else { h = panel }
+    }
+    (c.host_screen, c.panel_screen) = (all[h].name.clone(), all[p].name.clone());
+    dock.again.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 fn keys_tab(ui: &mut Ui, c: &mut Config) {
