@@ -30,6 +30,7 @@ mod recall;
 mod refine;
 mod rules;
 mod samples;
+mod screens;
 mod settings;
 mod skd;
 mod spec;
