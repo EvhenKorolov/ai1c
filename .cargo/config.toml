@@ -1,0 +1,3 @@
+# Без внешней библиотеки Visual C++: на чистой Windows её может не быть.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
