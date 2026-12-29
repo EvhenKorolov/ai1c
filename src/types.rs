@@ -1365,6 +1365,7 @@ impl<'a> Scope<'a> {
     pub fn slips(&self) -> Vec<(usize, usize, usize, String)> {
         const SURE: [&str; 8] = ["ТаблицаЗначений", "Массив", "Соответствие", "Запрос", "РезультатЗапроса", "СписокЗначений", "ВыборкаИзРезультатаЗапроса", "Структура"];
         let mut out = vec![];
+        let mut taken = None;
         for i in 1..self.toks.len() {
             if !self.sign(i, ".") || !self.toks.get(i + 1).is_some_and(|t| t.k == K::Word) {
                 continue;
@@ -1372,6 +1373,15 @@ impl<'a> Scope<'a> {
             let called = self.sign(i + 2, "(");
             let ty = self.chain(self.chain_start(i), i, 0).0;
             let [n] = &ty.names[..] else { continue };
+            if let Some(module) = n.strip_prefix("ОбщийМодуль.") {
+                let taken = taken.get_or_insert_with(|| self.taken());
+                if let Some(text) = called.then(|| self.lost(module, i, taken)).flatten() {
+                    let t = &self.toks[i + 1];
+                    let col = self.text[..t.at].rsplit('\n').next().unwrap_or("").encode_utf16().count();
+                    out.push((t.line, col, self.raw(i + 1).encode_utf16().count(), text));
+                }
+                continue;
+            }
             let reference = self.root.is_some() && !called && n.split('.').count() == 2 && n.split('.').next().unwrap().ends_with("Ссылка") && !n.starts_with("ТочкаМаршрута");
             // Колонки и ключи добавляют и по-другому, поэтому без вызова молчим.
             let platform = SURE.contains(&n.as_str()) && (called || matches!(n.as_str(), "Массив" | "Запрос" | "РезультатЗапроса"));
@@ -1392,6 +1402,55 @@ impl<'a> Scope<'a> {
             out.push((t.line, col, name.encode_utf16().count(), format!("У {n} нет {} {name}{hint}", if called { "метода" } else { "реквизита" })));
         }
         out
+    }
+
+    /// Имена, которые в этом тексте где-нибудь объявлены или получают значение.
+    fn taken(&self) -> std::collections::HashSet<&str> {
+        let begins = |i: usize| i > 0 && (self.sign(i - 1, ",") || self.word(i - 1, &["перем", "var", "каждого", "each", "для", "for"]));
+        (0..self.toks.len()).filter(|&i| self.toks[i].k == K::Word && !(i > 0 && self.sign(i - 1, ".")) && (self.sign(i + 1, "=") || begins(i))).map(|i| self.toks[i].low.as_str()).collect()
+    }
+
+    /// Что не так с вызовом метода общего модуля. `i`: точка перед именем метода.
+    fn lost(&self, module: &str, i: usize, taken: &std::collections::HashSet<&str>) -> Option<String> {
+        let name = self.raw(i + 1);
+        let low = &self.toks[i + 1].low;
+        if self.exports(&format!("ОбщийМодуль.{module}")).iter().any(|e| e.name.to_lowercase() == *low) {
+            return None;
+        }
+        let same = module.to_lowercase();
+        if self.toks[i - 1].low == same {
+            // Так же могут звать переменную, параметр или реквизит формы, а их тип известен не всегда.
+            let param = self.method_of(i).is_some_and(|m| m.params.iter().any(|p| p.0.to_lowercase() == same));
+            let platform = || self.help.kinds.iter().any(|k| k.members.iter().any(|m| m.method && (m.name.to_lowercase() == *low || m.en.to_lowercase() == *low)));
+            if param || taken.contains(same.as_str()) || !self.title.starts_with("Общий модуль ") && (self.help.kinds.is_empty() || platform()) {
+                return None;
+            }
+        } else if self.toks[i - 1].k == K::Word {
+            // Модуль лежит в переменной. Если её заполняют в нескольких местах, какой он сейчас, неизвестно.
+            let v = &self.toks[i - 1].low;
+            let (a, b) = self.method_of(i).map_or((0, self.toks.len()), |m| (m.from, m.to.min(self.toks.len())));
+            if (a..b).filter(|&k| self.toks[k].low == *v && self.sign(k + 1, "=") && !(k > 0 && self.sign(k - 1, "."))).count() != 1 {
+                return None;
+            }
+        }
+        // Метод уже написан в открытом коде, а выгрузка ещё старая.
+        if self.methods.iter().any(|m| m.name.to_lowercase() == *low) {
+            return None;
+        }
+        let (_, p) = self.module_of(&format!("ОбщийМодуль.{module}"))?;
+        let text = crate::project::read(&p).ok()?;
+        // В расширении лежит только то, что оно добавило к модулю.
+        if crate::project::read(&self.root?.join("CommonModules").join(format!("{module}.xml"))).is_ok_and(|x| x.contains(">Adopted<")) {
+            return None;
+        }
+        // Быстрый разбор заголовков мог споткнуться о скобки в параметрах, поэтому перед выводом разбираем модуль целиком.
+        let m = Scope::new(&text, self.help, None, "");
+        if let Some(f) = m.methods.iter().find(|f| f.name.to_lowercase() == *low) {
+            let open = m.word(f.body.wrapping_sub(1), &["экспорт", "export"]);
+            return (!open).then(|| format!("Метод {name} модуля {module} не экспортный, снаружи его не вызвать"));
+        }
+        let near = m.methods.iter().map(|f| f.name.as_str()).filter(|x| alike(&x.to_lowercase(), low)).take(2).collect::<Vec<_>>().join(", ");
+        Some(format!("В общем модуле {module} нет метода {name}{}", if near.is_empty() { String::new() } else { format!(". Похоже на: {near}") }))
     }
 
     /// Общий реквизит есть у многих объектов, в их описании его нет.
@@ -1499,6 +1558,17 @@ mod tests {
         let slips = |c: &str| { let h = small(); Scope::new(c, &h, r, "").slips().into_iter().map(|s| s.3).collect::<Vec<_>>() };
         assert_eq!(slips("Т = Справочники.Номенклатура.НайтиПоКоду(1);\nА = Т.Артикл + Т.Артикул + Т.Код;"), ["У СправочникСсылка.Номенклатура нет реквизита Артикл. Похоже на: Артикул"]);
         assert_eq!(slips("М = Новый Массив;\nМ.Вставка(1);\nМ.Добавить(1);\nХ.Любое();").len(), 1);
+        // Общие модули: нет метода, метод закрыт, метод на месте.
+        assert_eq!(slips("Курсы.Получит(1);\nкурсы.Своя();\nКурсы.получить(1);"), ["В общем модуле Курсы нет метода Получит. Похоже на: Получить", "Метод Своя модуля Курсы не экспортный, снаружи его не вызвать"]);
+        assert_eq!(slips("М = ОбщегоНазначения.ОбщийМодуль(\"Курсы\");\nМ.Нету();").len(), 1);
+        // Переменная, параметр и реквизит формы с именем модуля, свой новый метод.
+        for c in ["Курсы = Прочее();\nКурсы.Нету();", "Процедура А(Курсы)\n\tКурсы.Нету();\nКонецПроцедуры", "Перем А, Курсы;\nПроцедура Б()\n\tКурсы.Нету();\nКонецПроцедуры", "Для Каждого Курсы Из Всё Цикл\n\tКурсы.Нету();\nКонецЦикла;", "Курсы.Добавить();", "Функция Нету() Экспорт\nКонецФункции\nА = Курсы.Нету();", "Другой.Нету();", "М = ОбщегоНазначения.ОбщийМодуль(Имя);\nЕсли А Тогда\n\tМ = Курсы;\nКонецЕсли;\nМ.Нету();"] {
+            assert_eq!(slips(c), Vec::<String>::new(), "{c}");
+        }
+        std::fs::write(root.join("CommonModules/Курсы/Ext/Module.bsl"), "Функция Формат(А = \"(ЧЦ=2)\", // (так)\n\tБ) Экспорт\nКонецФункции").unwrap();
+        assert_eq!(slips("Курсы.Формат(1);\nКурсы.Формат2(1);"), ["В общем модуле Курсы нет метода Формат2. Похоже на: Формат"]);
+        std::fs::write(root.join("CommonModules/Курсы.xml"), "<CommonModule><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Курсы</Name></Properties></CommonModule>").unwrap();
+        assert!(slips("Курсы.Нету();").is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 

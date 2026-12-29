@@ -422,7 +422,8 @@ const Code = (() => {
     refresh();
   }
   function draw() { $('desk').hidden = !open; $('empty').hidden = open; }
-  function say(t, bad) { if (bad && t) trouble(t); $('status').textContent = t || ''; $('status').className = bad ? 'bad' : ''; if (bad && t) { $('status').animate([{ transform: 'translateX(-4px)' }, { transform: 'translateX(4px)' }, { transform: 'none' }], 160); } }
+  let working = false;
+  function say(t, bad) { working = false; if (bad && t) trouble(t); $('status').textContent = t || ''; $('status').className = bad ? 'bad' : ''; if (bad && t) { $('status').animate([{ transform: 'translateX(-4px)' }, { transform: 'translateX(4px)' }, { transform: 'none' }], 160); } }
   function job(what) { if (!S.running) send({ type: 'tidy', what, text: text() }); }
 
   const ghost = () => localStorage.getItem('ghost') !== 'no';
@@ -752,7 +753,8 @@ const Code = (() => {
       say(m.error || 'Код записан в модуль', Boolean(m.error));
       refresh();
     },
-    work(t) { if (busy || t) { $('status').textContent = t; $('status').className = t ? 'busy' : ''; } },
+    // Свою надпись убираем сами, чужую («Код записан») не трогаем.
+    work(t) { if (busy || t || working) { $('status').textContent = t; $('status').className = t ? 'busy' : ''; working = Boolean(t); } },
     warm: load,
   };
 })();

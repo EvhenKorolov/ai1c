@@ -127,7 +127,10 @@ pub async fn chat(
             if need + n <= budget {
                 need += n;
                 sent = extra + &sent;
-                progress(Progress::Tool(format!("Из выгрузки: {names}")));
+                // Общие сведения о конфигурации есть всегда, а сказать стоит только о найденных объектах.
+                if !names.is_empty() {
+                    progress(Progress::Tool(format!("Из выгрузки: {names}")));
+                }
             }
         }
     }
