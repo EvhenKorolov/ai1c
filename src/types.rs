@@ -4,7 +4,7 @@ use crate::help::{self, Help, Member};
 use crate::meta::{self, Attr, Export};
 use crate::query;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum K {
@@ -136,6 +136,22 @@ pub struct Scope<'a> {
     pub toks: Vec<Tok>,
     pub notes: Vec<(usize, usize, usize)>,
     pub methods: Vec<Method>,
+}
+
+/// Текст модуля и место метода в нём, строка и колонка с нуля. Без имени метода это начало модуля.
+fn place(title: &str, p: &Path, method: Option<&str>) -> Result<Option<Value>, String> {
+    let text = crate::project::read(p)?.replace('\r', "");
+    let at = match method {
+        Some(m) => {
+            let re = regex::Regex::new(&format!(r"(?im)^[ \t]*(?:асинх[ \t]+|async[ \t]+)?(?:процедура|функция|procedure|function)[ \t]+({})[ \t]*(?:\(|$)", regex::escape(m))).unwrap();
+            let Some(c) = re.captures(&text) else { return Ok(None) };
+            c.get(1).unwrap().start()
+        }
+        None => 0,
+    };
+    let head = &text[..at];
+    let (line, col) = (head.matches('\n').count(), head.rsplit('\n').next().unwrap_or("").encode_utf16().count());
+    Ok(Some(json!({"title": title, "line": line, "col": col, "len": method.map_or(0, |m| m.encode_utf16().count()), "text": text})))
 }
 
 const START: &[&str] = &["процедура", "функция", "procedure", "function"];
@@ -341,7 +357,9 @@ impl<'a> Scope<'a> {
             if self.sign(at, ".") && self.toks.get(at + 1).is_some_and(|t| t.k == K::Word) && at + 1 < b {
                 let name = self.raw(at + 1).to_owned();
                 let called = self.sign(at + 2, "(");
-                ty = self.step(&ty, &name, called);
+                // ОбщегоНазначения.ОбщийМодуль("Имя") возвращает сам модуль.
+                let module = (called && matches!(name.to_lowercase().as_str(), "общиймодуль" | "commonmodule")).then(|| self.string(at + 3)).flatten().and_then(|n| self.common_module(&n.to_lowercase()));
+                ty = module.map_or_else(|| self.step(&ty, &name, called), |m| Ty::one(format!("ОбщийМодуль.{m}")));
                 at = if called { self.close(at + 2) + 1 } else { at + 2 };
             } else if self.sign(at, "[") {
                 ty = match self.string(at + 1) {
@@ -668,18 +686,67 @@ impl<'a> Scope<'a> {
 
     /// Экспортные методы модулей конфигурации.
     fn exports(&self, name: &str) -> Vec<Export> {
-        let Some(root) = self.root else { return vec![] };
-        let Some((head, obj)) = name.split_once('.') else { return vec![] };
-        if head == "ОбщийМодуль" {
-            return meta::module(root, obj).unwrap_or_default();
+        if let Some(obj) = name.strip_prefix("ОбщийМодуль.") {
+            return self.root.and_then(|r| meta::module(r, obj)).unwrap_or_default();
         }
-        let Some(kind) = meta::kind_of(head) else { return vec![] };
-        let file = match &head[kind.len()..] {
-            "Менеджер" => "ManagerModule.bsl",
-            "Объект" => "ObjectModule.bsl",
-            _ => return vec![],
+        self.module_of(name).and_then(|m| crate::project::read(&m.1).ok()).map(|t| meta::exports(&t, false)).unwrap_or_default()
+    }
+
+    /// Модуль выгрузки, где описаны методы типа: заголовок и файл.
+    fn module_of(&self, name: &str) -> Option<(String, PathBuf)> {
+        let (head, obj) = name.split_once('.')?;
+        let obj = obj.split('.').next()?;
+        if head == "ОбщийМодуль" {
+            return Some((format!("Общий модуль {obj}"), self.root?.join("CommonModules").join(obj).join("Ext/Module.bsl")));
+        }
+        let kind = meta::kind_of(head)?;
+        let (file, whose) = match &head[kind.len()..] {
+            "Менеджер" => ("ManagerModule.bsl", "менеджера"),
+            "Объект" => ("ObjectModule.bsl", "объекта"),
+            "НаборЗаписей" => ("RecordSetModule.bsl", "набора записей"),
+            _ => return None,
         };
-        crate::project::dir_of(kind).and_then(|d| crate::project::read(&root.join(d).join(obj.split('.').next()?).join("Ext").join(file)).ok()).map(|t| meta::exports(&t, false)).unwrap_or_default()
+        Some((format!("{kind} {obj}: Модуль {whose}"), self.root?.join(crate::project::dir_of(kind)?).join(obj).join("Ext").join(file)))
+    }
+
+    /// Где описан метод или общий модуль под курсором. Свои методы модуля страница находит сама.
+    pub fn definition(&self, at: usize) -> Result<Value, String> {
+        let i = self.toks.partition_point(|t| t.end <= at);
+        let Some(t) = self.toks.get(i).filter(|t| t.at <= at && t.k == K::Word) else { return Ok(Value::Null) };
+        let (word, call, dot) = (self.raw(i), self.sign(i + 1, "("), i > 0 && self.sign(i - 1, "."));
+        if !call && (dot || self.sign(i + 1, "=") || self.variable(&t.low, i, 0) != Ty::default()) {
+            return Ok(Value::Null);
+        }
+        if !dot && self.help.global(&t.low).is_some() {
+            return Err(format!("{word} встроено в платформу. Описание: Ctrl+F1"));
+        }
+        let Some(root) = self.root else { return Err("Чтобы переходить в другие модули, укажите папку с выгрузкой: Настройки, Конфигурация".into()) };
+        // Указатель мог ещё не построиться, а без него общие модули не узнать.
+        let index = crate::project::index(root);
+        if !call {
+            let Some((title, p)) = self.common_module(&t.low).and_then(|m| self.module_of(&format!("ОбщийМодуль.{m}"))) else { return Ok(Value::Null) };
+            return place(&title, &p, None)?.ok_or_else(|| format!("В выгрузке нет текста модуля {word}"));
+        }
+        let names = if dot {
+            self.chain(self.chain_start(i - 1), i - 1, 0).0.names
+        } else {
+            // Без точки вызывают методы глобальных общих модулей.
+            let global = |n: &str| crate::project::read(&root.join("CommonModules").join(format!("{n}.xml"))).is_ok_and(|x| x.contains("<Global>true"));
+            index.objects.iter().filter(|o| o.kind == "ОбщийМодуль" && global(&o.name)).map(|o| format!("ОбщийМодуль.{}", o.name)).collect()
+        };
+        let places: Vec<_> = names.iter().filter_map(|n| self.module_of(n)).collect();
+        for (title, p) in &places {
+            if let Some(v) = place(title, p, Some(word)).unwrap_or(None) {
+                return Ok(v);
+            }
+        }
+        Err(match places.first() {
+            _ if dot && self.called(i).is_some() => format!("{word} встроено в платформу. Описание: Ctrl+F1"),
+            Some((_, p)) if dot && !p.is_file() => format!("В выгрузке нет модуля с методом {word}. Возможно, она устарела или модуль закрыт паролем"),
+            Some((title, _)) if dot => format!("{title}: метода {word} в выгрузке нет. Возможно, она устарела"),
+            _ if dot => format!("Не удалось понять, чей метод {word}"),
+            _ => format!("Метода {word} нет ни в этом модуле, ни в глобальных общих модулях выгрузки"),
+        })
     }
 
     /// Шаг через точку: реквизит, свойство или результат метода.
@@ -1317,6 +1384,53 @@ mod tests {
         assert_eq!(slips("Т = Справочники.Номенклатура.НайтиПоКоду(1);\nА = Т.Артикл + Т.Артикул + Т.Код;"), ["У СправочникСсылка.Номенклатура нет реквизита Артикл. Похоже на: Артикул"]);
         assert_eq!(slips("М = Новый Массив;\nМ.Вставка(1);\nМ.Добавить(1);\nХ.Любое();").len(), 1);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn finds_definitions() {
+        let _alone = meta::tests::alone();
+        let root = meta::tests::sample("def");
+        let put = |p: &str, t: &str| {
+            std::fs::create_dir_all(root.join(p).parent().unwrap()).unwrap();
+            std::fs::write(root.join(p), t).unwrap();
+        };
+        put("CommonModules/Общие.xml", "<CommonModule><Properties><Name>Общие</Name><Global>true</Global></Properties></CommonModule>");
+        put("CommonModules/Общие/Ext/Module.bsl", "\u{feff}\r\n\r\n\tФункция  Всем() Экспорт\r\nКонецФункции");
+        put("Catalogs/Номенклатура/Ext/ManagerModule.bsl", "Функция Подобрать() Экспорт\nКонецФункции");
+        put("Catalogs/Номенклатура/Ext/ObjectModule.bsl", "Процедура Пересчитать() Экспорт\nКонецПроцедуры");
+        crate::project::forget();
+        let h = small();
+        let at = |c: &str, r: Option<&Path>| { let i = c.find('¦').unwrap(); let c = c.replace('¦', ""); Scope::new(&c, &h, r, "").definition(i) };
+        let found = |c: &str| { let v = at(c, Some(&root)).unwrap(); (v["title"].as_str().unwrap_or("").to_owned(), v["line"].as_u64().unwrap_or(99), v["col"].as_u64().unwrap_or(99)) };
+        let is = |t: &str, l, c| (t.to_owned(), l, c);
+        // Модуль с первого раза, пока указатель объектов ещё не построен. Регистр букв не важен.
+        assert_eq!(found("курсы.полу¦чить(А, Б);"), is("Общий модуль Курсы", 8, 8));
+        assert_eq!(found("Кур¦сы.Получить(А);"), is("Общий модуль Курсы", 0, 0));
+        assert_eq!(found("Х = Все¦м();"), is("Общий модуль Общие", 2, 10));
+        assert_eq!(found("М = ОбщегоНазначения.ОбщийМодуль(\"Курсы\");\nМ.Полу¦чить(1);"), is("Общий модуль Курсы", 8, 8));
+        assert_eq!(found("Справочники.Номенклатура.Подо¦брать();"), is("Справочник Номенклатура: Модуль менеджера", 0, 8));
+        assert_eq!(found("О = Справочники.Номенклатура.СоздатьЭлемент();\nО.Пересч¦итать();"), is("Справочник Номенклатура: Модуль объекта", 0, 10));
+        let no = |c: &str, r| at(c, r).unwrap_err();
+        assert!(no("Курсы.Не¦т();", Some(&root)).contains("Курсы: метода Нет"));
+        assert!(no("Курсы.Получ¦ить();", None).contains("Настройки, Конфигурация"));
+        assert!(no("Сообщ¦ить(1);", Some(&root)).contains("Ctrl+F1"));
+        assert!(no("Х = Непоня¦тно();", Some(&root)).contains("ни в этом модуле"));
+        assert!(at("Кур¦сы = 1;", Some(&root)).unwrap().is_null() && at("А = 1¦;", Some(&root)).unwrap().is_null());
+        std::fs::remove_dir_all(&root).unwrap();
+        crate::project::forget();
+    }
+
+    /// Настоящая выгрузка: AI1C_DUMP=папка, AI1C_CALL=Модуль.Метод.
+    #[test]
+    #[ignore]
+    fn real_definition() {
+        let root = std::path::PathBuf::from(std::env::var("AI1C_DUMP").unwrap());
+        let c = format!("{}();", std::env::var("AI1C_CALL").unwrap());
+        let (h, now) = (small(), std::time::Instant::now());
+        for _ in 0..2 {
+            let r = Scope::new(&c, &h, Some(&root), "").definition(c.find('(').unwrap() - 1);
+            println!("{:?} {:?}", r.map(|v| (v["title"].clone(), v["line"].clone(), v["col"].clone())), now.elapsed());
+        }
     }
 
     #[test]

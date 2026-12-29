@@ -21,6 +21,76 @@ function showTab(t) {
   if (t === 'help') Syntax.shown();
 }
 
+// Модули конфигурации из выгрузки, куда ведёт переход к определению. Только просмотр, поверх своего кода.
+const Outer = (() => {
+  const kept = new Map(), trail = [];
+  let monaco, view = null, box, head;
+  const title = m => kept.get(m.uri.toString())?.title ?? null;
+  // Модель нужна заранее: по ней Monaco показывает и всплывающий отрывок, и окно по Alt+F12.
+  function keep(v) {
+    const uri = monaco.Uri.from({ scheme: 'ai1c', path: '/' + v.title }), key = uri.toString(), old = kept.get(key);
+    if (old) { if (old.model.getValue(1) !== v.text) old.model.setValue(v.text); kept.delete(key); kept.set(key, old); return uri; }
+    const model = monaco.editor.createModel(v.text, 'bsl', uri);
+    model.updateOptions({ tabSize: 4, insertSpaces: false });
+    kept.set(key, { title: v.title, model });
+    for (const [k, o] of kept) {
+      if (kept.size <= 12) break;
+      if (k !== key && o.model !== view?.getModel() && !trail.some(t => t.model === o.model)) { o.model.dispose(); kept.delete(k); }
+    }
+    return uri;
+  }
+  function go(model, sel) {
+    if (!view) {
+      head = el('div.head');
+      const pane = el('div.pane');
+      box = el('div', { id: 'outer', hidden: true, role: 'region', 'aria-label': 'Модуль конфигурации' }, head, pane);
+      $('panes').append(box);
+      view = monaco.editor.create(pane, { ...Code.options(), readOnly: true, model: null });
+      view.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.LeftArrow, back);
+      view.addAction({ id: 'ai1c.back', label: 'Назад', keybindings: [monaco.KeyCode.Escape], precondition: '!findWidgetVisible && !referenceSearchVisible && !suggestWidgetVisible', run: back });
+    }
+    if (on()) trail.push({ model: view.getModel(), state: view.saveViewState() });
+    box.hidden = false;
+    if (!S.running) Code.say('');
+    put(model);
+    if (sel) {
+      const r = { startLineNumber: sel.startLineNumber ?? sel.lineNumber, startColumn: sel.startColumn ?? sel.column };
+      r.endLineNumber = sel.endLineNumber ?? r.startLineNumber;
+      r.endColumn = sel.endColumn ?? r.startColumn;
+      view.setSelection(r);
+      view.revealLineNearTop(r.startLineNumber, 1);
+    }
+  }
+  function put(model) {
+    view.setModel(model);
+    const name = title(model);
+    head.replaceChildren(el('button.small', { title: 'Назад, Alt+← или Esc', onclick: back }, icon('undo', 15), 'Назад'), el('b', { text: name, title: name }), el('small', { text: 'только просмотр' }), el('span.grow'),
+      el('button.tool', { title: 'Вернуться к своему коду', 'aria-label': 'Вернуться к своему коду', onclick: () => { hide(); Code.focus(); } }, icon('close', 16)));
+    view.focus();
+  }
+  const on = () => Boolean(view) && !box.hidden;
+  function back() {
+    const t = trail.pop();
+    if (!t) { hide(); return Code.focus(); }
+    put(t.model);
+    view.restoreViewState(t.state);
+  }
+  function hide() { if (!on()) return; box.hidden = true; trail.length = 0; view.setModel(null); }
+  return {
+    title, keep, hide, on,
+    setup(m) {
+      monaco = m;
+      m.editor.registerEditorOpener({ openCodeEditor(from, uri, sel) {
+        const o = kept.get(uri.toString());
+        // Окно Alt+F12 внутри себя Monaco листает само.
+        if (!o || from !== view && from.getModel() === o.model) return false;
+        go(o.model, sel);
+        return true;
+      } });
+    },
+  };
+})();
+
 const Code = (() => {
   let monaco, editor, differ, model, original, names = {}, waiting = null;
   let open = false, writable = true, title = '', base = '', hunks = [], busy = false, saving = false, linted = 0, timer, quiet = false, mode = 'edit';
@@ -130,6 +200,7 @@ const Code = (() => {
 
   // ---------- вид ----------
   function setMode(m) {
+    Outer.hide();
     if (m === mode) return;
     mode = m;
     $('editor').hidden = m === 'diff';
@@ -356,6 +427,7 @@ const Code = (() => {
     require(['vs/nls.messages.ru'], () => require(['vs/editor/editor.main'], m => {
       monaco = m;
       setupBsl(m, () => names);
+      Outer.setup(m);
       setupQuery(m);
       Theme.setup(m);
       const make = () => { const x = m.editor.createModel('', 'bsl'); x.setEOL(m.editor.EndOfLineSequence.LF); x.updateOptions({ tabSize: 4, insertSpaces: false }); return x; };
@@ -455,6 +527,7 @@ const Code = (() => {
       const to = s.endColumn === 1 ? s.endLineNumber - 1 : s.endLineNumber;
       return { text: model.getValueInRange(new monaco.Range(s.startLineNumber, 1, to, model.getLineMaxColumn(to)), 1), from: s.startLineNumber - 1, at: 0 };
     },
+    focus: () => editor?.focus(),
     theme, refresh, say, ghost, options, title: () => title, context: () => draft ? localStorage.getItem('draftctx') || '' : title, costs: () => open && perf ? perf.methods : [], repaint: () => { if (open && editor) { check(); refresh(); } },
     // Вызвать, когда Monaco загрузится.
     ready(f) { if (monaco) f(monaco); else { ready.push(f); load(); } },

@@ -89,7 +89,7 @@ function signatureOf(v) {
 }
 
 function hints(monaco, names) {
-  const L = monaco.languages, arg = (model, pos) => ({ text: model.getValue(1), title: Code.context(), line: pos.lineNumber - 1, col: pos.column - 1 });
+  const L = monaco.languages, arg = (model, pos) => ({ text: model.getValue(1), title: Outer.title(model) ?? Code.context(), line: pos.lineNumber - 1, col: pos.column - 1 });
   const ask = (what, model, pos) => call(what, arg(model, pos)).catch(() => null);
   const mine = model => model.getLanguageId() === 'bsl';
   L.registerCompletionItemProvider('bsl', {
@@ -126,8 +126,22 @@ function hints(monaco, names) {
   L.registerDocumentSymbolProvider('bsl', {
     provideDocumentSymbols: model => methodsOf(model).map(m => ({ name: m.name, detail: m.args, kind: m.fn ? L.SymbolKind.Function : L.SymbolKind.Method, tags: [], range: new monaco.Range(m.from, 1, m.to, model.getLineMaxColumn(m.to)), selectionRange: new monaco.Range(m.from, m.col, m.from, m.col + m.name.length) })),
   });
-  const own = (model, pos) => { const w = model.getWordAtPosition(pos)?.word.toLowerCase(); return w && methodsOf(model).find(m => m.name.toLowerCase() === w); };
-  L.registerDefinitionProvider('bsl', { provideDefinition(model, pos) { const m = own(model, pos); return m && { uri: model.uri, range: new monaco.Range(m.from, m.col, m.from, m.col + m.name.length) }; } });
+  // Свой метод ищем в этом же тексте. После точки он свой только у самого объекта или формы.
+  const own = (model, pos) => {
+    const w = model.getWordAtPosition(pos), before = w && model.getLineContent(pos.lineNumber).slice(0, w.startColumn - 1);
+    if (!w || /\.\s*$/.test(before) && !/(^|[^\wа-яё.])(этотобъект|этаформа|thisobject|thisform)\s*\.\s*$/i.test(before)) return null;
+    return methodsOf(model).find(m => m.name.toLowerCase() === w.word.toLowerCase());
+  };
+  L.registerDefinitionProvider('bsl', {
+    async provideDefinition(model, pos) {
+      const m = own(model, pos);
+      if (m) return { uri: model.uri, range: new monaco.Range(m.from, m.col, m.from, m.col + m.name.length) };
+      try {
+        const v = await call('definition', arg(model, pos));
+        return v && { uri: Outer.keep(v), range: new monaco.Range(v.line + 1, v.col + 1, v.line + 1, v.col + 1 + v.len) };
+      } catch (e) { if (!S.running) Code.say(e.message); return null; }
+    },
+  });
   // Дополнение серым текстом. Само появляется только с локальной моделью: код никуда не уходит.
   L.registerInlineCompletionsProvider('bsl', {
     async provideInlineCompletions(model, pos, ctx, token) {
@@ -148,7 +162,7 @@ function hints(monaco, names) {
   Code.onspeed = () => changed.fire();
   L.registerCodeLensProvider('bsl', {
     onDidChange: changed.event,
-    provideCodeLenses: () => ({ lenses: Code.costs().map(c => ({ range: new monaco.Range(c.line + 1, 1, c.line + 1, 1), command: { id: 'ai1c.speed', title: `Обращений к базе: ${c.formula}, оценка ${c.score}` } })), dispose() {} }),
+    provideCodeLenses: model => ({ lenses: (Outer.title(model) === null ? Code.costs() : []).map(c => ({ range: new monaco.Range(c.line + 1, 1, c.line + 1, 1), command: { id: 'ai1c.speed', title: `Обращений к базе: ${c.formula}, оценка ${c.score}` } })), dispose() {} }),
   });
   L.registerCodeActionProvider('bsl', {
     provideCodeActions(model, range, ctx) {

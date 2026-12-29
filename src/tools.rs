@@ -39,6 +39,7 @@ pub fn call(what: &str, a: &Arg, root: Option<&Path>, help: &Help) -> Result<Val
         "complete" => scope().complete(at()),
         "hover" => scope().hover(at()),
         "signature" => scope().signature(at()),
+        "definition" => scope().definition(at())?,
         "look" => {
             let s = scope();
             let mut slips = s.slips();
