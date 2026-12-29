@@ -42,6 +42,7 @@ const SERVER = {
 $('bsl').onclick = () => S.bsl === 'disabled' ? send({ type: 'settings' }) : send({ type: 'bsl' });
 $('top').addEventListener('mousedown', e => { if (e.button === 0 && !e.target.closest('button')) send({ type: 'drag' }); });
 
+let own = null; // сообщение самой страницы, живёт до кнопки «Скрыть»
 function drawTop() {
   document.body.className = [S.view, S.dark ? 'dark' : '', S.compact ? 'compact' : '', S.loose ? 'free' : '', S.running ? 'running' : ''].join(' ');
   $('bsl').dataset.state = S.bsl;
@@ -49,25 +50,28 @@ function drawTop() {
   $('bsl').title = SERVER[S.bsl][1];
   $('views').dataset.at = S.view;
   [...$('views').querySelectorAll('button')].forEach((b, i) => b.setAttribute('aria-checked', String(VIEWS[i][0] === S.view)));
-  const clear = tool('trash', 'Очистить чат', () => send({ type: 'clear' }));
+  document.body.dataset.accent = S.accent;
+  document.body.style.setProperty('--chatf', S.fonts[0] + 'px');
+  // С историей прежний разговор не пропадает, без неё это очистка.
+  const clear = S.history ? tool('plus', 'Новый чат. Этот останется в истории', Past.fresh) : tool('trash', 'Очистить чат', () => send({ type: 'clear' }));
   clear.disabled = S.running || !M.length;
-  $('tools').replaceChildren(
+  swap($('tools'),
     tool(S.free ? 'pin' : 'dock', S.free ? 'Прижать к конфигуратору' : 'Прижато к конфигуратору. Нажмите, чтобы открепить окно', () => send({ type: 'pin', on: S.free }), !S.free),
-    tool('compact', 'Свернуть в полоску', () => send({ type: 'compact', on: true })), clear,
+    clear, tool('clock', 'Прошлые разговоры', Past.toggle, Past.on()), tool('compact', 'Свернуть в полоску', () => send({ type: 'compact', on: true })),
     S.loose && tool('minimize', 'Свернуть', () => send({ type: 'minimize' })) || '',
     tool(S.dark ? 'sun' : 'moon', S.dark ? 'Светлая тема' : 'Тёмная тема', () => send({ type: 'theme' })),
     tool('gear', 'Настройки', () => send({ type: 'settings' })), tool('close', 'Закрыть помощника', () => send({ type: 'close' })));
   const n = $('notice');
-  n.hidden = !S.notice;
-  if (S.notice) n.replaceChildren(icon('warn', 17), el('span', { text: S.notice }), tool('close', 'Скрыть', () => send({ type: 'hide' })));
+  n.hidden = !S.notice && !own;
+  if (!n.hidden) swap(n, icon('warn', 17), el('span', { text: own || S.notice }), tool('close', 'Скрыть', () => { if (own) { own = null; drawTop(); } else send({ type: 'hide' }); }));
   const u = $('update');
   u.hidden = !S.update;
-  if (S.update) u.replaceChildren(icon('get', 17), el('span', { text: `Готова версия ${S.update}` }), el('button.primary', { text: 'Обновить', title: 'Панель перезапустится. Без нажатия версия поставится, когда вы закроете помощника', disabled: S.running, onclick: () => send({ type: 'update' }) }));
+  if (S.update) swap(u, icon('get', 17), el('span', { text: `Готова версия ${S.update}` }), el('button.primary', { text: 'Обновить', title: 'Панель перезапустится. Без нажатия версия поставится, когда вы закроете помощника', disabled: S.running, onclick: () => send({ type: 'update' }) }));
   const f = $('offer1');
   f.hidden = !S.offer && !S.load;
-  if (S.load) f.replaceChildren(icon('get', 17), el('span', { text: `Модель ${S.load.name}: ${S.load.text}` }), el('button', { text: 'Подробнее', onclick: () => send({ type: 'settings' }) }));
-  else if (S.offer) f.replaceChildren(icon(S.offer.id === 'auto' ? 'play' : 'spark', 17), el('span', { text: S.offer.text }), el('button', { text: 'Не нужно', title: 'Включить можно потом в настройках', onclick: () => send({ type: 'offer', id: S.offer.id, yes: false }) }), el('button.primary', { text: S.offer.yes, onclick: () => send({ type: 'offer', id: S.offer.id, yes: true }) }));
-  $('rail').replaceChildren(el('button.big', { title: 'Развернуть помощника', 'aria-label': 'Развернуть помощника', onclick: () => send({ type: 'compact', on: false }) }, logo(34)),
+  if (S.load) swap(f, icon('get', 17), el('span', { text: `Модель ${S.load.name}: ${S.load.text}` }), el('button', { text: 'Подробнее', onclick: () => send({ type: 'settings' }) }));
+  else if (S.offer) swap(f, icon(S.offer.id === 'auto' ? 'play' : 'spark', 17), el('span', { text: S.offer.text }), el('button', { text: 'Не нужно', title: 'Включить можно потом в настройках', onclick: () => send({ type: 'offer', id: S.offer.id, yes: false }) }), el('button.primary', { text: S.offer.yes, onclick: () => send({ type: 'offer', id: S.offer.id, yes: true }) }));
+  swap($('rail'), el('button.big', { title: 'Развернуть помощника', 'aria-label': 'Развернуть помощника', onclick: () => send({ type: 'compact', on: false }) }, logo(34)),
     ...S.actions.map(([name, about], i) => tool(ACT[i], `${name}: ${about}`, () => { send({ type: 'compact', on: false }); act(i); })),
     el('span.grow'), el('i.dot', { 'data-state': S.bsl, title: SERVER[S.bsl][0] }), tool('expand', 'Развернуть', () => send({ type: 'compact', on: false })));
 }
@@ -91,6 +95,7 @@ function hero() {
       card('green', 'data', 'Запросы', '1С, MS SQL, MySQL, PostgreSQL: разбор, ускорение, перевод', () => { showTab('query'); send({ type: 'view', v: 'split' }); }),
       card('green', 'shield', 'Проверка BSL LS', 'Весь модуль со списком замечаний', () => take('module')),
       card('coral', 'form', 'Обработки и отчёты', 'Форма, реквизиты, СКД и модули', () => send({ type: 'intent', v: 'processing' }))),
+    el('div.recent', { id: 'recent', hidden: true }),
     el('div.examples', {}, ...EXAMPLES.map(t => el('button', { text: t, onclick: () => fill(t) })), el('button', { text: 'Разобрать готовую .epf или .erf', onclick: () => send({ type: 'samples' }) })));
   const box = $('hero').querySelector('.typed'), full = TYPED.join('\n');
   if (calm.matches) return box.append(...hl(full));
@@ -117,7 +122,13 @@ function hl(code) {
   return out;
 }
 function inline(t) {
-  return t.split(/(`[^`]+`|\*\*[^*]+\*\*)/).filter(Boolean).map(p => p.length > 2 && p[0] === '`' && p.at(-1) === '`' ? el('code', { text: p.slice(1, -1) }) : p.startsWith('**') && p.endsWith('**') && p.length > 4 ? el('strong', { text: p.slice(2, -2) }) : p);
+  return t.split(/(`[^`]+`|\*\*[^*]+\*\*|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|(?<![\wА-Яа-яЁё*])\*(?=[^\s*])[^*\n]*(?<=[^\s*])\*(?![\wА-Яа-яЁё*]))/).filter(Boolean).map(p => {
+    const a = p.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
+    // Страница никуда не переходит: ссылку открывает обычный браузер, адрес виден в подсказке.
+    if (a) return el('a', { href: a[2], title: a[2], text: a[1], onclick: e => { e.preventDefault(); send({ type: 'link', url: a[2] }); } });
+    if (/^\*[^*]+\*$/.test(p)) return el('em', { text: p.slice(1, -1) });
+    return p.length > 2 && p[0] === '`' && p.at(-1) === '`' ? el('code', { text: p.slice(1, -1) }) : p.startsWith('**') && p.endsWith('**') && p.length > 4 ? el('strong', { text: p.slice(2, -2) }) : p;
+  });
 }
 function codeBlock(lang, code) {
   const copy = el('button.small', { title: 'Копировать', onclick: () => { send({ type: 'copy', text: code }); copy.replaceChildren(icon('check', 15), 'Скопировано'); setTimeout(() => copy.replaceChildren(icon('copy', 15), 'Копировать'), 1400); } }, icon('copy', 15), 'Копировать');
@@ -126,6 +137,13 @@ function codeBlock(lang, code) {
     el('button.small', { title: query ? 'Открыть в редакторе запросов' : 'Вставить в редактор помощника', onclick: () => query ? Query.open(code) : Code.put(code) }, icon('code', 15), 'В редактор'),
     el('button.small.primary', { title: 'Заменит выделение в модуле или вставит у каретки. Отмена: Ctrl+Z', disabled: S.running, 'data-idle': '', onclick: () => send({ type: 'paste', text: code }) }, icon('insert', 15), 'Вставить')),
     el('pre', {}, ...(bsl ? hl(code) : [code])));
+}
+const cells = l => l.trim().replace(/^\||(?<!\\)\|$/g, '').split(/(?<!\\)\|/).map(c => c.trim().replace(/\\\|/g, '|'));
+const RULE = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+function table(head, rule, rows) {
+  const side = cells(rule).map(c => c.endsWith(':') ? (c.startsWith(':') ? 'center' : 'right') : ''), wide = cells(head).length;
+  const line = (tag, l) => { const c = cells(l); return el('tr', {}, ...Array.from({ length: wide }, (_, i) => el(tag, side[i] ? { style: `text-align:${side[i]}` } : {}, ...inline(c[i] || '')))); };
+  return el('div.sheet', {}, el('table', {}, el('thead', {}, line('th', head)), el('tbody', {}, ...rows.map(r => line('td', r)))));
 }
 function markdown(t) {
   const out = [];
@@ -139,6 +157,21 @@ function markdown(t) {
       const body = [];
       while (++i < lines.length && !/^\s*```\s*$/.test(lines[i])) body.push(lines[i]);
       out.push(codeBlock(f[1].toLowerCase(), body.join('\n').trimEnd()));
+      continue;
+    }
+    if (l.includes('|') && RULE.test(lines[i + 1] || '') && lines[i + 1].includes('|')) {
+      flush();
+      const rule = lines[++i], rows = [];
+      while (lines[i + 1]?.includes('|') && lines[i + 1].trim()) rows.push(lines[++i]);
+      out.push(table(l, rule, rows));
+      continue;
+    }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(l)) { flush(); out.push(el('hr')); continue; }
+    if (/^\s*>/.test(l)) {
+      flush();
+      const said = [l];
+      while (/^\s*>/.test(lines[i + 1] || '')) said.push(lines[++i]);
+      out.push(el('blockquote', {}, ...markdown(said.map(s => s.replace(/^\s*> ?/, '')).join('\n'))));
       continue;
     }
     const h = l.match(/^#{1,6}\s+(.*)/), b = l.match(/^\s*(?:[-*•]|(\d+)[.)])\s+(.*)/);
@@ -156,10 +189,46 @@ function markdown(t) {
 }
 
 // ---------- сообщения ----------
+const deed = (i, label, f) => el('button.tool', { title: label, 'aria-label': label, disabled: S.running, 'data-idle': '', onclick: f }, icon(i, 15));
+function copier(text, label) {
+  const b = el('button.tool', { title: label, 'aria-label': label, onclick: () => { send({ type: 'copy', text }); b.replaceChildren(icon('check', 15)); setTimeout(() => b.replaceChildren(icon('copy', 15)), 1400); } }, icon('copy', 15));
+  return b;
+}
+// Вопрос заново. Ответы после него заменятся, прежний вариант разговора остаётся в истории.
+function again(i, text, btn) {
+  if (S.running || !text.trim()) return;
+  const later = M.slice(i + 1).some(m => m.kind === 'user'), desk = M[i].again === 'desk';
+  const go = () => {
+    if (desk && Code.offers()) {
+      if (later) return alarm('Сначала примите или отклоните правки в редакторе');
+      Code.refuse();
+    }
+    stick = true;
+    send({ type: 'retry', i, text, code: desk && Code.on() ? Code.now() : null });
+  };
+  if (later && !S.history) openMenu(btn, ['История выключена', ['again', 'Спросить ещё раз', 'Следующие вопросы и ответы пропадут', go]]); else go();
+}
+function rephrase(i) {
+  const art = $('list').children[i], m = M[i], t = el('textarea', { 'aria-label': 'Исправленный вопрос' }), old = [...art.childNodes];
+  t.value = m.prompt || m.text;
+  const back = () => { art.classList.remove('editing'); art.replaceChildren(...old); };
+  const fit = () => { t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight + 2, 260) + 'px'; };
+  const go = el('button.small.primary', { 'data-idle': '', disabled: S.running, onclick: () => { const v = t.value; back(); again(i, v, art); } }, icon('up', 15), 'Отправить');
+  t.oninput = fit;
+  t.onkeydown = e => {
+    if (e.key === 'Escape') { e.stopPropagation(); back(); }
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!S.running) go.click(); }
+  };
+  art.classList.add('editing');
+  art.replaceChildren(el('div.bubble', {}, t, el('div.row', {}, el('small.grow', { text: M.slice(i + 1).some(x => x.kind === 'user') ? 'Разговор продолжится отсюда' : '' }), el('button.small', { text: 'Отмена', onclick: back }), go)));
+  fit();
+  t.focus();
+}
 const button = (name, text, f, cls = '') => el('button.small' + cls, { onclick: f, disabled: S.running, 'data-idle': '' }, name && icon(name, 15), text);
 const DRAW = {
-  user: m => [el('div.bubble', {}, el('span', { text: m.text }), m.attached && el('small', { text: m.attached }))],
-  bot: m => markdown(m.text),
+  user: (m, i) => [el('div.bubble', {}, el('span', { text: m.text }), m.attached && el('small', { text: m.attached })),
+    el('div.deeds', {}, m.again && deed('again', 'Спросить ещё раз', e => again(i, m.text, e.currentTarget)), m.again && deed('pencil', 'Изменить и отправить', () => rephrase(i)), copier(m.prompt || m.text, 'Копировать вопрос'))],
+  bot: m => [...markdown(m.text), el('div.deeds', {}, copier(m.text, 'Копировать ответ целиком'))],
   tool: m => [icon('search', 14), el('span', { text: m.text })],
   check: m => [icon(m.ok ? 'check' : 'warn', 16), el('span', { text: m.text })],
   error: m => [icon('error', 17), el('span', { text: m.text })],
@@ -189,21 +258,38 @@ const toBottom = () => { if (stick && M.length) scroller.scrollTop = scroller.sc
 new ResizeObserver(toBottom).observe($('list'));
 $('bottom').append(icon('down'));
 $('bottom').onclick = () => { stick = true; scroller.scrollTo({ top: scroller.scrollHeight, behavior: calm.matches ? 'auto' : 'smooth' }); };
+// Заданные вопросы: стрелка вверх в пустом поле возвращает их по одному.
+const asked = [];
+let recalled = -1;
+function recall(d) {
+  const t = $('input'), at = recalled < 0 ? asked.length : recalled;
+  if (t.value && t.value !== asked[recalled]) return false;
+  const next = at + d;
+  if (next < 0 || recalled < 0 && d > 0) return false;
+  recalled = next < asked.length ? next : -1;
+  t.value = asked[recalled] ?? '';
+  grow();
+  t.setSelectionRange(t.value.length, t.value.length);
+  return true;
+}
 function drawMessages(m) {
   M.length = m.len;
   const list = $('list');
   while (list.children.length > m.len) list.lastChild.remove();
   for (const [i, v] of m.set) {
-    const fresh = !list.children[i], open = !fresh && list.children[i].querySelector('details')?.open;
+    const fresh = !list.children[i], open = fresh ? undefined : list.children[i].querySelector('details')?.open;
     // Новый вопрос показываем, даже если чат был прокручен вверх.
     if (fresh && v.kind === 'user') stick = true;
     M[i] = v;
+    if (v.kind === 'user' && !v.prompt && asked.at(-1) !== v.text) asked.push(v.text);
     const n = el('article.' + v.kind + (fresh ? '.new' : ''), {}, ...DRAW[v.kind](v, i));
     if (v.kind === 'check') n.classList.add(v.ok ? 'good' : 'bad');
-    if (open) n.querySelector('details')?.setAttribute('open', '');
+    // Список, который развернули или свернули сами, таким и остаётся.
+    if (open !== undefined) n.querySelector('details')?.toggleAttribute('open', open);
     if (fresh) list.append(n); else list.children[i].replaceWith(n);
   }
   $('hero').hidden = m.len > 0;
+  Past.recent();
   toBottom();
 }
 
@@ -236,7 +322,7 @@ function drawContext() {
     size += part ? c.text.split('\n').slice(c.from, c.to).join('\n').length : c.text.length;
     list.push(chip('code', part ? `выделено строк: ${c.to - c.from}` : `${Code.title()}, строк: ${c.text.replace(/\n$/, '').split('\n').length}`, () => { useCode = false; drawContext(); }, 'Не показывать код модели'));
   } else if (Code.on() && !useCode) list.push(el('button.tag.add', { onclick: () => { useCode = true; drawContext(); } }, icon('code', 14), 'Добавить код из редактора'));
-  $('context').replaceChildren(...list);
+  swap($('context'), ...list);
   $('size').textContent = size ? `${nf.format(size)} зн.` : '';
   $('size').title = S.local && size > 9000 ? 'Локальная модель увидит подходящие к вопросу методы и список остальных' : 'Сколько кода увидит модель';
   $('size').classList.toggle('big', Boolean(S.local && size > 9000));
@@ -258,25 +344,25 @@ function fold() {
 new ResizeObserver(fold).observe($('quick'));
 function drawComposer() {
   const it = INTENTS[S.intent.v];
-  $('intent').replaceChildren(icon(it[0], 15), el('span', { text: it[1] }), icon('down', 13));
+  swap($('intent'), icon(it[0], 15), el('span', { text: it[1] }), icon('down', 13));
   $('intent').title = it[2];
-  $('model').replaceChildren(el('span', { text: S.model }), icon('down', 13));
+  swap($('model'), el('span', { text: S.model }), icon('down', 13));
   $('model').title = S.local ? 'Модель на этом компьютере, код никуда не отправляется' : 'Код отправляется в Claude API';
   const start = S.host === null && S.launch;
   $('host').classList.toggle('start', start);
-  if (start) $('host').replaceChildren(icon('play', 14), el('span', { text: 'Запустить конфигуратор' }));
-  else $('host').replaceChildren(el('i.dot', { 'data-state': S.host === null ? 'off' : 'ready' }), el('span', { text: S.host === null ? 'Жду конфигуратор' : S.host || 'Конфигуратор' }), icon('down', 13));
+  if (start) swap($('host'), icon('play', 14), el('span', { text: 'Запустить конфигуратор' }));
+  else swap($('host'), el('i.dot', { 'data-state': S.host === null ? 'off' : 'ready' }), el('span', { text: S.host === null ? 'Жду конфигуратор' : S.host || 'Конфигуратор' }), icon('down', 13));
   $('host').title = start ? 'Выбрать базу и открыть её в конфигураторе' : S.host === null ? 'Откройте базу в режиме конфигуратора' : `Конфигуратор ${S.platform || ''}: ${S.host}`;
   $('launch').hidden = $('start2').hidden = !start;
   $('take2').hidden = S.host === null;
   $('get').disabled = $('getmore').disabled = S.host === null;
   $('intent').disabled = $('model').disabled = S.running;
-  $('send').replaceChildren(icon(S.running ? 'stop' : 'up'));
+  swap($('send'), icon(S.running ? 'stop' : 'up'));
   $('send').title = S.running ? 'Остановить' : 'Отправить (Enter)';
   $('send').setAttribute('aria-label', $('send').title);
   document.querySelectorAll('#list [data-idle]').forEach(b => { b.disabled = S.running; });
   const names = S.actions.map(([name, about], i) => el('button', { title: about, disabled: S.running, onclick: () => act(i) }, icon(ACT[i], 14), name));
-  $('quick').replaceChildren(...names, el('button', { title: 'Загрузить внешнюю обработку или отчёт и разобрать код', disabled: S.running || S.loading > 0, onclick: () => send({ type: 'samples' }) }, icon('folder', 14), 'Разобрать .epf'),
+  swap($('quick'), ...names, el('button', { title: 'Загрузить внешнюю обработку или отчёт и разобрать код', disabled: S.running || S.loading > 0, onclick: () => send({ type: 'samples' }) }, icon('folder', 14), 'Разобрать .epf'),
     el('button', { id: 'more1', title: 'Остальные действия', 'aria-label': 'Остальные действия', disabled: S.running, onclick: () => openMenu($('more1'), [...$('quick').children].filter(b => b.hidden).map(b => [b.icon, b.textContent, b.title, () => b.click()])) }, 'Ещё', icon('down', 12)));
   [...ACT.slice(0, names.length), 'folder'].forEach((n, i) => { $('quick').children[i].icon = n; });
   fold();
@@ -320,6 +406,9 @@ $('input').addEventListener('input', grow);
 $('input').addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!S.running) submit(); }
   if (e.key === 'Escape' && S.running) send({ type: 'stop' });
+  // Внутри длинного вопроса стрелки двигают каретку как обычно.
+  const t = e.target, d = { ArrowUp: -1, ArrowDown: 1 }[e.key];
+  if (d && !e.shiftKey && !e.ctrlKey && !e.altKey && (d < 0 ? !t.value.slice(0, t.selectionStart).includes('\n') : !t.value.slice(t.selectionEnd).includes('\n')) && recall(d)) e.preventDefault();
 });
 $('get').append(icon('get', 16), 'Получить код');
 $('get').title = 'Открыть модуль целиком в редакторе';
@@ -340,7 +429,7 @@ async function pickBase(btn, note, act, extra = []) {
   openMenu(btn, [note, ...list.map(([name, place]) => ['data', name, place, () => go(name)]), list.length ? null : 'Список баз 1С пуст', ...extra, ['folder', 'Папка файловой базы', 'Если базы нет в списке', async () => { const p = await call('folder'); if (p) go(p); }]]);
 }
 const start1c = btn => pickBase(btn, 'Открыть в конфигураторе', name => call('launch', { name }).catch(e => alarm(e.message)), [['window', 'Окно запуска 1С', 'Обычный список баз', () => call('launch', { name: '' }).catch(e => alarm(e.message))]]);
-const alarm = t => { trouble(t); const n = $('notice'); n.hidden = false; n.replaceChildren(icon('warn', 17), el('span', { text: t }), tool('close', 'Скрыть', () => { n.hidden = true; })); };
+const alarm = t => { trouble(t); own = t; drawTop(); };
 $('host').onclick = () => { if (S.host === null && S.launch) return start1c($('host')); if (owner === $('host')) return menu.hidePopover(); wantHosts = true; send({ type: 'hosts' }); setTimeout(showHosts, 250); };
 function showHosts() {
   if (!wantHosts) return;
@@ -360,15 +449,18 @@ $('splitter').addEventListener('keydown', e => { const d = { ArrowLeft: -0.03, A
 // ---------- сообщения программы ----------
 const on = {
   state(m) {
-    const theme = S.dark !== m.dark, busy = S.running !== m.running;
+    const theme = S.dark !== m.dark, busy = S.running !== m.running, font = S.fonts?.[1] !== m.fonts[1];
     S = m;
     drawTop();
     drawComposer();
     if (theme) Code.theme(m.dark);
+    if (font) Code.fonts();
+    Tour.offer();
+    Past.recent();
     if (busy) { Code.refresh(); Query.refresh(); }
   },
   msgs(m) { drawMessages(m); drawTop(); },
-  sent() { $('input').value = ''; $('ask').value = ''; grow(); },
+  sent() { recalled = -1; $('input').value = ''; $('ask').value = ''; grow(); },
   focus() { (S.view === 'code' ? $('ask') : $('input')).focus(); },
   reply: m => replied(m), draft() { useCode = true; Code.draft(); drawContext(); },
   help(m) { Syntax.state(m); Code.repaint(); },
@@ -378,6 +470,8 @@ const on = {
 $('themes').append(icon('palette', 17));
 $('themes').onclick = () => Theme.menu($('themes'));
 showTab('code');
+$('find').append(icon('keys', 17));
+$('find').onclick = Palette.show;
 window.fromHost = m => on[m.type](m);
 hero();
 grow();

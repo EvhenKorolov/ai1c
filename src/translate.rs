@@ -449,6 +449,10 @@ const KINDS: &[&str] = &["справочник", "документ", "переч
 /// Псевдонимы, которых в запросе нет: имя и место в тексте.
 fn strangers(text: &str, root: Option<&Path>) -> Vec<(String, usize)> {
     let (mut names, mut fields, mut known): (Vec<String>, Vec<String>, bool) = (vec![], vec![], root.is_some());
+    // Заготовку вида «РегистрНакопления.%1» или «//#Соединение» код ещё допишет.
+    if text.contains("%1") || text.contains("//#") {
+        return vec![];
+    }
     for q in &query::parse(text) {
         names.push(q.temp.to_lowercase());
         query::walk(q, &mut |q| for s in &q.selects {
@@ -467,6 +471,12 @@ fn strangers(text: &str, root: Option<&Path>) -> Vec<(String, usize)> {
         });
     }
     let t: Vec<Token> = query::tokens(text).into_iter().filter(|x| x.kind != Kind::Comment).collect();
+    // Начало запроса без «ИЗ»: остальное дописывают ниже.
+    if !t.iter().any(|x| ["из", "from"].contains(&x.low.as_str())) {
+        return vec![];
+    }
+    // Вложенный запрос в отборе виртуальной таблицы разбор не раскрывает, его псевдонимы берём из текста.
+    names.extend(t.windows(2).filter(|w| ["как", "as"].contains(&w[0].low.as_str())).map(|w| w[1].low.clone()));
     let mut out: Vec<(String, usize)> = vec![];
     for (i, x) in t.iter().enumerate() {
         let used = x.kind == Kind::Word && t.get(i + 1).is_some_and(|n| n.text == ".") && (i == 0 || t[i - 1].text != ".");
@@ -478,21 +488,50 @@ fn strangers(text: &str, root: Option<&Path>) -> Vec<(String, usize)> {
     out
 }
 
-/// Параметры запроса, которым код не даёт значения.
-fn unset(code: &str, text: &str) -> Vec<String> {
-    let low = code.to_lowercase();
+/// Параметры запроса, которым код не даёт значения. `low`: код строчными буквами, в большом модуле его переводят один раз.
+fn unset(low: &str, text: &str) -> Vec<String> {
     // Судим, только если остальные параметры этот код передаёт сам.
-    let re = regex::Regex::new(r#"(?i)(?:УстановитьПараметр|SetParameter)\s*\(\s*""#).unwrap();
-    if !re.is_match(code) {
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"(?:установитьпараметр|setparameter)\s*\(\s*""#).unwrap());
+    if !RE.is_match(low) {
         return vec![];
     }
     query::params(text).into_iter().filter(|p| !low.contains(&format!("\"{}\"", p.to_lowercase()))).collect()
+}
+
+/// Методы модуля: начало и конец в тексте.
+fn methods(code: &str) -> Vec<(usize, usize)> {
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?ims)^[ \t]*(?:асинх[ \t]+|async[ \t]+)?(?:процедура|функция|procedure|function)[ \t].*?^[ \t]*(?:конецпроцедуры|конецфункции|endprocedure|endfunction)").unwrap());
+    RE.find_iter(code).map(|m| (m.start(), m.end())).collect()
+}
+
+/// Метод сам пишет текст запроса, сам передаёт параметры и сам выполняет. `low`: его код строчными буквами.
+/// Если часть этого делает другой метод, о параметрах судить нельзя.
+fn whole(low: &str) -> bool {
+    static AWAY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        // Запрос или текст отдают другому методу, текст получают от него, имя параметра берут из переменной.
+        regex::Regex::new(r#"[(,]\s*[\p{L}\d_.]*(?:запрос|текст|построител|схем)[\p{L}\d_]*\s*[,)]|текст[\p{L}\d_]*\s*=\s*[\p{L}\d_.]+\s*\(|установитьпараметр\s*\(\s*[^"\s]"#).unwrap()
+    });
+    let own = kept(low);
+    low.contains(".выполнить") && !low.contains("стрзаменить") && !low.contains(".параметры") && !AWAY.is_match(&own)
+}
+
+/// «Новый Запрос(Текст)» это не передача текста другому методу.
+fn kept(low: &str) -> String {
+    low.replace("новый запрос(", "новый запрос ").replace("новый запрос (", "новый запрос ")
 }
 
 /// Ошибки запросов внутри кода модуля: чужой псевдоним, параметр без значения, лишний параметр.
 pub fn slips(code: &str, root: Option<&Path>) -> Vec<Slip> {
     let mut out = vec![];
     let all = query::in_code(code);
+    let small = code.to_lowercase();
+    // В модуле параметры смотрим внутри метода, в отдельном куске кода по всему куску.
+    let parts = methods(code);
+    let part = |at: usize| match parts.iter().find(|p| (p.0..p.1).contains(&at)) {
+        None if !parts.is_empty() => None,
+        None => Some(small.clone()),
+        Some(p) => Some(code[p.0..p.1].to_lowercase()).filter(|low| whole(low) && !all.iter().any(|q| q.joined && (p.0..p.1).contains(&q.from))),
+    };
     // Текст, склеенный из частей, по одной части не проверить.
     for q in all.iter().filter(|q| !q.joined && Dialect::guess(&q.text) == OneC) {
         let line = |at: usize| q.line + q.text[..at].matches('\n').count();
@@ -511,15 +550,20 @@ pub fn slips(code: &str, root: Option<&Path>) -> Vec<Slip> {
             }
         }
         out.extend(strangers(&q.text, root).into_iter().map(|(w, at)| Slip { line: line(at), text: format!("В запросе нет таблицы с псевдонимом {w}"), word: w }));
-        out.extend(unset(code, &q.text).into_iter().map(|p| {
+        let Some(near) = part(q.from) else { continue };
+        out.extend(unset(&near, &q.text).into_iter().map(|p| {
             let at = q.text.to_lowercase().find(&format!("&{}", p.to_lowercase())).filter(|a| q.text.is_char_boundary(*a)).unwrap_or(0);
             Slip { line: line(at), text: format!("Параметру {p} код не передаёт значение"), word: format!("&{p}") }
         }));
     }
-    if !all.iter().any(|q| q.joined) {
-        for p in idle(code) {
+    let judged = if parts.is_empty() { vec![(0, code.len())] } else { parts.iter().copied().filter(|p| code[p.0..p.1].contains("араметр") && whole(&code[p.0..p.1].to_lowercase())).collect() };
+    for (from, to) in judged {
+        if all.iter().any(|q| q.joined && (from..to).contains(&q.from)) {
+            continue;
+        }
+        for p in idle(&code[from..to]) {
             let quoted = format!("\"{p}\"");
-            let line = code.lines().position(|l| l.contains(&quoted)).unwrap_or(0);
+            let line = code[..from].matches('\n').count() + code[from..to].lines().position(|l| l.contains(&quoted)).unwrap_or(0);
             out.push(Slip { line, text: format!("Параметра {p} в тексте запроса нет"), word: quoted });
         }
     }
@@ -566,7 +610,7 @@ pub fn mend(code: &str, old: &str, root: Option<&Path>) -> String {
             }
         }
         // Дату модель берёт из образца, а значения ей не даёт. Без неё остатки и срез текущие.
-        for p in unset(code, &new) {
+        for p in unset(&code.to_lowercase(), &new) {
             let re = regex::RegexBuilder::new(&format!(r"(\.(?:Остатки|СрезПоследних|СрезПервых)\s*\()\s*&{}\s*([,)])", regex::escape(&p))).case_insensitive(true).build().unwrap();
             if !old.to_lowercase().contains(&format!("&{}", p.to_lowercase())) {
                 new = re.replace_all(&new, "$1$2").into_owned();
@@ -651,12 +695,27 @@ pub fn faults(text: &str, d: Dialect, root: Option<&Path>) -> Vec<String> {
 
 /// Таблицы нет в выгрузке.
 fn missing(root: &Path, table: &str) -> Option<String> {
+    // Имя подставит код: «Документ.#Имя#», «ПланОбмена.[Имя]».
+    if table.contains(['#', '[', '%', '&', '{']) {
+        return None;
+    }
     let p: Vec<&str> = table.split('.').collect();
     let [kind, name, ..] = p[..] else { return Some(format!("Таблицы {table} нет: имя пишется с видом объекта, например Справочник.Имя")) };
     if project::exists(root, kind, name) == Some(false) {
         return Some(format!("В конфигурации нет таблицы {kind}.{name}"));
     }
     let part = p.get(2)?.to_lowercase();
+    // Эти таблицы платформа заводит сама, в описании объекта их нет.
+    let given: &[&str] = match kind.to_lowercase().as_str() {
+        "плансчетов" => &["видысубконто"],
+        "планвидоврасчета" => &["вытесняющиевидырасчета", "ведущиевидырасчета", "базовыевидырасчета"],
+        "регистррасчета" => &["фактическийпериоддействия", "данныеграфика"],
+        "регистрбухгалтерии" => &["субконто", "оборотыдткт", "движенияссубконто"],
+        _ => &[],
+    };
+    if given.contains(&part.as_str()) || kind.to_lowercase() == "регистррасчета" && part.starts_with("база") {
+        return None;
+    }
     let o = meta::object(root, kind, name)?;
     let tables: Vec<String> = meta::virtual_tables(&o).iter().map(|v| v.0.to_owned()).chain(o.sections.iter().map(|s| s.name.clone())).collect();
     (!kind.contains("Регистр") || !["изменения", "записьпоследних"].contains(&part.as_str())).then_some(())?;
@@ -771,6 +830,11 @@ mod tests {
         assert_eq!(one("РегистрНакопления.Запас.Остатки"), ["В конфигурации нет таблицы РегистрНакопления.Запас"]);
         assert_eq!(one("РегистрНакопления.Запасы.СрезПоследних").len(), 1);
         assert!(one("РегистрНакопления.Запасы.Остатки").is_empty() && one("РегистрНакопления.").is_empty());
+        // В модуле судим о методе, который делает всё сам.
+        let all = "Процедура А()\nЗ = Новый Запрос(\"ВЫБРАТЬ &А, &В\");\nЗ.УстановитьПараметр(\"Б\", 1);\nЗ.УстановитьПараметр(\"В\", 1);\nР = З.Выполнить();\nКонецПроцедуры\n";
+        assert_eq!(slips(all, None).into_iter().map(|s| (s.line, s.word)).collect::<Vec<_>>(), [(1, "&А".to_owned()), (2, "\"Б\"".to_owned())]);
+        assert!(slips(&all.replace("Р = З", "Дополнить(Запрос);\nР = З"), None).is_empty());
+        assert!(slips(&all.replace("Р = З.Выполнить()", "Возврат З"), None).is_empty());
         assert_eq!(slips("З.Текст = \"ВЫБРАТЬ &А\";\nЗ.УстановитьПараметр(\"Б\", 1);", None).len(), 2);
         std::fs::remove_dir_all(root).unwrap();
     }

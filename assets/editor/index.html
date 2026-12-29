@@ -41,10 +41,12 @@
   </section>
   <div id="splitter" role="separator" aria-orientation="vertical" aria-label="Ширина чата" tabindex="0"></div>
   <section id="code" aria-label="Код">
-    <div class="tabs"><div id="tabs" role="tablist" aria-label="Инструменты"></div><span class="grow"></span><button id="themes" class="tool" title="Цвета редактора" aria-label="Цвета редактора"></button></div>
+    <div class="tabs"><div id="tabs" role="tablist" aria-label="Инструменты"></div><span class="grow"></span><button id="find" class="tool" title="Найти действие, метод или объект: Ctrl+Shift+P" aria-label="Палитра команд"></button><button id="themes" class="tool" title="Цвета редактора" aria-label="Цвета редактора"></button></div>
     <div id="t-code" class="tab">
+    <div id="lost" class="offer1" role="status" hidden></div>
     <div id="empty"></div>
     <div id="desk" hidden>
+      <div id="sheets" role="tablist" aria-label="Открытый код" hidden></div>
       <div class="bar">
         <div id="title"></div>
         <button id="counts" class="chip" aria-label="Замечания"></button>
@@ -66,6 +68,7 @@
     </div>
     <div id="t-query" class="tab" hidden></div>
     <div id="t-meta" class="tab" hidden></div>
+    <div id="t-audit" class="tab" hidden></div>
     <div id="t-help" class="tab" hidden></div>
   </section>
 </main>
@@ -79,6 +82,9 @@
 <script src="/console.js"></script>
 <script src="/query.js"></script>
 <script src="/tools.js"></script>
+<script src="/audit.js"></script>
+<script src="/past.js"></script>
+<script src="/palette.js"></script>
 <script src="/chat.js"></script>
 </body>
 </html>

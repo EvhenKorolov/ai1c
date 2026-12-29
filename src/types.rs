@@ -136,6 +136,26 @@ pub struct Scope<'a> {
     pub toks: Vec<Tok>,
     pub notes: Vec<(usize, usize, usize)>,
     pub methods: Vec<Method>,
+    known: Known,
+}
+
+type Known1<K, V> = std::cell::RefCell<std::collections::HashMap<K, V>>;
+
+/// Уже найденное в этом тексте. Без памяти каждый шаг через точку заново проходит все присваивания выше.
+#[derive(Default)]
+struct Known {
+    /// Тип выражения и глубина, с которой его искали: более глубокий поиск узнаёт не больше.
+    evals: Known1<(usize, usize), (u8, Ty)>,
+    names: Known1<usize, (u8, Ty)>,
+    returns: Known1<usize, (u8, Ty)>,
+    outer: Known1<String, Ty>,
+    fields: Known1<String, Vec<(String, Ty)>>,
+    own: Known1<String, std::rc::Rc<Vec<Attr>>>,
+    exports: Known1<String, std::sync::Arc<Vec<Export>>>,
+    index: std::cell::OnceCell<Option<std::sync::Arc<crate::project::Index>>>,
+    owner: std::cell::OnceCell<Option<(&'static str, String)>>,
+    /// Переменные модуля: имя и место первого присваивания.
+    globals: std::cell::OnceCell<std::collections::HashMap<String, usize>>,
 }
 
 /// Текст модуля и место метода в нём, строка и колонка с нуля. Без имени метода это начало модуля.
@@ -163,9 +183,19 @@ const OPENERS: &[&str] = &["тогда", "цикл", "иначе", "попытк
 impl<'a> Scope<'a> {
     pub fn new(text: &'a str, help: &'a Help, root: Option<&'a Path>, title: &'a str) -> Self {
         let (toks, notes) = lex(text);
-        let mut s = Self { text, help, root, title, toks, notes, methods: vec![] };
+        let mut s = Self { text, help, root, title, toks, notes, methods: vec![], known: Known::default() };
         s.methods = s.find_methods();
         s
+    }
+
+    /// Указатель выгрузки, если он уже построен.
+    fn index(&self) -> Option<&crate::project::Index> {
+        self.known.index.get_or_init(|| self.root.and_then(crate::project::ready)).as_deref()
+    }
+    /// Готовый указатель: при проверке всей выгрузки его не ищут для каждого модуля.
+    pub fn with_index(self, i: std::sync::Arc<crate::project::Index>) -> Self {
+        let _ = self.known.index.set(Some(i));
+        self
     }
 
     fn sign(&self, i: usize, s: &str) -> bool {
@@ -254,7 +284,7 @@ impl<'a> Scope<'a> {
     /// Комментарий над методом.
     fn doc(&self, m: &Method) -> Vec<&'a str> {
         let mut line = m.line;
-        while line > 0 && self.toks.iter().any(|t| t.line == line - 1 && t.low.starts_with('&')) {
+        while line > 0 && self.toks[m.from.saturating_sub(8)..m.from].iter().any(|t| t.line == line - 1 && t.low.starts_with('&')) {
             line -= 1;
         }
         let (mut out, first) = (vec![], line);
@@ -271,6 +301,10 @@ impl<'a> Scope<'a> {
 
     /// Чей это модуль: «Справочник Валюты: Модуль объекта».
     fn owner(&self) -> Option<(&'static str, String)> {
+        self.known.owner.get_or_init(|| self.find_owner()).clone()
+    }
+
+    fn find_owner(&self) -> Option<(&'static str, String)> {
         let re = regex::Regex::new(r"(?i)(Справочник|Документ|Обработка|Отчет|Отчёт|ПланВидовХарактеристик|РегистрНакопления|РегистрСведений)[\s.]+([\p{L}_][\p{L}\p{N}_]*)").unwrap();
         let c = re.captures(self.title)?;
         Some((meta::kind_of(&c[1].replace('ё', "е"))?, c[2].to_owned()))
@@ -282,6 +316,17 @@ impl<'a> Scope<'a> {
         if depth > DEEP || a >= b {
             return Ty::default();
         }
+        if let Some((d, t)) = self.known.evals.borrow().get(&(a, b))
+            && *d <= depth
+        {
+            return t.clone();
+        }
+        let ty = self.find_type(a, b, depth);
+        self.known.evals.borrow_mut().insert((a, b), (depth, ty.clone()));
+        ty
+    }
+
+    fn find_type(&self, a: usize, b: usize, depth: u8) -> Ty {
         if self.word(a, &["не", "not"]) {
             return Ty::one("Булево");
         }
@@ -437,6 +482,17 @@ impl<'a> Scope<'a> {
 
     /// Что возвращает функция модуля: по описанию, иначе по «Возврат».
     pub fn returns(&self, m: &Method, depth: u8) -> Ty {
+        if let Some((d, t)) = self.known.returns.borrow().get(&m.from)
+            && *d <= depth
+        {
+            return t.clone();
+        }
+        let ty = self.find_returns(m, depth);
+        self.known.returns.borrow_mut().insert(m.from, (depth, ty.clone()));
+        ty
+    }
+
+    fn find_returns(&self, m: &Method, depth: u8) -> Ty {
         let doc = self.doc(m);
         let mut ty = Ty::default();
         if let Some(i) = doc.iter().position(|l| l.trim().to_lowercase().starts_with("возвращаемое значение")) {
@@ -476,16 +532,31 @@ impl<'a> Scope<'a> {
 
     /// Имя без точки слева: переменная, параметр, общий модуль, глобальное свойство.
     fn name(&self, i: usize, depth: u8) -> Ty {
-        let low = self.toks[i].low.clone();
-        let own = self.variable(&low, i, depth);
-        if own != Ty::default() {
-            return own;
+        if let Some((d, t)) = self.known.names.borrow().get(&i)
+            && *d <= depth
+        {
+            return t.clone();
         }
-        self.outer(&low)
+        let low = &self.toks[i].low;
+        let mut ty = self.variable(low, i, depth);
+        if ty == Ty::default() {
+            ty = self.outer(low);
+        }
+        self.known.names.borrow_mut().insert(i, (depth, ty.clone()));
+        ty
     }
 
     /// Имя, которого нет среди переменных.
     fn outer(&self, low: &str) -> Ty {
+        if let Some(t) = self.known.outer.borrow().get(low) {
+            return t.clone();
+        }
+        let ty = self.find_outer(low);
+        self.known.outer.borrow_mut().insert(low.to_owned(), ty.clone());
+        ty
+    }
+
+    fn find_outer(&self, low: &str) -> Ty {
         if let Some((kind, name)) = self.owner() {
             let t = self.title.to_lowercase();
             let object = Ty::one(if kind.starts_with("Регистр") { format!("{kind}НаборЗаписей.{name}") } else { format!("{kind}Объект.{name}") });
@@ -516,8 +587,7 @@ impl<'a> Scope<'a> {
     }
 
     fn common_module(&self, low: &str) -> Option<String> {
-        let index = crate::project::ready(self.root?)?;
-        index.objects.iter().find(|o| o.kind == "ОбщийМодуль" && o.name.to_lowercase() == low).map(|o| o.name.clone())
+        self.index()?.find("ОбщийМодуль", low).map(|o| o.name.clone())
     }
 
     /// Тип переменной в месте `i`.
@@ -564,8 +634,21 @@ impl<'a> Scope<'a> {
         }
         if ty.names.is_empty() && method.is_some() {
             // Переменная модуля.
-            let outside = (0..self.toks.len()).filter(|k| self.method_of(*k).is_none()).find(|k| is_name(*k) && self.sign(k + 1, "="));
-            if let Some(k) = outside {
+            let all = self.known.globals.get_or_init(|| {
+                let (mut out, mut k) = (std::collections::HashMap::new(), 0);
+                while k < self.toks.len() {
+                    if let Some(m) = self.method_of(k) {
+                        k = m.to + 1;
+                        continue;
+                    }
+                    if self.toks[k].k == K::Word && (k == 0 || !self.sign(k - 1, ".")) && self.sign(k + 1, "=") {
+                        out.entry(self.toks[k].low.clone()).or_insert(k);
+                    }
+                    k += 1;
+                }
+                out
+            });
+            if let Some(&k) = all.get(low) {
                 ty = self.eval(k + 2, self.statement_end(k + 2), depth + 1);
             }
         }
@@ -653,12 +736,21 @@ impl<'a> Scope<'a> {
     }
 
     /// Реквизиты и подчинённые объекты из конфигурации.
-    pub fn own(&self, name: &str) -> Vec<Attr> {
+    pub fn own(&self, name: &str) -> std::rc::Rc<Vec<Attr>> {
+        if let Some(a) = self.known.own.borrow().get(name) {
+            return a.clone();
+        }
+        let list = std::rc::Rc::new(self.find_own(name));
+        self.known.own.borrow_mut().insert(name.to_owned(), list.clone());
+        list
+    }
+
+    fn find_own(&self, name: &str) -> Vec<Attr> {
         let Some(root) = self.root else { return vec![] };
         let mut p = name.split('.');
         let (Some(head), obj, part) = (p.next(), p.next(), p.next()) else { return vec![] };
         if let Some((_, kind)) = meta::MANAGERS.iter().find(|m| head == format!("{}Менеджер", m.0)) {
-            let Some(index) = crate::project::ready(root) else { return vec![] };
+            let Some(index) = self.index() else { return vec![] };
             return index.objects.iter().filter(|o| o.kind == *kind).map(|o| Attr { name: o.name.clone(), title: o.title.clone(), types: vec![format!("{kind}Менеджер.{}", o.name)] }).collect();
         }
         let (Some(kind), Some(obj)) = (meta::kind_of(head), obj) else { return vec![] };
@@ -685,11 +777,20 @@ impl<'a> Scope<'a> {
     }
 
     /// Экспортные методы модулей конфигурации.
-    fn exports(&self, name: &str) -> Vec<Export> {
-        if let Some(obj) = name.strip_prefix("ОбщийМодуль.") {
-            return self.root.and_then(|r| meta::module(r, obj)).unwrap_or_default();
+    fn exports(&self, name: &str) -> std::sync::Arc<Vec<Export>> {
+        if let Some(e) = self.known.exports.borrow().get(name) {
+            return e.clone();
         }
-        self.module_of(name).and_then(|m| crate::project::read(&m.1).ok()).map(|t| meta::exports(&t, false)).unwrap_or_default()
+        let list = self.find_exports(name).unwrap_or_default();
+        self.known.exports.borrow_mut().insert(name.to_owned(), list.clone());
+        list
+    }
+
+    fn find_exports(&self, name: &str) -> Option<std::sync::Arc<Vec<Export>>> {
+        if let Some(obj) = name.strip_prefix("ОбщийМодуль.") {
+            return meta::module(self.root?, obj);
+        }
+        meta::exported(&self.module_of(name)?.1)
     }
 
     /// Модуль выгрузки, где описаны методы типа: заголовок и файл.
@@ -767,7 +868,13 @@ impl<'a> Scope<'a> {
         }
         let mut out = Ty::default();
         for n in &ty.names {
-            if !called && let Some(a) = self.own(n).into_iter().find(|a| a.name.to_lowercase() == low) {
+            // Менеджеров тысячи, их берём из указателя, а не перебором.
+            if let Some((many, kind)) = n.strip_suffix("Менеджер").and_then(|h| meta::MANAGERS.iter().find(|m| m.0 == h)) {
+                let _ = many;
+                if !called && let Some(o) = self.index().and_then(|i| i.find(kind, &low)) {
+                    return Ty::one(format!("{kind}Менеджер.{}", o.name));
+                }
+            } else if !called && let Some(a) = self.own(n).iter().find(|a| a.name.to_lowercase() == low) {
                 return Ty::of(&a.types);
             }
             if low == "движения" && n.starts_with("ДокументОбъект") {
@@ -776,7 +883,7 @@ impl<'a> Scope<'a> {
             if n.starts_with("КоллекцияДвижений") && !called && let Some(r) = self.moves(n).into_iter().find(|a| a.name.to_lowercase() == low) {
                 return Ty::of(&r.types);
             }
-            if called && let Some(e) = self.exports(n).into_iter().find(|e| e.name.to_lowercase() == low) {
+            if called && let Some(e) = self.exports(n).iter().find(|e| e.name.to_lowercase() == low) {
                 return Ty::of(&e.returns);
             }
             let Some(m) = self.kind(n).and_then(|k| k.members.iter().find(|m| m.name.to_lowercase() == low || m.en.to_lowercase() == low)) else { continue };
@@ -835,6 +942,15 @@ impl<'a> Scope<'a> {
     // ---------- запросы ----------
     /// Поля последнего запроса пакета.
     pub fn query_fields(&self, text: &str) -> Vec<(String, Ty)> {
+        if let Some(f) = self.known.fields.borrow().get(text) {
+            return f.clone();
+        }
+        let list = self.find_fields(text);
+        self.known.fields.borrow_mut().insert(text.to_owned(), list.clone());
+        list
+    }
+
+    fn find_fields(&self, text: &str) -> Vec<(String, Ty)> {
         let batch = query::parse(text);
         batch.iter().rposition(|q| !q.selects.is_empty() && q.temp.is_empty()).map(|i| self.fields_of(&batch[i], &batch[..i], 0)).unwrap_or_default()
     }
@@ -1025,8 +1141,8 @@ impl<'a> Scope<'a> {
     fn members(&self, ty: &Ty, side: (bool, bool), items: &mut Vec<Value>) {
         items.extend(ty.keys.iter().map(|(n, t)| json!({"label": n, "kind": "field", "type": t.text(), "near": true})));
         for n in &ty.names {
-            items.extend(self.own(n).into_iter().chain(if n.starts_with("КоллекцияДвижений") { self.moves(n) } else { vec![] }).map(|a| json!({"label": a.name, "kind": if n.contains("Менеджер") { "value" } else { "field" }, "type": a.types.join(", "), "about": a.title, "near": true})));
-            items.extend(self.exports(n).into_iter().map(|e| json!({"label": e.name, "kind": "method", "type": e.returns.join(", "), "about": e.about, "call": !e.params.is_empty(), "method": true, "near": true})));
+            items.extend(self.own(n).iter().cloned().chain(if n.starts_with("КоллекцияДвижений") { self.moves(n) } else { vec![] }).map(|a| json!({"label": a.name, "kind": if n.contains("Менеджер") { "value" } else { "field" }, "type": a.types.join(", "), "about": a.title, "near": true})));
+            items.extend(self.exports(n).iter().map(|e| json!({"label": e.name, "kind": "method", "type": e.returns.join(", "), "about": e.about, "call": !e.params.is_empty(), "method": true, "near": true})));
             if let Some(k) = self.kind(n) {
                 items.extend(k.members.iter().filter(|m| Self::fits(m, side)).map(|m| member_item(m, n)));
             }
@@ -1208,8 +1324,8 @@ impl<'a> Scope<'a> {
                 if let Some(m) = self.kind(n).and_then(|k| k.members.iter().find(|m| m.name.to_lowercase() == *low || m.en.to_lowercase() == *low)) {
                     return Some(m.clone());
                 }
-                if let Some(e) = self.exports(n).into_iter().find(|e| e.name.to_lowercase() == *low) {
-                    return Some(from_export(e));
+                if let Some(e) = self.exports(n).iter().find(|e| e.name.to_lowercase() == *low) {
+                    return Some(from_export(e.clone()));
                 }
             }
             return None;
@@ -1280,7 +1396,7 @@ impl<'a> Scope<'a> {
 
     /// Общий реквизит есть у многих объектов, в их описании его нет.
     fn common(&self, low: &str) -> bool {
-        self.root.and_then(crate::project::ready).is_some_and(|i| i.objects.iter().any(|o| o.kind == "ОбщийРеквизит" && o.name.to_lowercase() == low))
+        self.index().is_some_and(|i| i.find("ОбщийРеквизит", low).is_some())
     }
 }
 

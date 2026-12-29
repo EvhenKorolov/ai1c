@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod ai;
 mod app;
+mod audit;
 mod bsl;
 mod config;
 mod console;
@@ -27,6 +28,7 @@ mod project;
 mod query;
 mod recall;
 mod refine;
+mod rules;
 mod samples;
 mod settings;
 mod skd;

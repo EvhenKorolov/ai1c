@@ -1,5 +1,5 @@
 //! Внешний вид: палитры, шрифты и свои элементы управления.
-use crate::config::Theme;
+use crate::config::{Accent, Theme};
 use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Response, RichText, Sense, Stroke, TextFormat, Ui, text::LayoutJob};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -82,13 +82,34 @@ const DARK: Palette = Palette {
     name: c(0x8FBFEA),
 };
 
+pub const ACCENTS: [(Accent, &str); 5] = [(Accent::Yellow, "Жёлтый"), (Accent::Blue, "Голубой"), (Accent::Green, "Зелёный"), (Accent::Violet, "Сиреневый"), (Accent::Coral, "Коралловый")];
+
+/// Цвет и чернила на нём. Те же значения стоят в style.css.
+pub fn accent(a: Accent) -> (Color32, Color32) {
+    match a {
+        Accent::Yellow => (c(0xFFD43B), c(0x2B2300)),
+        Accent::Blue => (c(0x8CC4FF), c(0x06233F)),
+        Accent::Green => (c(0x86DDA0), c(0x07301A)),
+        Accent::Violet => (c(0xC9B3FF), c(0x24104F)),
+        Accent::Coral => (c(0xFFA98C), c(0x431405)),
+    }
+}
+
+static ACCENT: std::sync::Mutex<Accent> = std::sync::Mutex::new(Accent::Yellow);
+
+pub fn set_accent(a: Accent) {
+    *ACCENT.lock().unwrap() = a;
+}
+
 pub fn pal(ui: &Ui) -> Palette {
-    if ui.visuals().dark_mode { DARK } else { LIGHT }
+    let (accent, on_accent) = accent(*ACCENT.lock().unwrap());
+    Palette { accent, on_accent, ..if ui.visuals().dark_mode { DARK } else { LIGHT } }
 }
 
 /// Значки шрифта Segoe Fluent Icons (Windows 11) или Segoe MDL2 Assets (Windows 10).
 pub mod icon {
     pub const ADD: &str = "\u{E710}";
+    pub const MINUS: &str = "\u{E738}";
     pub const SETTINGS: &str = "\u{E713}";
     pub const CLOSE: &str = "\u{E711}";
     pub const UP: &str = "\u{E74A}";
@@ -123,7 +144,7 @@ pub mod icon {
 pub fn bold() -> FontFamily {
     FontFamily::Name("bold".into())
 }
-fn icons() -> FontFamily {
+pub fn icons() -> FontFamily {
     FontFamily::Name("icons".into())
 }
 

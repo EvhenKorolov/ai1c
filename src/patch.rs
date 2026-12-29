@@ -3,14 +3,14 @@
 use crate::markup::{self, Part};
 use crate::recall;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Verdict {
     Wait,
     Yes,
     No,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Hunk {
     /// Номер первой строки в исходном тексте, с нуля.
     pub at: usize,
@@ -20,7 +20,7 @@ pub struct Hunk {
 }
 
 /// Изменения одного фрагмента модуля.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Review {
     pub title: String,
     pub original: String,
@@ -29,7 +29,7 @@ pub struct Review {
     pub mark: Option<(String, Stamp)>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Stamp {
     pub date: String,
     pub time: String,

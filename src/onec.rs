@@ -11,7 +11,7 @@ pub const NS: &str = r#"xmlns:app="http://v8.1c.ru/8.2/managed-application/core"
 pub const SCHEMA_NAME: &str = "ОсновнаяСхемаКомпоновкиДанных";
 
 /// Тексты, которые пишет модель. Процедуры целиком, без директив.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Code {
     /// По команде: процедура модуля объекта вместе со вспомогательными.
     pub object: Vec<String>,

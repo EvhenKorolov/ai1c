@@ -94,6 +94,8 @@ pub async fn once(link: Link, q: crate::make::Query, on: impl Fn(&str)) -> Resul
 pub async fn chat(
     link: Link,
     version: Option<String>,
+    // Правила команды.
+    rules: &str,
     project: Option<&Path>,
     mut history: Vec<Turn>,
     question: String,
@@ -101,7 +103,7 @@ pub async fn chat(
     extra: String,
     progress: impl Fn(Progress),
 ) -> Result<Vec<Turn>, String> {
-    let system = chat_system(version.as_deref());
+    let system = chat_system(version.as_deref()) + &crate::rules::system(rules);
     let mut budget = Role::Chat.ctx() - ANSWER_TOKENS - 200;
     let mut need = link.tokens(&system).await? + link.tokens(&question).await?;
     if need > budget {
@@ -395,7 +397,7 @@ mod tests {
         for q in [bad, "Напиши функцию: по складу и дате вернуть таблицу значений с остатками номенклатуры из регистра накопления ТоварыНаСкладах."].into_iter().take(std::env::var("AI1C_Q").map_or(9, |q| q.parse().unwrap())) {
             let t = std::time::Instant::now();
             let first = Mutex::new(None);
-            let h = chat(link.clone(), Some("8.3.16".into()), None, vec![], q.into(), String::new(), |p| {
+            let h = chat(link.clone(), Some("8.3.16".into()), "", None, vec![], q.into(), String::new(), |p| {
                 if matches!(p, Progress::Text(_)) { first.lock().unwrap().get_or_insert(t.elapsed()); }
             })
             .await

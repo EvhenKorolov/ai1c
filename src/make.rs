@@ -13,7 +13,7 @@ use std::sync::Mutex;
 /// Сколько раз вернуть модели описание с найденными ошибками.
 const RETRIES: usize = 2;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Made {
     pub spec: Spec,
     pub code: Code,

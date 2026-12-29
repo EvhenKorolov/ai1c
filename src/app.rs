@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use tokio::runtime::Runtime;
 use tokio::task::AbortHandle;
 
+pub mod history;
 mod studio;
 mod view;
 
@@ -158,8 +159,9 @@ struct Attachment {
     text: String,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum Msg {
-    User { text: String, attached: String },
+    User { text: String, attached: String, #[serde(default)] again: Option<Box<history::Again>> },
     Bot(String),
     Tool(String),
     Check(bool, String),
@@ -439,6 +441,11 @@ pub struct App {
     load_task: Option<tokio::task::AbortHandle>,
     input_focused: bool,
     dock_thread: Option<std::thread::JoinHandle<()>>,
+    /// Имя разговора в истории и папка с ними.
+    chat: String,
+    chats: PathBuf,
+    /// Отпечаток записанного разговора.
+    kept: u64,
 }
 
 struct Action {
@@ -515,7 +522,8 @@ impl Asker {
         self.sh.send(Ev::Progress(self.id, p));
     }
 
-    async fn ask(self, q: make::Query) -> Result<String, String> {
+    async fn ask(self, mut q: make::Query) -> Result<String, String> {
+        q.system.push_str(&crate::rules::system(&crate::rules::text(&self.cfg, self.client.is_none())));
         let last = std::sync::atomic::AtomicUsize::new(0);
         let place = Mutex::new(None);
         // Локальная модель пишет долго: по счётчику знаков видно, что она работает.
@@ -584,9 +592,11 @@ impl App {
             let _ = cfg.save();
         }
         look::set_theme(&cc.egui_ctx, cfg.theme);
+        look::set_accent(cfg.accent);
         let backend = cfg.backend;
         let dock = Arc::new(Dock::default());
         dock.width.store(if cfg.view == View::Chat { cfg.panel_width } else { cfg.wide_width }, SeqCst);
+        dock.set_screens(&cfg.host_screen, &cfg.panel_screen);
         dock.set_mode(cfg.dock);
         let (tx, rx) = channel();
         let (ptx, prx) = channel();
@@ -685,6 +695,9 @@ impl App {
             load_task: None,
             input_focused: false,
             dock_thread: Some(dock_thread),
+            chat: history::new_id(),
+            chats: history::folder(),
+            kept: 0,
         }
     }
 
@@ -753,6 +766,7 @@ impl App {
                         self.mode = None;
                         self.open_editor(t.1, t.0.clone(), &t.0);
                         self.desk_edit(a.prompt.to_owned(), Some(a.name), window::Code { text: t.0, from: 0, to: 0, at: 0 });
+                        self.from_desk(a.prompt);
                     } else if self.running.is_none() {
                         self.mode = None;
                         self.attached.clear();
@@ -946,6 +960,14 @@ impl App {
         };
         let mut question = String::new();
         let mut names = vec![];
+        let rules = crate::rules::text(&cfg, client.is_none());
+        let again = history::Again {
+            at: Some(self.history.len()),
+            prompt: text.clone(),
+            codes: self.attached.iter().map(|a| (a.title.clone(), a.text.clone())).collect(),
+            sample: if let Some(Mode::Sample(s)) = &self.mode { Some(s.name.clone()) } else { None },
+            ..Default::default()
+        };
         for a in self.attached.drain(..) {
             let tag = if a.title == "выделение" { "выделенный_код" } else { "модуль" };
             // Большой модуль в память локальной модели не помещается: берём то, что относится к вопросу.
@@ -964,7 +986,7 @@ impl App {
             extra = samples::library().style(&question, limit).1;
         }
         question.push_str(&text);
-        self.msgs.push(Msg::User { text: title.map_or(text, str::to_owned), attached: names.join("; ") });
+        self.msgs.push(Msg::User { text: title.map_or(text, str::to_owned), attached: names.join("; "), again: Some(Box::new(again)) });
         let project = project_dir(&cfg);
         self.status = "Думаю".into();
         self.answered = false;
@@ -995,12 +1017,13 @@ impl App {
                 (Some(c), h) => {
                     let h = if let Memory::Claude(h) = h { h } else { vec![] };
                     let question = if extra.is_empty() { question } else { format!("{extra}\n{question}") };
+                    let question = crate::rules::before(&rules, history::rules_seen(&h).as_deref()) + &question;
                     ai::chat(c, cfg.chat_model.clone(), version, project, h, question, progress).await.map(Memory::Claude)
                 }
                 (None, h) => {
                     let h = if let Memory::Local(h) = h { h } else { vec![] };
                     match sh.engine.link(Role::Chat, &cfg.local_chat, cfg.gpu, |s| progress(Progress::Status(s))).await {
-                        Ok(link) => local::chat(link, version, project.as_deref(), h, question, extra, progress).await.map(Memory::Local),
+                        Ok(link) => local::chat(link, version, &rules, project.as_deref(), h, question, extra, progress).await.map(Memory::Local),
                         Err(e) => Err(e),
                     }
                 }
@@ -1021,7 +1044,7 @@ impl App {
                             Some(c) => drop(ai::chat(c, model, version, None, vec![], q, keep).await?),
                             None => {
                                 let link = sh.engine.link(Role::Chat, &cfg.local_chat, cfg.gpu, |_| ()).await?;
-                                local::chat(link, version, None, vec![], q, String::new(), keep).await?;
+                                local::chat(link, version, "", None, vec![], q, String::new(), keep).await?;
                             }
                         }
                         Ok(out.into_inner().unwrap())
@@ -1055,11 +1078,19 @@ impl App {
             },
         };
         let (mut request, mut names) = (text.clone(), vec![]);
+        let again = history::Again {
+            at: Some(self.history.len()),
+            how: if kind == spec::Kind::Report { history::How::Report } else { history::How::Processing },
+            prompt: text.clone(),
+            codes: self.attached.iter().map(|a| (a.title.clone(), a.text.clone())).collect(),
+            prev: self.made.as_ref().is_some_and(|m| m.spec.kind == kind),
+            ..Default::default()
+        };
         for a in self.attached.drain(..) {
             request.push_str(&format!("\n\nПриложенный код для образца:\n{}", a.text));
             names.push(format!("код, строк: {}", a.text.lines().count()));
         }
-        self.msgs.push(Msg::User { text, attached: names.join("; ") });
+        self.msgs.push(Msg::User { text, attached: names.join("; "), again: Some(Box::new(again)) });
         self.status = "Думаю".into();
         self.answered = false;
         self.next_id += 1;
@@ -1118,7 +1149,8 @@ impl App {
                 }
             },
         };
-        self.msgs.push(Msg::User { text: title.map_or(text.clone(), str::to_owned), attached: format!("{}, строк: {}", code.title, code.text.lines().count()) });
+        let again = history::Again { at: Some(self.history.len()), how: history::How::Edit, prompt: text.clone(), codes: vec![(code.title.clone(), code.text.clone())], ..Default::default() };
+        self.msgs.push(Msg::User { text: title.map_or(text.clone(), str::to_owned), attached: format!("{}, строк: {}", code.title, code.text.lines().count()), again: Some(Box::new(again)) });
         self.status = "Думаю".into();
         self.answered = false;
         self.next_id += 1;
@@ -1258,6 +1290,7 @@ impl App {
         let local = c.backend == Backend::Local;
         let switched = c.backend != self.sh.cfg.lock().unwrap().backend;
         look::set_theme(ctx, c.theme);
+        look::set_accent(c.accent);
         if let Err(e) = c.save() {
             self.notice = Some(format!("Настройки не сохранены: {e}"));
         }
@@ -1265,6 +1298,7 @@ impl App {
         self.lay_out();
         if switched {
             self.history = Memory::new(if local { Backend::Local } else { Backend::Claude });
+            self.forget_memory();
             self.notice = if local { None } else { ai::client().err() };
             if !self.msgs.is_empty() {
                 self.msgs.push(Msg::Tool("Модель сменилась, прежний разговор она не видит".into()));
@@ -1573,7 +1607,7 @@ impl App {
         let mut study = None;
         for (i, m) in self.msgs.iter().enumerate() {
             ui.push_id(i, |ui| match m {
-                Msg::User { text, attached } => {
+                Msg::User { text, attached, .. } => {
                     ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
                         let max = ui.available_width() * 0.88;
                         Frame::new().fill(p.raised).corner_radius(CornerRadius { nw: 12, ne: 12, sw: 12, se: 3 }).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
@@ -1860,18 +1894,18 @@ impl App {
     #[cfg(debug_assertions)]
     pub fn demo(&mut self) {
         self.msgs = vec![
-            Msg::User { text: "Ошибки".into(), attached: "выделение, строк: 7".into() },
+            Msg::User { text: "Ошибки".into(), attached: "выделение, строк: 7".into(), again: None },
             Msg::Tool("Проверка кода: запрос выполняется в цикле".into()),
             Msg::Bot("**Ошибка:** запрос выполняется внутри цикла, `Выборка.Цена` читается без проверки.\n\n```bsl\n// Цены одним запросом\nМассив = Товары.ВыгрузитьКолонку(\"Номенклатура\");\nДля Каждого Стр Из Товары Цикл\n\tНайденная = Таблица.Найти(Стр.Номенклатура, \"Номенклатура\");\n\tЕсли Найденная <> Неопределено Тогда\n\t\tСтр.Цена = Найденная.Цена;\n\tКонецЕсли;\nКонецЦикла;\n```\nТеперь обращение к базе одно.".into()),
             Msg::Check(true, "Исправлено ошибок: 2. Проверка кода пройдена".into()),
             Msg::Check(false, "Проверьте вручную: строка 3: Не следует использовать виртуальные таблицы без параметров".into()),
-            Msg::User { text: "А если цены нет на дату документа? Напиши вариант с ценой по умолчанию из справочника".into(), attached: String::new() },
+            Msg::User { text: "А если цены нет на дату документа? Напиши вариант с ценой по умолчанию из справочника".into(), attached: String::new(), again: None },
             Msg::Error("Приложенный код не помещается в память локальной модели. Выделите одну процедуру вместо всего модуля.".into()),
         ];
         let mut spec: spec::Spec = serde_json::from_str(r#"{"имя":"ЗагрузкаЦен","заголовок":"Загрузка цен из Excel","реквизиты":[{"имя":"ИмяФайла","заголовок":"Файл","тип":"Файл"},{"имя":"ВидЦен","тип":"СправочникСсылка.ВидыЦен"},{"имя":"Дата","тип":"Дата"}],"табличные_части":[{"имя":"Товары","колонки":[{"имя":"Номенклатура","тип":"СправочникСсылка.Номенклатура"},{"имя":"Количество","тип":"Число(15,3)"},{"имя":"Цена","тип":"Число(15,2)"},{"имя":"Сумма","тип":"Число(15,2)"}]}],"команды":[{"имя":"Загрузить","что_делает":"а","читает_файл":true},{"имя":"ЗаписатьЦены","что_делает":"б"}],"при_изменении":[{"поле":"Товары.Цена","что_делает":"в"}]}"#).unwrap();
         spec.normalize();
         let made = Box::new(Made { spec, code: Default::default(), path: Some("C:\\ЗагрузкаЦен.epf".into()) });
-        self.msgs.push(Msg::User { text: "Обработка: загрузить цены из Excel и записать в регистр".into(), attached: String::new() });
+        self.msgs.push(Msg::User { text: "Обработка: загрузить цены из Excel и записать в регистр".into(), attached: String::new(), again: None });
         self.msgs.push(Msg::Made(made.clone()));
         self.msgs.push(Msg::Check(true, "Проверка кода пройдена".into()));
         self.made = Some(made);
@@ -1879,7 +1913,7 @@ impl App {
         let new = old.replace("\tДля", "\tЕсли Товары.Количество() = 0 Тогда\n\t\tВозврат;\n\tКонецЕсли;\n\tДля").replace("Стр.Цена * Стр.Количество", "Окр(Стр.Цена * Стр.Количество, 2)");
         let mut review = Review::new("метод Заполнить".into(), old.into(), &new, None);
         review.hunks[0].verdict = Verdict::Yes;
-        self.msgs.push(Msg::User { text: "Округли сумму и не считай пустую таблицу".into(), attached: "метод Заполнить, строк: 5".into() });
+        self.msgs.push(Msg::User { text: "Округли сумму и не считай пустую таблицу".into(), attached: "метод Заполнить, строк: 5".into(), again: None });
         self.msgs.push(Msg::Review(Box::new(review)));
         self.mode = Some(Mode::Edit);
         self.attached.push(Attachment { kind: Kind::Auto, title: "метод Заполнить".into(), text: "А\nБ\nВ".into() });
@@ -1936,6 +1970,9 @@ impl eframe::App for App {
             self.scale = ctx.pixels_per_point();
             self.lay_out();
         }
+        if changed && self.running.is_none() && !self.applying {
+            self.keep_chat();
+        }
         self.push(ctx, changed);
     }
 
@@ -1959,6 +1996,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.keep_chat();
         self.sh.console.close();
         if let State::Ready(s) = &self.update
             && self.sh.cfg.lock().unwrap().update

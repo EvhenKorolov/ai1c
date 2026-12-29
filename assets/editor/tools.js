@@ -39,7 +39,7 @@ const Meta = (() => {
     if (current !== `${k}.${name}`) return;
     const jump = full => { const [a, b] = full.split('.'); return b && (() => show(a, b)); };
     const made = el('div.made', {}), used = el('div', {});
-    const flags = !k.startsWith('Регистр') ? '' : [o.periodic && 'периодический', o.recorder && 'подчинён регистратору', o.balance && 'остатки', o.kind === 'РегистрНакопления' && !o.balance && 'обороты', o.correspondence && 'корреспонденция'].filter(Boolean).join(', ');
+    const flags = !k.startsWith('Регистр') ? '' : [o.periodic && 'периодический', o.recorder && 'подчинён регистратору', k === 'РегистрНакопления' && (o.balance ? 'остатки' : 'обороты'), o.correspondence && 'корреспонденция'].filter(Boolean).join(', ');
     let doc = o.documents?.[0] || '';
     const write = async what => {
       try {
@@ -66,15 +66,15 @@ const Meta = (() => {
       el('div.row', {}, el('button.small', { onclick: usage }, icon('search', 14), 'Где используется'), (object || set) && el('button.small', { title: 'Новый код с подсказками по реквизитам этого объекта', onclick: () => start(`${k} ${name}: ${object ? 'Модуль объекта' : 'Модуль набора записей'}`) }, icon('plus', 14), object ? 'Писать модуль объекта' : 'Писать модуль набора')),
       o.actions?.length > 0 && el('div.gen', {}, el('small', { text: 'Готовый код' }), o.documents && el('button.chip', { title: 'Документ, из которого берутся значения', onclick: e => { const b = e.currentTarget; openMenu(b, [['close', 'Без документа', '', () => { doc = ''; b.lastChild.textContent = 'Без документа'; }, !doc], ...o.documents.map(d => ['doc', d, '', () => { doc = d; b.lastChild.textContent = d; }, d === doc])]); } }, icon('doc', 14), el('span', { text: doc || 'Без документа' })), el('div.row', {}, ...o.actions.map(([id, t]) => el('button.small', { onclick: () => write(id) }, t)))),
       made, used,
-      attrs('Измерения', o.dims, true), attrs('Ресурсы', o.res, true), attrs('Реквизиты', o.attrs, true), ...(o.sections || []).map(s => attrs(`Табличная часть ${s.name}`, s.attrs)), attrs('Стандартные реквизиты', o.fixed),
+      attrs('Измерения', o.dims, true), attrs('Ресурсы', o.res, true), attrs('Реквизиты', o.attrs, true), ...(o.sections || []).map(s => attrs(`Табличная часть ${s.name}`, s.attrs)), plain('Предопределённые', o.fixed, f => row(f)),
       plain('Значения', o.values, v => row(typeof v === 'string' ? v : v.name, v.title)), plain('Таблицы для запросов', o.tables, t => row(`${k}.${name}.${t.name}`, t.args.join(', '))),
-      plain('Методы', o.exports, m => row(m.name, m.params?.map(p => p.name).join(', '))), ...(o.rows || []).map(([a, b]) => row(a, b)),
+      plain('Методы', o.exports, m => row(m.name, m.params?.join(', '))), ...(o.rows || []).map(([a, b]) => row(a, b)),
       plain('Движения', o.moves, m => row(m, '', jump(m))), plain('Документы с движениями', o.documents, d => row(d, '', () => show('Документ', d))), plain('Владельцы', o.owners, m => row(m, '', jump(m))), plain('Формы', o.forms, f => row(f)),
       plain('Подписки на события', o.subscriptions, s => row(s.name, `${s.event}: ${s.handler}`)), plain('Права ролей', o.rights, r => row(r.role, r.rights.join(', ') + (r.limited ? '. С ограничением строк' : ''))), plain('Подсистемы', o.subsystems, s => row(s)),
     ].filter(Boolean));
     box.scrollTop = 0;
   }
-  return { shown() { if (!built) build(); if (stale) find(); $('mfind').focus(); }, reset() { stale = true; if (built && tab === 'meta') find(); } };
+  return { shown() { if (!built) build(); if (stale) find(); $('mfind').focus(); }, open: (k, name) => show(k, name), reset() { stale = true; if (built && tab === 'meta') find(); } };
 })();
 
 const Syntax = (() => {

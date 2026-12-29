@@ -236,6 +236,72 @@ pub fn work_area(w: Win) -> RECT {
     mi.rcWork
 }
 
+/// Монитор: имя в Windows, место на рабочем столе без панели задач и весь целиком.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Screen {
+    pub name: String,
+    pub work: RECT,
+    pub all: RECT,
+    pub main: bool,
+}
+
+/// Подключённые мониторы слева направо.
+pub fn screens() -> Vec<Screen> {
+    unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(m, &mut mi as *mut _ as *mut MONITORINFO) }.as_bool() {
+            let i = mi.monitorInfo;
+            let end = mi.szDevice.iter().position(|c| *c == 0).unwrap_or(mi.szDevice.len());
+            let out = unsafe { &mut *(out.0 as *mut Vec<Screen>) };
+            // 1: MONITORINFOF_PRIMARY
+            out.push(Screen { name: String::from_utf16_lossy(&mi.szDevice[..end]), work: i.rcWork, all: i.rcMonitor, main: i.dwFlags & 1 != 0 });
+        }
+        true.into()
+    }
+    let mut out: Vec<Screen> = vec![];
+    let _ = unsafe { EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut out as *mut _ as isize)) };
+    out.sort_by_key(|s| (s.all.left, s.all.top));
+    out
+}
+
+/// Какой монитор конфигуратору, а какой панели. None: монитор один.
+pub fn pair(list: &[Screen], host: &str, panel: &str) -> Option<(usize, usize)> {
+    let named = |n: &str| list.iter().position(|s| s.name == n);
+    let other = |not: usize| (0..list.len()).find(|i| *i != not);
+    let main = list.iter().position(|s| s.main).unwrap_or(0);
+    match (named(host), named(panel)) {
+        (Some(h), Some(p)) if h != p => Some((h, p)),
+        (Some(h), _) => Some((h, other(h)?)),
+        (None, Some(p)) => Some((if main != p { main } else { other(p)? }, p)),
+        (None, None) => Some((main, other(main)?)),
+    }
+}
+
+/// Поставить конфигуратор на монитор и развернуть.
+fn send_to(host: Win, work: RECT) {
+    unsafe {
+        let there = work_area(host) == work;
+        if there && IsZoomed(host.h()).as_bool() {
+            return;
+        }
+        let front = foreground();
+        if !there {
+            // Развёрнутое окно между мониторами не переносится, сначала возвращаем обычный размер.
+            if IsZoomed(host.h()).as_bool() {
+                let _ = ShowWindow(host.h(), SW_SHOWNOACTIVATE);
+            }
+            let (w, h) = (work.right - work.left, work.bottom - work.top);
+            let _ = SetWindowPos(host.h(), None, work.left + w / 20, work.top + h / 20, w * 9 / 10, h * 9 / 10, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        let _ = ShowWindow(host.h(), SW_MAXIMIZE);
+        // Разворачивание делает окно активным, а человек мог работать в другом.
+        if front != host && front.alive() {
+            let _ = SetForegroundWindow(front.h());
+        }
+    }
+}
+
 /// Меньше этого конфигуратор сжимать нельзя: его окна перестают помещаться.
 const HOST_MIN: i32 = 640;
 
@@ -261,7 +327,7 @@ pub fn panel_rect(host: RECT, work: RECT, width: i32, mode: DockMode, scale: f32
             RECT { left: (right - width).max(host.left), top, right, bottom: bottom.max(top + 200) }
         }
         // Свободное окно человек ставит сам, здесь только место для первого показа.
-        DockMode::Free => {
+        DockMode::Free | DockMode::Screens => {
             let left = (host.right - width - 40).max(work.left);
             RECT { left, top: (host.top + 60).min(work.bottom - 400), right: left + width, bottom: (host.bottom - 60).min(work.bottom) }
         }
@@ -340,6 +406,12 @@ pub struct Dock {
     /// Конфигуратор, выбранный в списке панели.
     pub wanted: AtomicIsize,
     pub stop: AtomicBool,
+    /// Панель свёрнута в узкую полоску.
+    pub small: AtomicBool,
+    /// Имена мониторов конфигуратора и панели из настроек.
+    names: std::sync::Mutex<(String, String)>,
+    /// Их рабочие области. None: монитор один, и панель стоит рядом с конфигуратором.
+    split: std::sync::Mutex<Option<(RECT, RECT)>>,
     /// Конфигуратор, чьи размеры изменены нами, и его исходное положение.
     saved: std::sync::Mutex<Option<(Win, WINDOWPLACEMENT)>>,
 }
@@ -355,6 +427,7 @@ impl Dock {
         match self.mode.load(SeqCst) {
             1 => DockMode::Inside,
             2 => DockMode::Free,
+            3 if self.split.lock().unwrap().is_some() => DockMode::Screens,
             _ => DockMode::Beside,
         }
     }
@@ -363,13 +436,36 @@ impl Dock {
             DockMode::Beside => 0,
             DockMode::Inside => 1,
             DockMode::Free => 2,
+            DockMode::Screens => 3,
         };
         self.mode.store(n, SeqCst);
     }
 
+    pub fn set_screens(&self, host: &str, panel: &str) {
+        *self.names.lock().unwrap() = (host.into(), panel.into());
+        self.look_around();
+    }
+
+    /// Подключено хотя бы два монитора.
+    pub fn two(&self) -> bool {
+        self.split.lock().unwrap().is_some()
+    }
+
+    /// Монитор могли подключить или отключить.
+    fn look_around(&self) {
+        let list = screens();
+        let (h, p) = self.names.lock().unwrap().clone();
+        *self.split.lock().unwrap() = pair(&list, &h, &p).map(|(h, p)| (list[h].work, list[p].work));
+    }
+
+    /// Панель стоит отдельно от конфигуратора.
+    pub fn apart(&self) -> bool {
+        matches!(self.mode(), DockMode::Free | DockMode::Screens)
+    }
+
     /// Окно двигает человек: отдельный режим или конфигуратора ещё нет.
     pub fn loose(&self) -> bool {
-        self.mode() == DockMode::Free || self.host().is_none()
+        self.apart() || self.host().is_none()
     }
 
     /// Поставить свободное окно. `width`: прошлая ширина, None при первом показе.
@@ -429,6 +525,10 @@ impl Dock {
         let mut free_width = None;
         let mut alone: Option<i32> = None;
         let mut on_taskbar = None;
+        // Режим двух экранов: куда поставили панель, сколько проверок места осталось, какие конфигураторы уже разнесены.
+        let mut set: Option<RECT> = None;
+        let mut settle = 0u8;
+        let mut sent: Vec<(Win, RECT)> = vec![];
         let mut tick = 0u32;
         while !self.stop.load(SeqCst) {
             std::thread::sleep(Duration::from_millis(15));
@@ -459,6 +559,64 @@ impl Dock {
                 room_for = None;
                 last = None;
                 changed(host);
+            }
+            if tick % 128 == 0 {
+                self.look_around();
+            }
+            let split = *self.split.lock().unwrap();
+            if self.mode() == DockMode::Screens
+                && let Some((to, mut want)) = split
+            {
+                if self.small.load(SeqCst) {
+                    want.left = want.right - self.width.load(SeqCst);
+                }
+                if host.is_none() && self.host.swap(0, SeqCst) != 0 {
+                    changed(None);
+                }
+                if on_taskbar != Some(true) {
+                    taskbar(panel, true);
+                    on_taskbar = Some(true);
+                }
+                unsafe {
+                    if !IsWindowVisible(panel.h()).as_bool() {
+                        let _ = ShowWindow(panel.h(), SW_SHOWNOACTIVATE);
+                    }
+                    if !IsIconic(panel.h()).as_bool() {
+                        if set != Some(want) {
+                            (set, settle) = (Some(want), 4);
+                        }
+                        // На мониторе с другим масштабом окно после переноса меняет размер само, поэтому место сверяем ещё несколько раз.
+                        if settle > 0 && (settle == 4 || tick % 10 == 0) {
+                            settle -= 1;
+                            if panel.rect() != want {
+                                let _ = SetWindowPos(panel.h(), None, want.left, want.top, want.right - want.left, want.bottom - want.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                            }
+                        }
+                        // Вместе с конфигуратором показываем и панель, если её закрыли другие окна.
+                        if let Some(h) = host
+                            && fg == h
+                            && last_fg != h
+                            && !is_above(panel, h)
+                        {
+                            let above = GetWindow(h.h(), GW_HWNDPREV).ok().filter(|a| *a != panel.h());
+                            let _ = SetWindowPos(panel.h(), Some(above.unwrap_or(HWND_TOP)), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                        }
+                    }
+                    // Каждый конфигуратор ставим на место один раз, дальше им распоряжается человек.
+                    if let Some(h) = host.filter(|h| !IsIconic(h.h()).as_bool() && !sent.contains(&(*h, to))) {
+                        self.restore_host();
+                        send_to(h, to);
+                        sent.retain(|s| s.0 != h && s.0.alive());
+                        sent.push((h, to));
+                    }
+                }
+                // При возврате к другому режиму окно начинает с места, где стоит сейчас.
+                (free_width, alone, room_for, last) = (Some(0), Some(0), None, None);
+                last_fg = fg;
+                continue;
+            }
+            if set.take().is_some() {
+                sent.clear();
             }
             let Some(h) = host else {
                 if self.host.swap(0, SeqCst) != 0 {
@@ -612,6 +770,20 @@ mod tests {
         assert_eq!(centered(r(0, 0, 1024, 700), 1100, 1.0), r(0, 28, 1024, 672));
         assert_eq!(widened(r(1480, 0, 1920, 1040), work, 1100), r(820, 0, 1920, 1040));
         assert_eq!(widened(r(100, 50, 600, 900), work, 1100), r(100, 50, 1200, 900));
+    }
+    #[test]
+    fn splits_screens() {
+        let s = |name: &str, left: i32, main: bool| Screen { name: name.into(), work: r(left, 0, left + 1920, 1040), all: r(left, 0, left + 1920, 1080), main };
+        let two = [s("B", -1920, false), s("A", 0, true)];
+        assert_eq!(pair(&two, "", ""), Some((1, 0)));
+        assert_eq!(pair(&two, "B", ""), Some((0, 1)));
+        assert_eq!(pair(&two, "", "A"), Some((0, 1)));
+        // Одинаковые или пропавшие имена: конфигуратор и панель всё равно на разных.
+        assert_eq!(pair(&two, "B", "B"), Some((0, 1)));
+        assert_eq!(pair(&two, "X", "Y"), Some((1, 0)));
+        assert_eq!(pair(&two[1..], "A", "B"), None);
+        let three = [s("B", -1920, false), s("A", 0, true), s("C", 1920, false)];
+        assert_eq!(pair(&three, "A", "C"), Some((1, 2)));
     }
     #[test]
     fn titles() {

@@ -12,14 +12,16 @@ const call = (what, arg = {}) => wait(n => send({ type: 'call', n, what, arg }))
 function replied(m) { const w = waits.get(m.n); waits.delete(m.n); if (w) m.error === undefined ? w[0](m.value) : w[1](new Error(m.error)); }
 
 // Вкладки справа: код, запрос, метаданные, справка.
-const TABS = [['code', 'Код'], ['query', 'Запрос'], ['meta', 'Метаданные'], ['help', 'Справка']];
+const TABS = [['code', 'Код'], ['query', 'Запрос'], ['meta', 'Метаданные'], ['audit', 'Проверка'], ['help', 'Справка']];
 let tab = 'code';
 function showTab(t) {
   tab = t;
   TABS.forEach(([id]) => { $('t-' + id).hidden = id !== t; });
   $('tabs').replaceChildren(...TABS.map(([id, name]) => el('button', { role: 'tab', 'aria-selected': String(id === t), text: name, onclick: () => { showTab(id); if (S.view === 'chat') send({ type: 'view', v: 'split' }); } })));
+  $('tabs').querySelector('[aria-selected=true]').scrollIntoView({ block: 'nearest', inline: 'nearest' });
   if (t === 'query') Query.shown();
   if (t === 'meta') Meta.shown();
+  if (t === 'audit') Audit.shown();
   if (t === 'help') Syntax.shown();
 }
 
@@ -94,7 +96,9 @@ const Outer = (() => {
 })();
 
 const Code = (() => {
-  let monaco, editor, differ, model, original, names = {}, waiting = null;
+  let monaco, editor, differ, model, original, blank, names = {}, waiting = [];
+  // Открытый код: у каждой вкладки своя модель Monaco, поэтому отмена и место в тексте у них свои.
+  let all = [], me = null, tabs = 0;
   let open = false, fresh = false, writable = true, title = '', base = '', hunks = [], busy = false, saving = false, linted = 0, timer, quiet = false, mode = 'edit';
   let draft = false, put = null, lints = [], slips = [], perf = null, before = null, looked = 0, ptab = 'notes', asked = false, looking, tall = false;
   const unfolded = new Set();
@@ -176,10 +180,100 @@ const Code = (() => {
     setMode('edit');
     list.forEach((h, k) => mark(h, place[k]));
     hunks = list;
-    if (place.length) editor.revealLineInCenter(place[0]);
     check();
     refresh();
+    // Место под редактор меняется вместе с полоской «Правок», поэтому прокручиваем после неё.
+    if (place.length) requestAnimationFrame(() => requestAnimationFrame(() => editor.revealLineInCenter(place[0])));
   }
+
+  // Снять предложенные правки, вернуть прежний текст и сами правки: на другой вкладке их не видно.
+  function unpropose() {
+    const lines = text().split('\n'), out = [], list = [];
+    let i = 0;
+    for (const h of hunks.map(h => [h, h.deco.getRange(0)]).sort((a, b) => a[1].startLineNumber - b[1].startLineNumber)) {
+      const [o, at] = h, from = o.end ? lines.length : at.startLineNumber - 1, to = o.new.length ? at.endLineNumber : from;
+      out.push(...lines.slice(i, from));
+      list.push({ at: out.length, old: o.old, new: lines.slice(from, to) });
+      out.push(...o.old);
+      i = to;
+    }
+    out.push(...lines.slice(i));
+    [...hunks].forEach(drop);
+    quiet = true;
+    model.pushEditOperations([], [{ range: model.getFullModelRange(), text: out.join('\n') }], () => null);
+    quiet = false;
+    return list;
+  }
+
+  // ---------- вкладки ----------
+  const METHOD = /^[ \t]*(?:(?:асинх|async)[ \t]+)?(?:процедура|функция|procedure|function)[ \t]+([\wА-Яа-яЁёІіЇї]+)/gim;
+  const methods = t => [...t.matchAll(METHOD)].map(m => m[1].toLowerCase());
+  const now1 = t => t === me ? text() : t.model.getValue(1);
+  const touched = t => t.offers.length > 0 || now1(t) !== (t === me ? base : t.base);
+  // Из конфигуратора модули приходят без имени: различаем их по первому методу.
+  const label = t => {
+    if (t.draft) return 'Новый код';
+    if (t.named !== t.base) { t.named = t.base; const m = t.title === 'модуль' && [...t.base.matchAll(METHOD)][0]; t.label = m ? `${t.title} · ${m[1]}` : t.title; }
+    return t.label;
+  };
+  // Тот же модуль, взятый ещё раз после изменений в конфигураторе.
+  function kin(t, m) {
+    if (t.draft || m.draft || t.title !== m.title || t.writable !== m.writable || touched(t)) return false;
+    const a = new Set(methods(t.base)), b = methods(m.text), both = b.filter(x => a.has(x)).length;
+    return a.size && b.length ? both * 2 >= Math.min(a.size, b.length) : m.title !== 'модуль';
+  }
+  function stash() {
+    if (!me) return;
+    me.offers = hunks.length ? unpropose() : [];
+    me.base = base;
+    me.view = editor.saveViewState();
+    unplace();
+    clean();
+  }
+  function take(t) {
+    me = t;
+    ({ title, base, writable, draft, model } = t);
+    editor.setModel(model);
+    editor.updateOptions({ readOnly: !writable });
+    if (t.view) editor.restoreViewState(t.view); else editor.setScrollTop(0);
+    state = 'wait';
+    fresh = !t.seen;
+    t.seen = true;
+    say('');
+    send({ type: 'front', title, base, writable, draft });
+    const offers = t.offers;
+    t.offers = [];
+    if (offers.length) propose(offers); else check();
+    refresh();
+    drawContext();
+  }
+  function to(t) {
+    if (t === me || !t) return;
+    if (busy || saving) return say('Дождитесь окончания работы с этим кодом', true);
+    setMode('edit');
+    stash();
+    take(t);
+    editor.focus();
+  }
+  const side = d => { if (all.length > 1) to(all[(all.indexOf(me) + d + all.length) % all.length]); };
+  let seen = null;
+  function strip() {
+    const box = $('sheets');
+    box.hidden = all.length < 2;
+    if (box.hidden) return;
+    swap(box, ...all.map(t => el('div.leaf' + (t === me ? '.on' : ''), { 'data-n': String(t.n) },
+      el('button', { role: 'tab', 'aria-selected': String(t === me), title: t.writable ? label(t) : label(t) + ', только просмотр', onclick: () => to(t), onauxclick: e => { if (e.button === 1) close(t); } }, el('span', { text: label(t) }), !t.draft && t.writable && touched(t) && el('i', { title: 'Есть незаписанные правки' })),
+      el('button.tool', { title: 'Закрыть', 'aria-label': 'Закрыть: ' + label(t), onclick: () => close(t) }, icon('close', 12)))),
+      ...(all.some(t => t.draft) ? [] : [el('button.tool', { title: 'Новый код', 'aria-label': 'Новый код', onclick: () => send({ type: 'draft' }) }, icon('plus', 15))]));
+    if (seen !== me) { seen = me; box.querySelector('.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }
+  }
+  addEventListener('keydown', e => {
+    const d = e.ctrlKey && !e.shiftKey && !e.altKey && { PageUp: -1, PageDown: 1 }[e.key];
+    if (!d || !open || tab !== 'code' || all.length < 2) return;
+    e.preventDefault();
+    e.stopPropagation();
+    side(d);
+  }, true);
 
   // ---------- где работает AI ----------
   const badge = (id, label, cls = '') => {
@@ -199,6 +293,29 @@ const Code = (() => {
     spotLine = a;
   }
   function unplace() { marks?.clear(); spot?.hide(); spotLine = 0; }
+
+  // ---------- незаписанные правки ----------
+  // Пока правки не записаны, их копии лежат в 'desks'. Закрыли вкладку или помощника: копия уходит в 'lost', её можно вернуть.
+  let keeping = 0;
+  const kept = k => { try { return JSON.parse(localStorage.getItem(k)) || []; } catch { return []; } };
+  const store = (k, list) => { try { list.length ? localStorage.setItem(k, JSON.stringify(list)) : localStorage.removeItem(k); } catch { /* очень большой модуль: хранить негде */ } };
+  function keep() {
+    clearTimeout(keeping);
+    keeping = 0;
+    store('desks', all.filter(t => t.writable && !t.draft).map(t => ({ title: t.title, base: t === me ? base : t.base, text: now1(t) })).filter(t => t.text !== t.base && t.text.trim()));
+  }
+  function lose(list) {
+    if (list.length) store('lost', [...list, ...kept('lost').filter(o => !list.some(n => n.title === o.title && n.text === o.text))].slice(0, 10));
+    drawLost();
+  }
+  function drawLost() {
+    const [d, ...more] = kept('lost');
+    $('lost').hidden = !d;
+    if (!d) return;
+    const drop = () => { store('lost', more); drawLost(); };
+    $('lost').replaceChildren(icon('undo', 17), el('span', { text: `Правки не записаны в модуль: ${d.title}${more.length ? `, и ещё ${more.length}` : ''}`, title: d.title }), el('button', { text: 'Не нужны', onclick: drop }),
+      el('button.primary', { text: 'Вернуть', onclick: () => { if (S.running || busy || saving) return trouble('Модель занята'), say('Модель занята'); drop(); send({ type: 'reopen', ...d }); } }));
+  }
 
   // ---------- вид ----------
   function setMode(m) {
@@ -241,6 +358,8 @@ const Code = (() => {
     if (!open || !editor) return;
     const n = hunks.length, changed = text() !== base, ctx = localStorage.getItem('draftctx') || '';
     if (draft && !n) localStorage.setItem('draft', text());
+    if (!draft && !keeping) keeping = setTimeout(keep, 400);
+    strip();
     $('title').textContent = draft ? 'Новый код' + (ctx ? ` · ${ctx}` : '') : title + (changed ? ' •' : '');
     $('title').title = draft ? 'Черновик хранится в помощнике, пока вы его не очистите' : writable ? title : title + ', только просмотр';
     $('offer').hidden = !n;
@@ -262,9 +381,9 @@ const Code = (() => {
     const t = (i, label, f, off) => el('button.tool', { title: label, 'aria-label': label, disabled: off, onclick: f }, icon(i, 17));
     const none = !n && mode !== 'diff' && !shown.length;
     const runs = Runner.busy();
-    $('codetools').replaceChildren(el('button.tool.run' + (runs ? '.on' : ''), { title: runs ? 'Не ждать окончания' : 'Выполнить в базе 1С, Ctrl+Enter', 'aria-label': runs ? 'Не ждать окончания' : 'Выполнить код', disabled: !text().trim() || n > 0 || busy, onclick: e => Runner.start(e.currentTarget) }, icon(runs ? 'stop' : 'play', 17)), el('i.sep'), t('prev', `Назад: ${what}`, () => step(-1), none), t('down', `Дальше: ${what}`, () => step(1), none), el('i.sep'),
+    swap($('codetools'), el('button.tool.run' + (runs ? '.on' : ''), { title: runs ? 'Не ждать окончания' : 'Выполнить в базе 1С, Ctrl+Enter', 'aria-label': runs ? 'Не ждать окончания' : 'Выполнить код', disabled: !text().trim() || n > 0 || busy, onclick: e => Runner.start(e.currentTarget) }, icon(runs ? 'stop' : 'play', 17)), el('i.sep'), t('prev', `Назад: ${what}`, () => step(-1), none), t('down', `Дальше: ${what}`, () => step(1), none), el('i.sep'),
       t('shield', 'Исправить замечания', () => job('fix'), locked() || n > 0 || !notes.length || state === 'none'), t('format', 'Форматировать код', () => job('format'), locked() || n > 0 || state === 'none'), ghostButton(), t('graph', 'Схема: кто кого вызывает', () => toggle('map')), t('dots', 'Другие действия', more), el('i.sep'),
-      t('close', draft ? 'Закрыть. Черновик сохранится' : 'Закрыть код', close, busy || saving));
+      t('close', draft ? 'Закрыть. Черновик сохранится' : 'Закрыть код', () => close(), busy || saving));
     const s = $('save');
     s.replaceChildren(icon(writable ? 'insert' : 'copy', 16), saving ? 'Записываю' : draft ? 'В модуль' : writable ? 'Вставить в модуль' : 'Копировать код');
     s.disabled = busy || saving || (draft ? n > 0 || !text().trim() : writable && (n > 0 || !changed));
@@ -276,16 +395,31 @@ const Code = (() => {
     $('ask').disabled = busy || !writable;
     problems();
   }
-  function close() {
-    open = draft = false;
-    clearTimeout(timer);
-    clearTimeout(looking);
-    setMode('edit');
-    setText('');
-    clean();
-    draw();
-    send({ type: 'shut' });
-    drawContext();
+  function close(t = me) {
+    if (!t || t === me && (busy || saving)) return;
+    if (t.writable && !t.draft && now1(t) !== (t === me ? base : t.base) && now1(t).trim()) lose([{ title: t.title, base: t === me ? base : t.base, text: now1(t) }]);
+    const i = all.indexOf(t);
+    all.splice(i, 1);
+    if (t === me) {
+      setMode('edit');
+      [...hunks].forEach(drop);
+      clean();
+      me = null;
+      if (all.length) take(all[i] || all[i - 1]);
+      else {
+        open = draft = false;
+        clearTimeout(timer);
+        clearTimeout(looking);
+        model = blank;
+        editor.setModel(blank);
+        draw();
+        send({ type: 'shut' });
+        drawContext();
+      }
+    }
+    t.model.dispose();
+    keep();
+    refresh();
   }
   function draw() { $('desk').hidden = !open; $('empty').hidden = open; }
   function say(t, bad) { if (bad && t) trouble(t); $('status').textContent = t || ''; $('status').className = bad ? 'bad' : ''; if (bad && t) { $('status').animate([{ transform: 'translateX(-4px)' }, { transform: 'translateX(4px)' }, { transform: 'none' }], 160); } }
@@ -303,7 +437,7 @@ const Code = (() => {
       ['chat', 'Список методов', 'Ctrl+Alt+P', () => run('editor.action.quickOutline')], ['data', 'Запрос под курсором', 'Открыть на вкладке «Запрос»', () => Query.fromCode()], ['help', 'Справка по слову', 'Ctrl+F1', () => Syntax.word(word())],
       free && ['doc', 'Добавить описания', 'Комментарии к процедурам и функциям', () => job('describe')], free && ['bolt', 'Ускорить весь код', 'AI перепишет медленные места', () => faster(null)], ['spark', 'Дополнить код', 'Alt+\\', () => run('editor.action.inlineSuggest.trigger')],
       ['folder', 'Открыть файл', 'Код .bsl попадёт к каретке', () => call('load').then(t => { if (t !== null) add(t); }).catch(e => say(e.message, true))], ['save', 'Сохранить в файл', '', () => call('save', { text: text(), name: 'Код.bsl' }).then(n => { if (n) say('Сохранено: ' + n); }).catch(e => say(e.message, true))],
-      !draft && ['plus', 'Новый код', 'Чистый лист, модуль закроется', () => send({ type: 'draft' })], draft && ctx && ['close', 'Сбросить контекст', ctx, () => { localStorage.removeItem('draftctx'); check(); refresh(); }],
+      !draft && ['plus', 'Новый код', 'Чистый лист в соседней вкладке', () => send({ type: 'draft' })], draft && ctx && ['close', 'Сбросить контекст', ctx, () => { localStorage.removeItem('draftctx'); check(); refresh(); }],
       draft && free && ['trash', 'Очистить черновик', 'Вернуть можно через Ctrl+Z', () => { editor.pushUndoStop(); editor.executeEdits('ai1c', [{ range: model.getFullModelRange(), text: '' }]); editor.pushUndoStop(); }]].filter(Boolean));
   }
   const word = () => { const s = editor.getSelection(); return s.isEmpty() ? model.getWordAtPosition(editor.getPosition())?.word || '' : model.getValueInRange(s).slice(0, 80); };
@@ -416,7 +550,7 @@ const Code = (() => {
 
   // ---------- Monaco ----------
   const options = () => ({
-    automaticLayout: true, tabSize: 4, insertSpaces: false, detectIndentation: false, fontFamily: 'Consolas, monospace', fontSize: 14, minimap: { enabled: false }, scrollBeyondLastLine: false, renderWhitespace: 'none',
+    automaticLayout: true, tabSize: 4, insertSpaces: false, detectIndentation: false, fontFamily: 'Consolas, monospace', fontSize: S.fonts?.[1] || 14, minimap: { enabled: false }, scrollBeyondLastLine: false, renderWhitespace: 'none',
     unicodeHighlight: { ambiguousCharacters: false, invisibleCharacters: true }, wordBasedSuggestions: 'currentDocument', fixedOverflowWidgets: true, folding: true, lineNumbersMinChars: 4,
     stickyScroll: { enabled: true, maxLineCount: 3 }, smoothScrolling: !calm.matches, cursorSmoothCaretAnimation: calm.matches ? 'off' : 'on', padding: { top: 8 },
     bracketPairColorization: { enabled: false }, quickSuggestions: { other: true, comments: false, strings: true }, inlineSuggest: { enabled: true }, suggest: { showStatusBar: false, preview: false }, parameterHints: { enabled: true }, guides: { indentation: true }, renderLineHighlight: 'all', scrollbar: { verticalScrollbarSize: 10, horizontalScrollbarSize: 10 },
@@ -432,9 +566,8 @@ const Code = (() => {
       Outer.setup(m);
       setupQuery(m);
       Theme.setup(m);
-      const make = () => { const x = m.editor.createModel('', 'bsl'); x.setEOL(m.editor.EndOfLineSequence.LF); x.updateOptions({ tabSize: 4, insertSpaces: false }); return x; };
-      model = make();
-      original = make();
+      model = blank = leaf('');
+      original = leaf('');
       editor = m.editor.create($('editor'), { ...options(), model, detectIndentation: false });
       editor.onDidChangeModelContent(() => { if (!quiet) { check(); refresh(); drawContext(); } });
       let sel;
@@ -450,32 +583,42 @@ const Code = (() => {
       m.editor.registerCommand('ai1c.faster', (_, line) => faster(line));
       m.editor.registerCommand('ai1c.repair', (_, line, text) => repair(line, text));
       ready.forEach(f => f(m));
-      const w = waiting;
-      waiting = null;
-      if (w) show(w);
+      waiting.splice(0).forEach(show);
     }));
   }
   const ready = [], theme = dark => Theme.follow(dark);
+  function leaf(t) {
+    const x = monaco.editor.createModel(t, 'bsl');
+    x.setEOL(monaco.editor.EndOfLineSequence.LF);
+    x.updateOptions({ tabSize: 4, insertSpaces: false });
+    return x;
+  }
+  // Показать код: на его вкладке, если он уже открыт, иначе на новой.
   function show(m) {
-    open = true;
-    draft = Boolean(m.draft);
+    m = { draft: false, hunks: [], ...m };
+    const free = busy || saving;
+    let t = all.find(t => m.draft ? t.draft : !t.draft && t.title === m.title && t.writable === m.writable && (t === me ? base : t.base) === m.text && (!m.hunks.length || !touched(t)));
+    if (!t && (t = all.find(t => kin(t, m) && !(free && t === me)))) {
+      t.model.setValue(m.text);
+      Object.assign(t, { base: m.text, offers: [], view: null, seen: false });
+      if (t === me) base = m.text;
+    }
+    if (!t) {
+      all.push(t = { n: ++tabs, title: m.title, base: m.text, writable: m.writable, draft: m.draft, model: leaf(m.text), offers: [], view: null });
+      // Много вкладок не нужно никому: старые без правок закрываются сами.
+      const old = all.length > 12 && all.find(o => o !== t && o !== me && !o.draft && !touched(o));
+      if (old) close(old);
+    }
     showTab('code');
+    // Модель правит открытый код или он записывается: новую вкладку кладём рядом.
+    if (free && t !== me) { t.offers = m.hunks; return strip(); }
+    open = true;
     draw();
     setMode('edit');
-    title = m.title;
-    writable = m.writable;
-    base = m.text;
-    busy = saving = false;
-    clean();
-    state = 'wait';
-    fresh = true;
-    editor.updateOptions({ readOnly: !writable });
-    setText(m.text);
-    editor.setScrollTop(0);
-    say('');
-    if (m.hunks.length) propose(m.hunks); else check();
-    refresh();
-    drawContext();
+    if (t !== me) stash();
+    if (t !== me || !t.seen) take(t);
+    if (m.hunks.length) propose(m.hunks);
+    if (m.line) go(m.line, 1);
     if (put) { const t = put; put = null; add(t); }
   }
   // Код из чата, запроса или справочника попадает к каретке.
@@ -497,6 +640,9 @@ const Code = (() => {
     el('div.row', { id: 'start2', hidden: true }, el('button', { id: 'launch2', onclick: () => start1c($('launch2')) }, icon('play', 16), 'Запустить конфигуратор 1С')),
     el('div.row', { id: 'take2' }, el('button', { onclick: () => take('module') }, icon('get', 16), 'Модуль целиком'), el('button', { onclick: () => take('auto') }, icon('code', 16), 'Метод под кареткой')),
     el('small', { text: 'В самом конфигураторе: Ctrl и правая кнопка мыши' }));
+  // Прошлый раз помощника закрыли с незаписанными правками.
+  lose(kept('desks'));
+  localStorage.removeItem('desks');
   const unlift = lift($('problems'), 'lift-code');
   $('counts').onclick = () => toggle('notes');
   $('speed').onclick = () => toggle('speed');
@@ -531,6 +677,17 @@ const Code = (() => {
       return { text: model.getValueInRange(new monaco.Range(s.startLineNumber, 1, to, model.getLineMaxColumn(to)), 1), from: s.startLineNumber - 1, at: 0 };
     },
     focus: () => editor?.focus(),
+    go: line => go(line, 1),
+    refuse: () => [...hunks].reverse().forEach(reject),
+    fonts() {
+      if (!monaco) return;
+      const again = hunks.length && !busy ? unpropose() : null;
+      [...monaco.editor.getEditors(), ...monaco.editor.getDiffEditors()].forEach(e => e.updateOptions({ fontSize: S.fonts[1] }));
+      if (again) propose(again);
+    },
+    // Для палитры: методы открытого кода и сами вкладки.
+    outline: () => open && editor ? [...text().matchAll(METHOD)].map(m => ({ name: m[1], line: text().slice(0, m.index + m[0].length).split('\n').length })) : [],
+    leaves: () => all.map(t => ({ title: label(t), on: t === me, go: () => { showTab('code'); to(t); } })),
     theme, refresh, say, ghost, options, title: () => title, context: () => draft ? localStorage.getItem('draftctx') || '' : title, costs: () => open && perf ? perf.methods : [], repaint: () => { if (open && editor) { check(); refresh(); } },
     // Вызвать, когда Monaco загрузится.
     ready(f) { if (monaco) f(monaco); else { ready.push(f); load(); } },
@@ -559,7 +716,7 @@ const Code = (() => {
       if (s.endColumn === 1 && to > s.startLineNumber) to--;
       return { text: text(), from: s.isEmpty() ? 0 : s.startLineNumber - 1, to: s.isEmpty() ? 0 : to, at: s.positionLineNumber - 1 };
     },
-    open(m) { if (editor) show(m); else { waiting = m; load(); } },
+    open(m) { if (editor) show(m); else { waiting.push(m); load(); } },
     names(m) { names = m.names; },
     markers(m) {
       if (m.n !== linted || !open) return;
@@ -591,7 +748,7 @@ const Code = (() => {
     },
     saved(m) {
       saving = false;
-      if (m.text !== null) { base = m.text; setMode('edit'); const at = editor.getPosition(); setText(m.text); editor.setPosition(at); check(); }
+      if (m.text !== null) { base = m.text; if (me) me.base = base; setMode('edit'); const at = editor.getPosition(); setText(m.text); editor.setPosition(at); check(); }
       say(m.error || 'Код записан в модуль', Boolean(m.error));
       refresh();
     },

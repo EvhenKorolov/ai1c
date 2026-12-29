@@ -36,6 +36,10 @@ pub fn call(what: &str, a: &Arg, root: Option<&Path>, help: &Help) -> Result<Val
     let dialect = || a.dialect.unwrap_or_else(|| Dialect::guess(&a.text));
     let need = || root.ok_or_else(|| "Укажите в настройках папку с выгрузкой конфигурации в файлы".to_owned());
     Ok(match what {
+        "audit" => crate::audit::run(need()?, help, &a.name)?,
+        "audit.progress" => crate::audit::progress(),
+        "audit.stop" => json!(crate::audit::stop()),
+        "audit.open" => crate::audit::open(need()?, &a.name)?,
         "complete" => scope().complete(at()),
         "hover" => scope().hover(at()),
         "signature" => scope().signature(at()),
@@ -342,8 +346,8 @@ fn object(root: &Path, kind: &str, name: &str) -> Value {
             }
             _ => {}
         }
-        let exports = if kind == "ОбщийМодуль" { meta::module(root, name).unwrap_or_default() } else { vec![] };
-        return json!({"kind": kind, "name": name, "rows": rows, "exports": exports, "subsystems": inside});
+        let exports = if kind == "ОбщийМодуль" { meta::module(root, name).unwrap_or_default() } else { Default::default() };
+        return json!({"kind": kind, "name": name, "rows": rows, "exports": *exports, "subsystems": inside});
     };
     let tables: Vec<Value> = meta::virtual_tables(&o).into_iter().map(|(n, a)| json!({"name": n, "args": a})).collect();
     let mut v = json!(*o);

@@ -49,7 +49,11 @@ fn whole_job(text: &str) -> Option<&'static str> {
 
 fn message(m: &Msg, applying: bool) -> Value {
     match m {
-        Msg::User { text, attached } => json!({"kind": "user", "text": text, "attached": attached}),
+        Msg::User { text, attached, again } => json!({
+            "kind": "user", "text": text, "attached": attached,
+            // Как повторить вопрос. Название действия правят по его полному тексту.
+            "again": again.as_ref().map(|a| a.how), "prompt": again.as_ref().map(|a| &a.prompt).filter(|p| p.trim() != text.trim()),
+        }),
         Msg::Bot(t) => json!({"kind": "bot", "text": t}),
         Msg::Tool(t) => json!({"kind": "tool", "text": t}),
         Msg::Check(ok, t) => json!({"kind": "check", "ok": ok, "text": t}),
@@ -100,13 +104,16 @@ impl App {
             c.panel_width.max(least(360.0))
         };
         dock.width.store(width, SeqCst);
+        dock.small.store(self.compact, SeqCst);
+        dock.set_screens(&c.host_screen, &c.panel_screen);
         dock.set_mode(c.dock);
-        win::round_corners(dock.panel(), c.dock == DockMode::Free || self.host_title.is_none());
+        win::round_corners(dock.panel(), dock.loose() && dock.mode() != DockMode::Screens);
     }
 
     /// Запомнить ширину, которую выбрали мышью.
     pub(super) fn keep_width(&mut self) {
-        if self.compact {
+        // На своём мониторе панель занимает его весь, прижатой эта ширина не нужна.
+        if self.compact || self.sh.dock.mode() == DockMode::Screens {
             return;
         }
         let (wide, w) = (self.wide(), self.sh.dock.width.load(SeqCst));
@@ -131,7 +138,9 @@ impl App {
     }
 
     pub(super) fn clear(&mut self) {
+        (self.chat, self.kept) = (history::new_id(), 0);
         self.msgs.clear();
+        self.voiced.1 = 0;
         self.mode = None;
         self.made = None;
         self.attached.clear();
@@ -237,7 +246,7 @@ impl App {
         json!({
             "type": "state",
             "dark": ctx.global_style().visuals.dark_mode,
-            "view": c.view, "compact": self.compact, "free": c.dock == DockMode::Free, "loose": c.dock == DockMode::Free || self.host_title.is_none(), "launch": c.launch,
+            "view": c.view, "compact": self.compact, "free": self.sh.dock.apart(), "loose": self.sh.dock.apart() || self.host_title.is_none(), "screens": self.sh.dock.two(), "split": c.dock == DockMode::Screens, "launch": c.launch,
             "bsl": bsl, "local": local, "model": look::model_name(id), "modelId": id,
             "models": if local { self.models.iter().map(|m| json!([m, look::model_name(m)])).collect::<Vec<_>>() } else { vec![] },
             "host": self.host_title.as_deref().map(short), "hostId": self.sh.dock.host().map(|h| h.0), "platform": self.version,
@@ -246,6 +255,8 @@ impl App {
             "notice": self.notice, "update": if let State::Ready(s) = &self.update { Some(&s.version) } else { None },
             "offer": self.offer().map(|(id, text, yes)| json!({"id": id, "text": text, "yes": yes})),
             "load": self.load.as_ref().map(|(m, _, s)| json!({"name": m.name, "text": crate::settings::step(s)})),
+            "chat": self.chat, "history": c.history,
+            "fonts": [c.chat_font, c.code_font], "accent": c.accent, "tour": !c.toured,
             "intent": intent, "version": env!("CARGO_PKG_VERSION"),
             "attached": self.attached.iter().map(|a| json!({"title": a.title, "lines": a.text.lines().count(), "chars": a.text.chars().count()})).collect::<Vec<_>>(),
             "actions": ACTIONS.iter().map(|a| json!([a.name, a.about])).collect::<Vec<_>>(),
@@ -265,7 +276,10 @@ impl App {
         // Страница хранит строки с \n, с ним же сравниваем правки.
         let (base, offer) = (base.replace('\r', ""), offer.replace('\r', ""));
         self.tell(json!({"type": "open", "title": title, "text": base, "writable": writable, "hunks": window::hunks(&patch::diff(&base, &offer))}));
-        self.desk = Some(Desk { title, base, writable, draft: false });
+        // Занятый редактор покажет новую вкладку позже и сам скажет об этом.
+        if self.running.is_none() && !self.applying {
+            self.desk = Some(Desk { title, base, writable, draft: false });
+        }
         if !self.wide() {
             self.set_view(View::Split);
         } else if self.compact {
@@ -296,7 +310,7 @@ impl App {
                 }
             },
         };
-        self.msgs.push(Msg::User { text, attached });
+        self.msgs.push(Msg::User { text, attached, again: None });
         self.status = "Думаю".into();
         self.answered = false;
         self.next_id += 1;
@@ -403,11 +417,7 @@ impl App {
         match (&self.mode, code) {
             (Some(Mode::Make(k)), _) => self.create(*k, text),
             (Some(Mode::Sample(_)), _) => self.ask(text, None),
-            (m, Some(c)) if !matches!(m, Some(Mode::Ask)) && self.attached.is_empty() && self.drafts(&text, &c) => self.desk_write(text, c),
-            (_, Some(c)) if edit && self.attached.is_empty() => match whole_job(&text) {
-                Some(job) if c.to <= c.from => self.desk_job(job, text, c.text),
-                _ => self.desk_edit(text, None, c),
-            },
+            (m, Some(c)) if self.attached.is_empty() && (edit || !matches!(m, Some(Mode::Ask)) && self.drafts(&text, &c)) => self.desk_ask(text, None, c),
             (_, None) if edit && !self.attached.is_empty() => self.edit(text, None),
             (Some(Mode::Edit), None) => {
                 self.notice = Some("Сначала возьмите код: кнопка «Получить код»".into());
@@ -423,6 +433,20 @@ impl App {
         if self.running.is_some() {
             self.tell(json!({"type": "sent"}));
         }
+    }
+
+    /// Просьба изменить код редактора: написать новый, пройти весь модуль или поправить место.
+    pub(super) fn desk_ask(&mut self, text: String, title: Option<&str>, c: Code) {
+        let job = whole_job(&text).filter(|_| c.to <= c.from && title.is_none());
+        let prompt = text.clone();
+        if title.is_none() && !matches!(self.mode, Some(Mode::Ask)) && self.drafts(&text, &c) {
+            self.desk_write(text, c);
+        } else if let Some(job) = job {
+            self.desk_job(job, text, c.text);
+        } else {
+            self.desk_edit(text, title, c);
+        }
+        self.from_desk(&prompt);
     }
 
     fn attach_code(&mut self, c: Code) {
@@ -478,7 +502,7 @@ impl App {
                 let Some(a) = ACTIONS.get(i).filter(|_| self.running.is_none()) else { return };
                 match code {
                     None => self.sh.grab(Kind::Auto, move |r| Ev::Ask(r, a)),
-                    Some(c) if a.edit => self.desk_edit(a.prompt.to_owned(), Some(a.name), c),
+                    Some(c) if a.edit => self.desk_ask(a.prompt.to_owned(), Some(a.name), c),
                     Some(c) => {
                         self.mode = None;
                         self.attached.clear();
@@ -502,7 +526,31 @@ impl App {
                     self.stopped();
                 }
             }
-            From::Clear if self.running.is_none() => self.clear(),
+            From::Clear if self.running.is_none() => {
+                self.keep_chat();
+                self.clear();
+                self.focus = true;
+            }
+            From::Chat { id } => self.open_chat(&id),
+            From::Forget { n, id } => {
+                let r = if self.running.is_some() { Err("Дождитесь ответа модели".into()) } else { self.forget_chat(&id) };
+                self.tell(match r {
+                    Ok(()) => json!({"type": "reply", "n": n, "value": null}),
+                    Err(e) => json!({"type": "reply", "n": n, "error": e}),
+                });
+            }
+            From::Retry { i, text, code } => self.retry(i, &text, code),
+            From::Front { title, base, writable, draft } => {
+                // Пока правка записывается, её итог ждёт прежняя вкладка.
+                if !self.applying {
+                    self.desk = Some(Desk { title, base, writable, draft });
+                }
+            }
+            From::Toured => {
+                let mut c = self.sh.cfg.lock().unwrap();
+                c.toured = true;
+                let _ = c.save();
+            }
             From::View { v } => self.set_view(v),
             From::Compact { on } => {
                 self.compact = on;
@@ -511,6 +559,11 @@ impl App {
             From::Pin { on } => {
                 let mut c = self.sh.cfg.lock().unwrap().clone();
                 c.dock = if on { DockMode::Beside } else { DockMode::Free };
+                self.apply(&ctx, c);
+            }
+            From::Screens => {
+                let mut c = self.sh.cfg.lock().unwrap().clone();
+                c.dock = if c.dock == DockMode::Screens { DockMode::Beside } else { DockMode::Screens };
                 self.apply(&ctx, c);
             }
             From::Hosts => self.hosts = win::find_configurators(),
@@ -575,6 +628,12 @@ impl App {
                     self.notice = Some(format!("Не скопировано: {e}"));
                 }
             }
+            From::Link { url } => {
+                if url.starts_with("https://") || url.starts_with("http://") {
+                    ctx.open_url(egui::OpenUrl::new_tab(url));
+                }
+            }
+            From::Reopen { title, base, text } if self.running.is_none() && !self.applying => self.open_editor(title, base, &text),
             From::Update if self.running.is_none() => self.install_update(&ctx),
             From::Offer { id, yes } => {
                 let best = self.machine.as_ref().map(|m| m.best().0);
@@ -644,7 +703,7 @@ impl App {
             From::Faster { text, line } => self.desk_faster(text, line),
             From::Repair { text, line, about } => self.desk_repair(text, line, about),
             From::Query { n, what, text, about, to } => self.query_job(n, what, text, about, to),
-            From::Detach { .. } | From::Clear | From::Model { .. } | From::Update | From::Drag => {}
+            From::Detach { .. } | From::Reopen { .. } | From::Clear | From::Model { .. } | From::Update | From::Drag => {}
         }
     }
 }

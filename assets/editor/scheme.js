@@ -154,13 +154,13 @@ const Scheme = (() => {
     const put = () => layer.setAttribute('transform', `translate(${x} ${y}) scale(${k})`), size = () => [pic.clientWidth || 1, pic.clientHeight || 1];
     const zoom = (f, cx = size()[0] / 2, cy = size()[1] / 2) => { const to = Math.min(2.5, Math.max(0.15, k * f)); x = cx - (cx - x) * to / k; y = cy - (cy - y) * to / k; k = to; own = true; put(); };
     const fit = whole => {
-      const [w, h] = size(), full = Math.min(1.1, (w - 28) / plan.w, (h - 72) / plan.h);
+      const [w, h] = size(), full = Math.min(1.1, (w - 28) / plan.w, (h - 24) / plan.h);
       k = whole ? Math.max(0.15, full) : Math.max(0.62, full);
       x = Math.max(14, (w - plan.w * k) / 2);
-      y = Math.max(42, (h - plan.h * k) / 2);
+      y = Math.max(12, (h - plan.h * k) / 2);
       // Целиком не влезло: показываем нужное место, а не угол.
       const n = k > full && g.nodes.find(n => n.id === g.here);
-      if (n) { if (plan.w * k > w) x = Math.min(14, Math.max(w - 14 - plan.w * k, w / 2 - (n.x + n.w / 2) * k)); if (plan.h * k > h - 72) y = Math.min(42, Math.max(h - 30 - plan.h * k, h / 2 - (n.y + n.h / 2) * k)); }
+      if (n) { if (plan.w * k > w) x = Math.min(14, Math.max(w - 14 - plan.w * k, w / 2 - (n.x + n.w / 2) * k)); if (plan.h * k > h - 24) y = Math.min(12, Math.max(h - 12 - plan.h * k, h / 2 - (n.y + n.h / 2) * k)); }
       own = false;
       put();
     };
@@ -171,9 +171,8 @@ const Scheme = (() => {
     pic.onkeydown = e => { const d = { ArrowLeft: [40, 0], ArrowRight: [-40, 0], ArrowUp: [0, 40], ArrowDown: [0, -40] }[e.key]; if (d) { x += d[0]; y += d[1]; own = true; put(); } else if (e.key === '+' || e.key === '=') zoom(1.2); else if (e.key === '-') zoom(1 / 1.2); else if (e.key === '0') fit(true); else return; e.preventDefault(); };
     const here = id => { g.here = id; boxes.forEach((b, i) => b.classList.toggle('here', i === id)); };
     const btn = (i, t, f) => el('button.tool', { title: t, 'aria-label': t, onclick: f }, icon(i, 16));
-    const root = el('div.scheme', {}, el('div.zoom', {}, btn('plus', 'Крупнее', () => zoom(1.25)), btn('minus', 'Мельче', () => zoom(0.8)), btn('expand2', 'Показать целиком', () => fit(true)), btn('save', 'Сохранить схему рисунком SVG', () => keep(layer, plan, g))));
+    const root = el('div.scheme', {}, el('div.under', {}, g.legend?.length > 0 && el('div.legend', {}, ...g.legend.map(([c, t]) => el('span', {}, el('i.' + c), t))), el('div.zoom', {}, btn('plus', 'Крупнее', () => zoom(1.25)), btn('minus', 'Мельче', () => zoom(0.8)), btn('expand2', 'Показать целиком', () => fit(true)), btn('save', 'Сохранить схему рисунком SVG', () => keep(layer, plan, g)))));
     root.prepend(pic);
-    if (g.legend?.length) root.append(el('div.legend', {}, ...g.legend.map(([c, t]) => el('span', {}, el('i.' + c), t))));
     const watch = new ResizeObserver(() => { if (!own) fit(); });
     box.replaceChildren(root);
     box.scheme = { key, root, watch, here };

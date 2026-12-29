@@ -84,6 +84,30 @@ impl Shared {
                     reply(r.map(|_| if there.get() { json!("Этот код уже стоит в конце модуля") } else { Value::Null }));
                 });
             }
+            "chats" => {
+                let (find, limit) = (text("text"), arg["limit"].as_u64().unwrap_or(200) as usize);
+                self.rt.spawn_blocking(move || reply(Ok(history::list(&history::folder(), &find, limit))));
+            }
+            "chat.save" => {
+                let id = text("name");
+                std::thread::spawn(move || {
+                    let run = || {
+                        let c = history::load(&history::folder(), &id)?;
+                        let name: String = c.head.title.chars().filter(|c| !"\\/:*?\"<>|\n\t".contains(*c)).take(60).collect();
+                        let to = rfd::FileDialog::new().set_title("Сохранить разговор").set_file_name(format!("{}.md", name.trim())).add_filter("Текст с разметкой", &["md"]).save_file();
+                        let Some(p) = to else { return Ok(Value::Null) };
+                        std::fs::write(&p, history::markdown(&c)).map_err(|e| format!("Файл не записан: {e}"))?;
+                        Ok(json!(p.file_name().map(|n| n.to_string_lossy())))
+                    };
+                    reply(run());
+                });
+            }
+            "audit.save" => {
+                std::thread::spawn(move || {
+                    let to = rfd::FileDialog::new().set_title("Сохранить отчёт о проверке").set_file_name("Проверка выгрузки.csv").add_filter("Таблица CSV", &["csv"]).save_file();
+                    reply(to.map_or(Ok(Value::Null), |p| crate::audit::save(&p).map(|()| json!(p.file_name().map(|n| n.to_string_lossy())))));
+                });
+            }
             "bases" => drop(self.rt.spawn_blocking(move || reply(Ok(crate::start::list())))),
             "con.open" => {
                 let base = text("name");

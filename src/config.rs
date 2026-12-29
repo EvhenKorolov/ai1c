@@ -11,6 +11,8 @@ pub enum DockMode {
     Inside,
     /// Отдельное окно: человек сам ставит его, хоть на второй монитор.
     Free,
+    /// Конфигуратор на одном мониторе, панель на другом, оба во весь экран.
+    Screens,
 }
 
 /// Что показывает панель.
@@ -39,6 +41,17 @@ pub enum Theme {
     Dark,
 }
 
+/// Цвет кнопок и выделения.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Accent {
+    Yellow,
+    Blue,
+    Green,
+    Violet,
+    Coral,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -55,6 +68,9 @@ pub struct Config {
     pub wide_width: i32,
     pub view: View,
     pub dock: DockMode,
+    /// Мониторы конфигуратора и панели в режиме двух экранов. Пусто: основной и соседний.
+    pub host_screen: String,
+    pub panel_screen: String,
     pub theme: Theme,
     /// Проверять код ответов и возвращать ошибки модели.
     pub check: bool,
@@ -81,7 +97,22 @@ pub struct Config {
     pub chosen: u64,
     /// Папка с выгрузкой конфигурации в файлы (для поиска по проекту).
     pub project_dir: String,
+    /// Хранить разговоры на этом компьютере.
+    pub history: bool,
+    /// Давать модели правила команды.
+    pub rules: bool,
+    /// Файл с правилами. Пусто: rules.md рядом с настройками.
+    pub rules_file: String,
+    /// Размер букв в чате и в редакторе кода.
+    pub chat_font: u8,
+    pub code_font: u8,
+    pub accent: Accent,
+    /// Знакомство с панелью уже показано.
+    pub toured: bool,
 }
+
+/// Самые мелкие и самые крупные буквы.
+pub const FONTS: (u8, u8) = (11, 24);
 
 impl Default for Config {
     fn default() -> Self {
@@ -96,6 +127,8 @@ impl Default for Config {
             wide_width: 1100,
             view: View::Chat,
             dock: DockMode::Beside,
+            host_screen: String::new(),
+            panel_screen: String::new(),
             theme: Theme::System,
             check: true,
             update: true,
@@ -110,6 +143,13 @@ impl Default for Config {
             skipped: String::new(),
             chosen: 0,
             project_dir: String::new(),
+            history: true,
+            rules: true,
+            rules_file: String::new(),
+            chat_font: 14,
+            code_font: 14,
+            accent: Accent::Yellow,
+            toured: false,
         }
     }
 }
@@ -127,6 +167,8 @@ impl Config {
                 Ok(mut c) => {
                     c.panel_width = c.panel_width.clamp(340, 1200);
                     c.wide_width = c.wide_width.clamp(640, 3000);
+                    c.chat_font = c.chat_font.clamp(FONTS.0, FONTS.1);
+                    c.code_font = c.code_font.clamp(FONTS.0, FONTS.1);
                     (c, None)
                 }
                 Err(e) => (Self::default(), Some(format!("Ошибка в config.toml, взяты настройки по умолчанию: {e}"))),

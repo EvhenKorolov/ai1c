@@ -178,6 +178,8 @@ pub struct Index {
     root: PathBuf,
     pub config: String,
     pub objects: Vec<Object>,
+    /// Вид и имя строчными буквами: место в списке.
+    places: std::collections::HashMap<(&'static str, String), usize>,
 }
 
 static INDEX: std::sync::Mutex<Option<std::sync::Arc<Index>>> = std::sync::Mutex::new(None);
@@ -261,7 +263,17 @@ impl Index {
         let head = read(&root.join("Configuration.xml")).unwrap_or_default();
         let get = |tag: &str| regex::Regex::new(&format!("<{tag}>([^<]*)</{tag}>")).unwrap().captures(&head).map(|c| c[1].to_owned()).unwrap_or_default();
         let config = format!("{} {}", Some(synonym(&head)).filter(|s| !s.is_empty()).unwrap_or_else(|| get("Name")), get("Version")).trim().to_owned();
-        Self { root: root.to_owned(), config, objects }
+        let objects: Vec<Object> = objects;
+        let mut places = std::collections::HashMap::new();
+        for (i, o) in objects.iter().enumerate() {
+            places.entry((o.kind, o.name.to_lowercase())).or_insert(i);
+        }
+        Self { root: root.to_owned(), config, objects, places }
+    }
+
+    /// Объект по виду и имени строчными буквами.
+    pub fn find(&self, kind: &'static str, low: &str) -> Option<&Object> {
+        self.places.get(&(kind, low.to_owned())).map(|i| &self.objects[*i])
     }
 
     /// Имена для подсказок редактора: «Справочники» и дальше список.

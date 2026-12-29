@@ -152,7 +152,7 @@ mod tests {
         };
         let r = run(&c, answer, say, |q| {
             let link = link.clone();
-            async move { crate::local::chat(link, None, None, vec![], q, String::new(), |_| ()).await.map(|h| h[1].text.clone()) }
+            async move { crate::local::chat(link, None, "", None, vec![], q, String::new(), |_| ()).await.map(|h| h[1].text.clone()) }
         })
         .await;
         for (_, new) in &r {

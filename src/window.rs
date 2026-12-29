@@ -36,10 +36,23 @@ pub enum From {
     Grab { what: String, open: bool },
     Detach { i: usize },
     Stop,
+    /// Начать новый разговор. Прежний остаётся в истории.
     Clear,
+    /// Открыть разговор из истории.
+    Chat { id: String },
+    /// Удалить разговор: ответ придёт сообщением reply.
+    Forget { n: u64, id: String },
+    /// Повторить вопрос с номером `i`, можно исправленный. Код нужен, если вопрос был о редакторе.
+    Retry { i: usize, text: String, code: Option<Code> },
+    /// Какая вкладка редактора сейчас на виду.
+    Front { title: String, base: String, writable: bool, draft: bool },
+    /// Знакомство с панелью пройдено или пропущено.
+    Toured,
     View { v: crate::config::View },
     Compact { on: bool },
     Pin { on: bool },
+    /// Включить или выключить режим двух экранов.
+    Screens,
     /// Обновить список открытых конфигураторов.
     Hosts,
     Host { id: isize },
@@ -57,6 +70,10 @@ pub enum From {
     Reveal { i: usize },
     Paste { text: String },
     Copy { text: String },
+    /// Открыть ссылку из ответа в браузере.
+    Link { url: String },
+    /// Вернуть правки, которые не успели записать в модуль.
+    Reopen { title: String, base: String, text: String },
     Update,
     Hide,
     /// Ответ на предложение: auto или model.
@@ -110,6 +127,9 @@ pub fn file(path: &str) -> Option<(&'static str, &'static [u8])> {
     }
     Some(match path {
         "/" => f!("text/html; charset=utf-8", "editor/index.html"),
+        "/past.js" => f!("text/javascript; charset=utf-8", "editor/past.js"),
+        "/audit.js" => f!("text/javascript; charset=utf-8", "editor/audit.js"),
+        "/palette.js" => f!("text/javascript; charset=utf-8", "editor/palette.js"),
         "/style.css" => f!("text/css; charset=utf-8", "editor/style.css"),
         "/icons.js" => f!("text/javascript; charset=utf-8", "editor/icons.js"),
         "/chat.js" => f!("text/javascript; charset=utf-8", "editor/chat.js"),
@@ -215,7 +235,7 @@ mod tests {
     #[test]
     fn page_sends_known_types() {
         let known = include_str!("window.rs").to_lowercase();
-        for js in ["/chat.js", "/code.js", "/bsl.js", "/query.js", "/console.js", "/scheme.js", "/tools.js"] {
+        for js in ["/chat.js", "/code.js", "/bsl.js", "/query.js", "/console.js", "/scheme.js", "/tools.js", "/past.js", "/audit.js", "/palette.js"] {
             let text = String::from_utf8_lossy(file(js).unwrap().1).into_owned();
             for m in regex::Regex::new(r"send\(\{ type: '([a-z]+)'").unwrap().captures_iter(&text) {
                 assert!(regex::Regex::new(&format!(r"(?m)^    {}(,| \{{)", &m[1])).unwrap().is_match(&known), "{js}: {}", &m[1]);

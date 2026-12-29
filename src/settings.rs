@@ -5,7 +5,7 @@ use crate::fetch::Step;
 use crate::hw::{self, Fit};
 use crate::look::{self, FIELD, icon, small};
 use crate::update::{self, State};
-use crate::{ai, bsl, engine, patch, project, samples, start, win};
+use crate::{ai, bsl, config, engine, patch, project, rules, samples, start, win};
 use eframe::egui::{self, FontId, Frame, Margin, RichText, Sense, Ui};
 use std::path::Path;
 
@@ -15,17 +15,19 @@ pub enum Tab {
     Start,
     Project,
     Samples,
+    Rules,
     Edits,
     View,
     Keys,
     Update,
 }
 
-const TABS: [(Tab, &str, &str, &str); 8] = [
+const TABS: [(Tab, &str, &str, &str); 9] = [
     (Tab::Model, icon::DEVICE, "Модели", "Кто отвечает на вопросы и что потянет этот компьютер"),
     (Tab::Start, icon::PLAY, "Запуск", "Как открываются помощник и конфигуратор 1С"),
     (Tab::Project, icon::FOLDER, "Конфигурация", "Объекты, реквизиты и методы вашей базы для подсказок и ответов"),
     (Tab::Samples, icon::LIBRARY, "Образцы", "Ваши обработки и отчёты как пример стиля"),
+    (Tab::Rules, icon::DOCUMENT, "Правила", "Стандарты команды: модель соблюдает их в каждом ответе и правке"),
     (Tab::Edits, icon::EDIT, "Правки", "Комментарии у изменённого кода"),
     (Tab::View, icon::PALETTE, "Вид", "Оформление и место панели"),
     (Tab::Keys, icon::KEYBOARD, "Клавиши", "Сочетания в конфигураторе и в панели"),
@@ -42,11 +44,20 @@ pub struct Window {
     title: Option<bool>,
     /// Стоит ли наблюдатель в автозапуске Windows.
     auto: bool,
+    /// Файл правил на экране: откуда он, что в нём и что записано на диске.
+    rules: Option<Sheet>,
+}
+
+struct Sheet {
+    path: std::path::PathBuf,
+    text: String,
+    saved: String,
+    error: Option<String>,
 }
 
 impl Default for Window {
     fn default() -> Self {
-        Self { open: false, tab: Tab::Model, pos: None, title: None, auto: false }
+        Self { open: false, tab: Tab::Model, pos: None, title: None, auto: false, rules: None }
     }
 }
 
@@ -109,6 +120,7 @@ impl App {
             egui::pos2(left + ((w - SIZE.x) / 2.0).max(0.0), top + ((h - SIZE.y - 40.0) / 2.0).max(0.0))
         });
         self.settings.title = None;
+        self.settings.rules = None;
         self.settings.open = true;
     }
 
@@ -183,6 +195,7 @@ impl App {
                         Tab::Project => self.project_tab(ui, &mut c),
                         Tab::View => view_tab(ui, &mut c),
                         Tab::Samples => self.samples_tab(ui, &mut c),
+                        Tab::Rules => self.rules_tab(ui, &mut c),
                         Tab::Edits => edits_tab(ui, &mut c),
                         Tab::Update => self.update_tab(ui, &mut c),
                         Tab::Keys => keys_tab(ui, &mut c),
@@ -409,6 +422,65 @@ impl App {
         ui.label(small("Сама модель при этом не переобучается. С локальной моделью код образцов не покидает компьютер, с Claude API похожие методы уходят вместе с вопросом. Для чтения файлов нужна установленная 1С.", &p));
     }
 
+    fn rules_tab(&mut self, ui: &mut Ui, c: &mut Config) {
+        let p = look::pal(ui);
+        look::group(ui, "", |ui| {
+            look::switch(ui, "Учитывать правила команды", "Они уходят модели вместе с вопросом. На дополнение кода у каретки не влияют", &mut c.rules, true);
+            look::full(ui, |ui| {
+                ui.label("Файл правил");
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if look::pill(ui, icon::FOLDER, "Выбрать", true).clicked()
+                            && let Some(f) = rfd::FileDialog::new().set_title("Файл с правилами команды").add_filter("Текст", &["md", "txt"]).pick_file()
+                        {
+                            c.rules_file = f.to_string_lossy().into_owned();
+                        }
+                        look::field(ui, &mut c.rules_file, "Свой файл на этом компьютере");
+                    });
+                });
+                ui.label(small("Чтобы правила были общими, положите файл в сетевую папку и укажите его у каждого разработчика.", &p));
+            });
+        });
+        let path = rules::path(c);
+        if self.settings.rules.as_ref().is_none_or(|s| s.path != path) {
+            let (text, error) = match rules::read(c) {
+                Ok(t) => (t.unwrap_or_default(), None),
+                Err(e) => (String::new(), Some(e)),
+            };
+            self.settings.rules = Some(Sheet { path, saved: text.clone(), text, error });
+        }
+        let Some(s) = &mut self.settings.rules else { return };
+        look::group(ui, "Текст правил", |ui| {
+            look::full(ui, |ui| {
+                if let Some(e) = &s.error {
+                    ui.label(RichText::new(e).color(p.error));
+                }
+                ui.add_enabled(c.rules, egui::TextEdit::multiline(&mut s.text).desired_rows(12).desired_width(f32::INFINITY).margin(Margin::symmetric(10, 8)).background_color(p.bg).hint_text(RichText::new("Пишите обычными словами: префиксы имён, что запрещено, как оформлять код").color(p.muted)));
+                ui.horizontal(|ui| {
+                    let changed = s.text != s.saved;
+                    if look::primary(ui, icon::CHECK, if changed { "Сохранить" } else { "Сохранено" }, changed).clicked() {
+                        match rules::write(c, &s.text) {
+                            Ok(()) => (s.saved, s.error) = (s.text.clone(), None),
+                            Err(e) => s.error = Some(e),
+                        }
+                    }
+                    if s.text.trim().is_empty() && look::pill(ui, icon::EDIT, "Начать с образца", true).clicked() {
+                        s.text = rules::SAMPLE.into();
+                    }
+                    if changed && !s.saved.is_empty() && look::quiet_button(ui, icon::UNDO, "Вернуть сохранённое").clicked() {
+                        s.text = s.saved.clone();
+                    }
+                });
+                let n = s.text.trim().chars().count();
+                if c.backend == Backend::Local && n > rules::LOCAL {
+                    ui.label(RichText::new(format!("Локальная модель увидит первые {} знаков из {n}. Самое важное поставьте в начало.", rules::LOCAL)).color(p.error));
+                } else if n > 0 {
+                    ui.label(small(format!("Знаков: {n}"), &p));
+                }
+            });
+        });
+    }
+
     fn project_tab(&mut self, ui: &mut Ui, c: &mut Config) {
         let p = look::pal(ui);
         look::group(ui, "", |ui| {
@@ -453,15 +525,90 @@ impl App {
     }
 }
 
+/// Мониторы в том порядке, в каком они стоят на столе. `now`: где конфигуратор и где помощник.
+fn screen_map(ui: &mut Ui, c: &mut Config, list: &[crate::win::Screen], now: (usize, usize)) {
+    let p = look::pal(ui);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 112.0), egui::Sense::hover());
+    let edge = |f: fn(&crate::win::Screen) -> i32| (list.iter().map(f).min().unwrap_or(0) as f32, list.iter().map(f).max().unwrap_or(1) as f32);
+    let (left, right, top, bottom) = (edge(|s| s.all.left).0, edge(|s| s.all.right).1, edge(|s| s.all.top).0, edge(|s| s.all.bottom).1);
+    let k = (rect.width() / (right - left)).min(rect.height() / (bottom - top));
+    let from = egui::pos2(rect.left(), rect.center().y - (bottom - top) * k / 2.0);
+    for (i, s) in list.iter().enumerate() {
+        let at = |x: i32, y: i32| from + egui::vec2((x as f32 - left) * k, (y as f32 - top) * k);
+        let r = egui::Rect::from_min_max(at(s.all.left, s.all.top), at(s.all.right, s.all.bottom)).shrink(2.0);
+        let (what, mine) = if i == now.0 { ("1С", false) } else if i == now.1 { ("Помощник", true) } else { ("Свободен", false) };
+        let hit = ui.interact(r, ui.scope_id().with(("screen", i)), egui::Sense::click());
+        let (fill, ink) = look::accent(c.accent);
+        let line = if hit.hovered() || hit.has_focus() { p.ink } else { p.line };
+        ui.painter().rect(r, 6.0, if mine { fill } else { p.raised }, egui::Stroke::new(1.0, line), egui::StrokeKind::Inside);
+        let ink = if mine { ink } else if i == now.0 { p.ink } else { p.muted };
+        ui.painter().text(r.center() - egui::vec2(0.0, 7.0), egui::Align2::CENTER_CENTER, what, FontId::proportional(13.0), ink);
+        ui.painter().text(r.center() + egui::vec2(0.0, 9.0), egui::Align2::CENTER_CENTER, format!("{}×{}", s.all.right - s.all.left, s.all.bottom - s.all.top), FontId::proportional(11.0), ink);
+        hit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Монитор {}: {what}", i + 1)));
+        if hit.on_hover_text(if s.main { "Основной монитор Windows" } else { "Дополнительный монитор" }).clicked() {
+            let (h, a) = if i == now.0 || i == now.1 { (now.1, now.0) } else { (now.0, i) };
+            (c.host_screen, c.panel_screen) = (list[h].name.clone(), list[a].name.clone());
+        }
+    }
+}
+
 fn view_tab(ui: &mut Ui, c: &mut Config) {
+    let p = look::pal(ui);
     look::group(ui, "", |ui| {
         look::setting(ui, "Тема", "Цвета редактора кода выбираются в самом редакторе", |ui| look::segmented(ui, &mut c.theme, &[(Theme::System, "Системная"), (Theme::Light, "Светлая"), (Theme::Dark, "Тёмная")]));
+        look::setting(ui, "Цвет кнопок", look::ACCENTS.iter().find(|a| a.0 == c.accent).map_or("", |a| a.1), |ui| {
+            for (a, name) in look::ACCENTS.into_iter().rev() {
+                let (rect, r) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), Sense::click());
+                let (fill, ink) = look::accent(a);
+                ui.painter().circle_filled(rect.center(), 11.0, fill);
+                if c.accent == a || r.has_focus() {
+                    ui.painter().circle_stroke(rect.center(), 14.0, egui::Stroke::new(2.0, if c.accent == a { p.ink } else { p.muted }));
+                }
+                if c.accent == a {
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon::CHECK, FontId::new(11.0, look::icons()), ink);
+                }
+                r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, c.accent == a, name));
+                if r.on_hover_text(name).clicked() {
+                    c.accent = a;
+                }
+            }
+        });
+        for (name, hint, v) in [("Буквы в чате", "Вопросы, ответы и поле ввода", &mut c.chat_font), ("Буквы в коде", "Редактор кода и запросов", &mut c.code_font)] {
+            look::setting(ui, name, hint, |ui| {
+                if look::icon_button(ui, icon::ADD, "Крупнее", *v < config::FONTS.1).clicked() {
+                    *v += 1;
+                }
+                ui.add_sized([34.0, 28.0], egui::Label::new(v.to_string()));
+                if look::icon_button(ui, icon::MINUS, "Мельче", *v > config::FONTS.0).clicked() {
+                    *v -= 1;
+                }
+                if *v != 14 && look::quiet_button(ui, icon::UNDO, "Обычные").clicked() {
+                    *v = 14;
+                }
+            });
+        }
+        let screens = crate::win::screens();
         let hint = match c.dock {
             DockMode::Beside => "Конфигуратор сужается, панель не закрывает код. При выходе размер вернётся",
+            DockMode::Screens if screens.len() > 1 => "Конфигуратор на одном мониторе, помощник на другом. Каждый занимает свой экран целиком",
+            DockMode::Screens => "Второй монитор не подключён, пока помощник стоит рядом с конфигуратором",
             DockMode::Free => "Обычное окно: двигайте его за заголовок и меняйте размер за края, в том числе на другом мониторе",
             DockMode::Inside => "Размер конфигуратора не меняется, панель закрывает его правую часть",
         };
-        look::setting(ui, "Место панели", hint, |ui| look::segmented(ui, &mut c.dock, &[(DockMode::Beside, "Рядом"), (DockMode::Inside, "Поверх"), (DockMode::Free, "Отдельно")]));
+        let mut places = vec![(DockMode::Beside, "Рядом"), (DockMode::Inside, "Поверх"), (DockMode::Free, "Отдельно")];
+        if screens.len() > 1 || c.dock == DockMode::Screens {
+            places.push((DockMode::Screens, "2 экрана"));
+        }
+        look::setting(ui, "Место панели", hint, |ui| look::segmented(ui, &mut c.dock, &places));
+        if c.dock == DockMode::Screens
+            && let Some(now) = crate::win::pair(&screens, &c.host_screen, &c.panel_screen)
+        {
+            let hint = if screens.len() > 2 { "Щелчок по пустому монитору переносит туда помощника, по занятому меняет их местами" } else { "Щёлкните по монитору, чтобы поменять их местами" };
+            look::full(ui, |ui| {
+                screen_map(ui, c, &screens, now);
+                ui.label(small(hint, &p));
+            });
+        }
     });
     look::group(ui, "", |ui| {
         look::switch(ui, "Говорить об ошибках", "Короткая фраза, когда что-то не получилось: код с ошибкой, модель не ответила, база закрыта", &mut c.voice, true);
@@ -471,8 +618,17 @@ fn view_tab(ui: &mut Ui, c: &mut Config) {
             }
         });
     });
+    look::group(ui, "История разговоров", |ui| {
+        look::switch(ui, "Сохранять разговоры", "Они лежат только на этом компьютере. Открыть прошлый можно кнопкой с часами над чатом", &mut c.history, true);
+        look::setting(ui, "Папка с разговорами", "Здесь их можно скопировать или удалить все сразу", |ui| {
+            if look::pill(ui, icon::FOLDER, "Открыть папку", true).clicked() {
+                let dir = crate::app::history::folder();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+            }
+        });
+    });
     ui.add_space(4.0);
-    let p = look::pal(ui);
     ui.label(small("Ширина меняется мышью за левый край панели. Пока конфигуратор закрыт, панель всегда стоит отдельным окном.", &p));
 }
 
@@ -493,6 +649,6 @@ fn keys_tab(ui: &mut Ui, c: &mut Config) {
         list(ui, &[("Alt + \\", "Дополнить код у каретки"), ("Tab", "Вставить подсказку"), ("Esc", "Закрыть подсказку"), ("Alt + Q", "Перейти в чат"), ("Ctrl + Z", "Отменить вставку в модуле")]);
     });
     look::group(ui, "В панели", |ui| {
-        list(ui, &[("Enter", "Отправить вопрос"), ("Shift + Enter", "Новая строка"), ("Ctrl + I", "Изменить код с помощником"), ("Ctrl + Enter", "Выполнить код или запрос в базе"), ("Ctrl + F1", "Справка по слову под курсором"), ("Ctrl + Alt + P", "Список методов")]);
+        list(ui, &[("Enter", "Отправить вопрос"), ("Shift + Enter", "Новая строка"), ("↑", "Вернуть прошлый вопрос в пустое поле"), ("Ctrl + Shift + P", "Найти действие, метод или объект"), ("Ctrl + I", "Изменить код с помощником"), ("Ctrl + PgUp / PgDn", "Соседняя вкладка кода"), ("Ctrl + Enter", "Выполнить код или запрос в базе"), ("Ctrl + F1", "Справка по слову под курсором"), ("Ctrl + Alt + P", "Список методов")]);
     });
 }

@@ -336,9 +336,9 @@ pub struct Export {
 
 /// Экспортные методы модуля. Описание берётся из комментария над методом.
 pub fn exports(text: &str, all: bool) -> Vec<Export> {
-    let re = regex::Regex::new(r"(?im)^[ \t]*(?:асинх[ \t]+|async[ \t]+)?(процедура|функция|procedure|function)[ \t]+([\p{L}_][\p{L}\p{N}_]*)[ \t]*\(([^)]*)\)([ \t]*(?:экспорт|export))?").unwrap();
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?im)^[ \t]*(?:асинх[ \t]+|async[ \t]+)?(процедура|функция|procedure|function)[ \t]+([\p{L}_][\p{L}\p{N}_]*)[ \t]*\(([^)]*)\)([ \t]*(?:экспорт|export))?").unwrap());
     let mut out = vec![];
-    for c in re.captures_iter(text) {
+    for c in RE.captures_iter(text) {
         if !all && c.get(4).is_none() {
             continue;
         }
@@ -363,21 +363,31 @@ pub fn doc_types(l: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn module(root: &Path, name: &str) -> Option<Vec<Export>> {
-    type Seen = HashMap<PathBuf, (std::time::SystemTime, Vec<Export>)>;
-    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+pub fn module(root: &Path, name: &str) -> Option<Arc<Vec<Export>>> {
     if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
         return None;
     }
-    let p = root.join("CommonModules").join(name).join("Ext/Module.bsl");
+    exported(&root.join("CommonModules").join(name).join("Ext/Module.bsl"))
+}
+
+/// Экспортные методы файла. Разобранное помним, пока файл не изменится.
+pub fn exported(p: &Path) -> Option<Arc<Vec<Export>>> {
+    type Seen = HashMap<PathBuf, (std::time::SystemTime, Arc<Vec<Export>>)>;
+    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
     let when = p.metadata().ok()?.modified().ok()?;
-    if let Some((w, list)) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().get(&p)
+    if let Some((w, list)) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().get(p)
         && *w == when
     {
         return Some(list.clone());
     }
-    let list = exports(&project::read(&p).ok()?, false);
-    SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(p, (when, list.clone()));
+    let list = Arc::new(exports(&project::read(p).ok()?, false));
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_default();
+    // Проверка всей выгрузки проходит тысячи модулей, держать их все незачем.
+    if seen.len() > 1500 {
+        seen.clear();
+    }
+    seen.insert(p.to_owned(), (when, list.clone()));
     Some(list)
 }
 
