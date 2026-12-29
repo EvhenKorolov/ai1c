@@ -1,54 +1,82 @@
-//! Окно редактора на Monaco. Страница и Monaco встроены в программу, интернет не нужен.
-//! Показывает их WebView2: он входит в Windows 11 и в обновлённую Windows 10.
+//! Страница панели: чат, редактор на Monaco и список замечаний. Всё встроено в программу, интернет не нужен.
+//! Показывает её WebView2: он входит в Windows 11 и в обновлённую Windows 10.
 use crate::patch::Hunk;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
-use windows::Win32::Foundation::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, w};
-use wry::raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
-use wry::{WebContext, WebViewBuilder, http};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use wry::raw_window_handle::HasWindowHandle;
+use wry::{Rect, WebContext, WebView, WebViewBuilder, dpi, http};
 
 const ORIGIN: &str = "http://ai1c.localhost/";
+
+/// Код из редактора панели. Строки [from, to) выделены, нули: выделения нет.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Code {
+    pub text: String,
+    pub from: usize,
+    pub to: usize,
+}
 
 /// Сообщения от страницы.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum From {
     Ready,
-    Lint {
-        text: String,
-        n: u64,
-    },
-    /// Просьба изменить код. Строки [from, to), нули: весь текст.
-    Ask {
-        request: String,
-        text: String,
-        from: usize,
-        to: usize,
-    },
+    /// Вопрос или просьба из поля ввода.
+    Send { text: String, code: Option<Code> },
+    /// Чем заняться следующему сообщению: auto, ask, edit, processing, report.
+    Intent { v: String },
+    /// Быстрое действие с кодом редактора панели, а без него с кодом конфигуратора.
+    Action { i: usize, code: Option<Code> },
+    /// Взять код из конфигуратора: module, auto, selection. `open`: показать в редакторе, иначе приложить к вопросу.
+    Grab { what: String, open: bool },
+    Detach { i: usize },
     Stop,
-    Save {
-        text: String,
-    },
-    #[serde(skip)]
-    Closed,
-    #[serde(skip)]
-    Failed(String),
+    Clear,
+    View { v: crate::config::View },
+    Compact { on: bool },
+    Pin { on: bool },
+    /// Обновить список открытых конфигураторов.
+    Hosts,
+    Host { id: isize },
+    Model { name: String },
+    Theme,
+    Settings,
+    Close,
+    Samples,
+    Study { i: usize },
+    /// Кнопка под правкой: set, all, undo, window.
+    Review { i: usize, act: String, h: usize, verdict: String },
+    /// Открыть в редакторе модуль загруженной или созданной обработки.
+    Source { i: usize, k: usize },
+    Openfile { i: usize },
+    Reveal { i: usize },
+    Paste { text: String },
+    Copy { text: String },
+    Update,
+    Hide,
+    /// Тянут за заголовок.
+    Drag,
+    Bsl,
+    Lint { text: String, n: u64 },
+    /// Правка всего кода: fix, describe, format.
+    Tidy { what: String, text: String },
+    Save { text: String },
+    Shut,
 }
 
+/// Отправка сообщений странице из любого потока.
 #[derive(Clone)]
 pub struct Handle {
     tx: Sender<Value>,
+    wake: eframe::egui::Context,
 }
 
 impl Handle {
-    /// Ложь: окно уже закрыто.
-    pub fn send(&self, v: Value) -> bool {
-        self.tx.send(v).is_ok()
+    pub fn send(&self, v: Value) {
+        let _ = self.tx.send(v);
+        self.wake.request_repaint();
     }
 }
 
@@ -65,7 +93,9 @@ fn file(path: &str) -> Option<(&'static str, &'static [u8])> {
     Some(match path {
         "/" => f!("text/html; charset=utf-8", "editor/index.html"),
         "/style.css" => f!("text/css; charset=utf-8", "editor/style.css"),
-        "/app.js" => f!("text/javascript; charset=utf-8", "editor/app.js"),
+        "/icons.js" => f!("text/javascript; charset=utf-8", "editor/icons.js"),
+        "/chat.js" => f!("text/javascript; charset=utf-8", "editor/chat.js"),
+        "/code.js" => f!("text/javascript; charset=utf-8", "editor/code.js"),
         "/bsl.js" => f!("text/javascript; charset=utf-8", "editor/bsl.js"),
         "/vs/loader.js" => f!("text/javascript; charset=utf-8", "monaco/vs/loader.js"),
         "/vs/nls.messages.ru.js" => f!("text/javascript; charset=utf-8", "monaco/vs/nls.messages.ru.js"),
@@ -77,111 +107,70 @@ fn file(path: &str) -> Option<(&'static str, &'static [u8])> {
     })
 }
 
-struct Host(HWND);
-impl HasWindowHandle for Host {
-    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        let h = std::num::NonZeroIsize::new(self.0.0 as isize).ok_or(HandleError::Unavailable)?;
-        // Окно живёт дольше WebView: оба создаёт и закрывает один поток.
-        Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(Win32WindowHandle::new(h))) })
-    }
+/// Страница внутри окна панели. Живёт в потоке окна.
+pub struct Page {
+    pub ready: bool,
+    pub born: std::time::Instant,
+    pub handle: Handle,
+    rx: Receiver<Value>,
+    bounds: Option<[i32; 4]>,
+    // Порядок важен: сначала закрывается вид, потом его данные.
+    view: WebView,
+    _context: WebContext,
 }
 
-unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe {
-        if m == WM_DESTROY {
-            PostQuitMessage(0);
-            return LRESULT(0);
-        }
-        DefWindowProcW(h, m, wp, lp)
-    }
-}
-
-/// Открыть окно в своём потоке. `near`: где его показать, `on` получает сообщения страницы.
-pub fn open(near: RECT, dark: bool, on: impl Fn(From) + Clone + Send + 'static) -> Handle {
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        if let Err(e) = run(near, dark, &rx, on.clone()) {
-            on(From::Failed(e));
-        }
-        drop(rx);
-        on(From::Closed);
-    });
-    Handle { tx }
-}
-
-fn run(near: RECT, dark: bool, rx: &Receiver<Value>, on: impl Fn(From) + 'static) -> Result<(), String> {
-    unsafe {
-        let inst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-        // Значок программы кладёт в файл winresource под номером 1.
-        let icon = LoadIconW(Some(inst), windows::core::PCWSTR(1 as *const u16)).unwrap_or_default();
-        let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: w!("Ai1cEditor"), hIcon: icon, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
-        RegisterClassW(&class);
-        let (w, h) = ((near.right - near.left).clamp(700, 1300), (near.bottom - near.top).clamp(500, 1000));
-        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("Ai1cEditor"), &HSTRING::from("Редактор AI-помощника 1С"), WS_OVERLAPPEDWINDOW, near.left, near.top, w, h, None, None, Some(inst), None).map_err(|e| e.to_string())?;
-        if dark {
-            let on = windows::core::BOOL(1);
-            let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(hwnd, windows::Win32::Graphics::Dwm::DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as *const _, 4);
-        }
+impl Page {
+    pub fn new(parent: &impl HasWindowHandle, wake: eframe::egui::Context, dark: bool, on: impl Fn(From) + 'static) -> Result<Self, String> {
         let mut context = WebContext::new(Some(crate::update::local().join("webview")));
         let view = WebViewBuilder::new_with_web_context(&mut context)
-            .with_background_color(if dark { (0x1D, 0x1E, 0x20, 255) } else { (0xF6, 0xF6, 0xF4, 255) })
+            .with_background_color(if dark { (0x16, 0x17, 0x1A, 255) } else { (0xF4, 0xF4, 0xF1, 255) })
+            .with_bounds(rect([0, 0, 440, 700]))
             .with_custom_protocol("ai1c".into(), |_, r| {
                 let (status, mime, body): (u16, &str, &[u8]) = file(r.uri().path()).map_or((404, "text/plain", b"".as_slice()), |(t, b)| (200, t, b));
                 http::Response::builder().status(status).header("Content-Type", mime).header("Access-Control-Allow-Origin", "http://ai1c.localhost").body(Cow::Borrowed(body)).unwrap()
             })
             .with_ipc_handler(move |r| {
                 // Принимаем только свою страницу.
-                if r.uri().to_string().starts_with(ORIGIN)
-                    && let Ok(m) = serde_json::from_str::<From>(r.body())
-                {
-                    on(m);
+                if r.uri().to_string().starts_with(ORIGIN) {
+                    match serde_json::from_str::<From>(r.body()) {
+                        Ok(m) => on(m),
+                        Err(e) => eprintln!("сообщение страницы: {e}"),
+                    }
                 }
             })
             .with_navigation_handler(|u| u.starts_with(ORIGIN) || u.starts_with("ai1c://"))
             .with_url("ai1c://localhost/")
-            .build(&Host(hwnd))
-            .map_err(|e| format!("Окно редактора не открылось: {e}. Нужен Microsoft Edge WebView2"));
-        let view = match view {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = DestroyWindow(hwnd);
-                return Err(e);
-            }
-        };
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
-        SetTimer(Some(hwnd), 1, 30, None);
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if msg.message == WM_TIMER && msg.hwnd == hwnd {
-                loop {
-                    match rx.try_recv() {
-                        Ok(v) => {
-                            if v["type"] == "open" {
-                                if IsIconic(hwnd).as_bool() {
-                                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                                }
-                                let _ = SetForegroundWindow(hwnd);
-                            }
-                            // JSON это и допустимое выражение JavaScript.
-                            let _ = view.evaluate_script(&format!("window.fromHost({v})"));
-                        }
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            let _ = DestroyWindow(hwnd);
-                            break;
-                        }
-                    }
-                }
-            }
-            if msg.message == WM_SETFOCUS {
-                let _ = view.focus();
-            }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        Ok(())
+            .build_as_child(parent)
+            .map_err(|e| e.to_string())?;
+        let (tx, rx) = channel();
+        Ok(Self { ready: false, born: std::time::Instant::now(), handle: Handle { tx, wake }, rx, bounds: None, view, _context: context })
     }
+
+    /// Передать странице накопленные сообщения.
+    pub fn flush(&self) {
+        if !self.ready {
+            return;
+        }
+        while let Ok(v) = self.rx.try_recv() {
+            // JSON это и допустимое выражение JavaScript.
+            let _ = self.view.evaluate_script(&format!("window.fromHost({v})"));
+        }
+    }
+
+    /// Место страницы в окне, в точках экрана: слева, сверху, ширина, высота.
+    pub fn place(&mut self, b: [i32; 4]) {
+        if self.bounds != Some(b) && self.view.set_bounds(rect(b)).is_ok() {
+            self.bounds = Some(b);
+        }
+    }
+
+    pub fn focus(&self) {
+        let _ = self.view.focus();
+    }
+}
+
+fn rect([x, y, w, h]: [i32; 4]) -> Rect {
+    Rect { position: dpi::PhysicalPosition::new(x, y).into(), size: dpi::PhysicalSize::new(w.max(1) as u32, h.max(1) as u32).into() }
 }
 
 #[cfg(test)]
@@ -195,6 +184,19 @@ mod tests {
         }
         assert!(file("/../Cargo.toml").is_none());
         assert!(matches!(serde_json::from_str(r#"{"type":"lint","text":"а","n":2}"#), Ok(From::Lint { n: 2, .. })));
-        assert!(serde_json::from_str::<From>(r#"{"type":"closed"}"#).is_err());
+        assert!(matches!(serde_json::from_str(r#"{"type":"send","text":"а","code":null}"#), Ok(From::Send { code: None, .. })));
+        assert!(matches!(serde_json::from_str(r#"{"type":"view","v":"split"}"#), Ok(From::View { v: crate::config::View::Split })));
+    }
+
+    /// Каждое сообщение, которое шлёт страница, программа должна понимать.
+    #[test]
+    fn page_sends_known_types() {
+        let known = include_str!("window.rs").to_lowercase();
+        for js in ["/chat.js", "/code.js"] {
+            let text = String::from_utf8_lossy(file(js).unwrap().1).into_owned();
+            for m in regex::Regex::new(r"send\(\{ type: '([a-z]+)'").unwrap().captures_iter(&text) {
+                assert!(regex::Regex::new(&format!(r"(?m)^    {}(,| \{{)", &m[1])).unwrap().is_match(&known), "{js}: {}", &m[1]);
+            }
+        }
     }
 }

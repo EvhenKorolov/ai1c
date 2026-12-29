@@ -3,26 +3,69 @@
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; worker-src 'self' blob:; script-src 'self' blob:">
-<title>Редактор</title>
+<title>AI-помощник 1С</title>
 <link rel="stylesheet" href="/style.css">
 </head>
-<body>
-<header>
-  <div id="title"></div>
-  <div id="count" role="status"></div>
-  <span class="grow"></span>
-  <button id="none" class="plain">Отклонить всё</button>
-  <button id="reset" class="plain">Вернуть исходный</button>
-  <button id="main" class="primary">Вставить в модуль</button>
+<body class="chat wait">
+<nav id="rail" aria-label="Свёрнутая панель"></nav>
+<header id="top">
+  <button id="bsl" class="chip"><i class="dot"></i><span></span></button>
+  <div id="views" role="radiogroup" aria-label="Что показывать"><i class="thumb"></i></div>
+  <div id="tools"></div>
 </header>
-<main id="editor"></main>
-<footer>
-  <input id="ask" type="text" spellcheck="false" aria-label="Что изменить" placeholder="Что изменить? Без выделения правится весь код">
-  <button id="go">Изменить</button>
-  <div id="status" role="status"></div>
-</footer>
+<div id="notice" role="alert" hidden></div>
+<div id="update" hidden></div>
+<main>
+  <section id="chat" aria-label="Чат">
+    <div id="scroll"><div id="hero"></div><div id="list" aria-live="polite"></div></div>
+    <button id="bottom" class="round" hidden aria-label="К последнему сообщению"></button>
+    <div id="work" hidden role="status"><i class="pulse"></i><span class="what"></span><span class="time"></span></div>
+    <div id="quick" aria-label="Быстрые действия"></div>
+    <form id="composer">
+      <div class="row source">
+        <button type="button" id="host" class="pick"></button>
+        <span class="grow"></span>
+        <div class="join"><button type="button" id="get"></button><button type="button" id="getmore" aria-label="Какой код получить"></button></div>
+      </div>
+      <div id="context"></div>
+      <textarea id="input" rows="2" aria-label="Сообщение"></textarea>
+      <div class="row">
+        <button type="button" id="intent" class="pick"></button>
+        <button type="button" id="model" class="pick"></button>
+        <span class="grow"></span>
+        <span id="size"></span>
+        <button type="submit" id="send" class="round"></button>
+      </div>
+    </form>
+  </section>
+  <div id="splitter" role="separator" aria-orientation="vertical" aria-label="Ширина чата" tabindex="0"></div>
+  <section id="code" aria-label="Код">
+    <div id="empty"></div>
+    <div id="desk" hidden>
+      <div class="bar">
+        <div id="title"></div>
+        <button id="counts" class="chip" aria-label="Замечания"></button>
+        <span class="grow"></span>
+        <div id="modes" class="seg" role="radiogroup" aria-label="Вид кода"></div>
+        <div id="codetools"></div>
+      </div>
+      <div id="offer" hidden></div>
+      <div id="panes"><div id="editor"></div><div id="diff" hidden></div></div>
+      <div id="problems" hidden><div class="head"></div><div class="rows" role="list"></div></div>
+      <div class="foot">
+        <form id="askbar"><input id="ask" type="text" spellcheck="false" aria-label="Что изменить" placeholder="Что изменить в коде?"><button id="asksend" class="round" aria-label="Изменить"></button></form>
+        <div id="status" role="status"></div>
+        <button id="reset" hidden>Вернуть исходный</button>
+        <button id="save" class="primary"></button>
+      </div>
+    </div>
+  </section>
+</main>
+<div id="menu" popover role="menu"></div>
+<script src="/icons.js"></script>
 <script src="/vs/loader.js"></script>
 <script src="/bsl.js"></script>
-<script src="/app.js"></script>
+<script src="/code.js"></script>
+<script src="/chat.js"></script>
 </body>
 </html>

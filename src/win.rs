@@ -4,7 +4,7 @@
 //! между процессами объединяет очереди ввода, и зависание панели подвесило бы
 //! конфигуратор. Вместо этого отдельный поток следит за рамкой конфигуратора.
 use crate::config::DockMode;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, Ordering::SeqCst};
 use std::time::Duration;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -57,7 +57,21 @@ pub fn foreground() -> Win {
 }
 
 pub fn is_configurator_title(title: &str) -> bool {
-    ["Конфигуратор", "Конфігуратор", "Designer", "Configurator"].iter().any(|p| title.starts_with(p))
+    base_title(title).is_some()
+}
+
+/// Имя базы из заголовка. Развёрнутое окно ставит своё имя первым:
+/// «Общий модуль Цены: Модуль - Конфигуратор - Торговля».
+pub fn base_title(title: &str) -> Option<&str> {
+    let mut at = 0;
+    for part in title.split(" - ") {
+        let next = at + part.len() + 3;
+        if ["Конфигуратор", "Конфігуратор", "Designer", "Configurator"].iter().any(|p| part == *p || (at == 0 && part.starts_with(p))) {
+            return Some(title.get(next..).unwrap_or(""));
+        }
+        at = next;
+    }
+    None
 }
 
 /// Если задан (`--pid`), помощник работает только с этим процессом 1С.
@@ -95,6 +109,55 @@ pub fn own_window(title: &str) -> Option<Win> {
     let mut v: Vec<Win> = Vec::new();
     let _ = unsafe { EnumWindows(Some(cb), LPARAM(&mut v as *mut _ as isize)) };
     v.into_iter().find(|w| w.title() == title)
+}
+
+/// Вести окно за мышью, пока нажата левая кнопка. `edge`: какие стороны двигать (левая, верх, правая, низ), без них двигается всё окно.
+pub fn follow_mouse(w: Win, edge: [bool; 4], done: impl FnOnce(RECT) + Send + 'static) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    let start = w.rect();
+    let mut from = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut from) };
+    std::thread::spawn(move || {
+        let mut last = start;
+        while unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0 && w.alive() {
+            let mut p = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut p) };
+            let r = dragged(start, p.x - from.x, p.y - from.y, edge);
+            if r != last {
+                let _ = unsafe { SetWindowPos(w.h(), None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE) };
+                last = r;
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        done(last);
+    });
+}
+
+fn dragged(s: RECT, dx: i32, dy: i32, edge: [bool; 4]) -> RECT {
+    if edge == [false; 4] {
+        return RECT { left: s.left + dx, top: s.top + dy, right: s.right + dx, bottom: s.bottom + dy };
+    }
+    let mut r = s;
+    if edge[0] {
+        r.left = (s.left + dx).min(s.right - 340);
+    }
+    if edge[1] {
+        r.top = (s.top + dy).min(s.bottom - 360);
+    }
+    if edge[2] {
+        r.right = (s.right + dx).max(s.left + 340);
+    }
+    if edge[3] {
+        r.bottom = (s.bottom + dy).max(s.top + 360);
+    }
+    r
+}
+
+/// Скруглить углы свободного окна, у прижатого оставить прямые.
+pub fn round_corners(w: Win, on: bool) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute};
+    let v: i32 = if on { 2 } else { 1 };
+    let _ = unsafe { DwmSetWindowAttribute(w.h(), DWMWA_WINDOW_CORNER_PREFERENCE, &v as *const _ as *const _, 4) };
 }
 
 /// Программа, которой принадлежит окно.
@@ -147,6 +210,15 @@ pub fn work_area(w: Win) -> RECT {
     mi.rcWork
 }
 
+/// Меньше этого конфигуратор сжимать нельзя: его окна перестают помещаться.
+const HOST_MIN: i32 = 640;
+
+/// Сколько места панель может занять на этом экране.
+pub fn fit_width(work: RECT, width: i32, mode: DockMode) -> i32 {
+    let all = work.right - work.left;
+    if mode == DockMode::Beside { width.min((all - HOST_MIN).max(300)) } else { width.min(all) }
+}
+
 /// Прямоугольник панели. `host` - видимая рамка конфигуратора.
 pub fn panel_rect(host: RECT, work: RECT, width: i32, mode: DockMode, scale: f32) -> RECT {
     match mode {
@@ -161,6 +233,11 @@ pub fn panel_rect(host: RECT, work: RECT, width: i32, mode: DockMode, scale: f32
             let bottom = host.bottom - (28.0 * scale) as i32;
             let right = host.right - (4.0 * scale) as i32;
             RECT { left: (right - width).max(host.left), top, right, bottom: bottom.max(top + 200) }
+        }
+        // Свободное окно человек ставит сам, здесь только место для первого показа.
+        DockMode::Free => {
+            let left = (host.right - width - 40).max(work.left);
+            RECT { left, top: (host.top + 60).min(work.bottom - 400), right: left + width, bottom: (host.bottom - 60).min(work.bottom) }
         }
     }
 }
@@ -189,7 +266,9 @@ pub struct Dock {
     pub panel: AtomicIsize,
     pub host: AtomicIsize,
     pub width: AtomicI32,
-    pub inside: AtomicBool,
+    mode: AtomicU8,
+    /// Конфигуратор, выбранный в списке панели.
+    pub wanted: AtomicIsize,
     pub stop: AtomicBool,
     /// Конфигуратор, чьи размеры изменены нами, и его исходное положение.
     saved: std::sync::Mutex<Option<(Win, WINDOWPLACEMENT)>>,
@@ -203,7 +282,19 @@ impl Dock {
         Win(self.panel.load(SeqCst))
     }
     pub fn mode(&self) -> DockMode {
-        if self.inside.load(SeqCst) { DockMode::Inside } else { DockMode::Beside }
+        match self.mode.load(SeqCst) {
+            1 => DockMode::Inside,
+            2 => DockMode::Free,
+            _ => DockMode::Beside,
+        }
+    }
+    pub fn set_mode(&self, m: DockMode) {
+        let n = match m {
+            DockMode::Beside => 0,
+            DockMode::Inside => 1,
+            DockMode::Free => 2,
+        };
+        self.mode.store(n, SeqCst);
     }
 
     /// Вернуть конфигуратору размеры, которые были до стыковки.
@@ -240,7 +331,7 @@ impl Dock {
                 (r.left, r.top, r.bottom)
             };
             let right = work.right - width + inset;
-            let left = left.min(right - 640);
+            let left = left.min(right - HOST_MIN);
             let _ = SetWindowPos(host.h(), None, left, top, right - left, bottom - top, SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
@@ -249,7 +340,8 @@ impl Dock {
     pub fn run(&self, changed: impl Fn(Option<Win>)) {
         let mut last_fg = Win::default();
         let mut last: Option<(RECT, RECT)> = None;
-        let mut room_for: Option<(Win, i32, bool)> = None;
+        let mut room_for: Option<(Win, i32, DockMode)> = None;
+        let mut free_width = None;
         let mut tick = 0u32;
         while !self.stop.load(SeqCst) {
             std::thread::sleep(Duration::from_millis(15));
@@ -261,7 +353,10 @@ impl Dock {
             let fg = foreground();
             let mut host = self.host();
             // Прикрепляемся к тому конфигуратору, с которым работает человек.
-            let candidate = if fg != last_fg && is_configurator(fg) {
+            let wanted = Win(self.wanted.swap(0, SeqCst)).some().filter(|w| w.alive() && is_configurator(*w));
+            let candidate = if wanted.is_some() {
+                wanted
+            } else if fg != last_fg && is_configurator(fg) {
                 Some(fg)
             } else if host.is_none() && tick % 20 == 0 {
                 find_configurators().first().copied()
@@ -294,11 +389,11 @@ impl Dock {
                     last_fg = fg;
                     continue;
                 }
-                let width = self.width.load(SeqCst);
-                let inside = self.inside.load(SeqCst);
+                let mode = self.mode();
+                let width = fit_width(work_area(h), self.width.load(SeqCst), mode);
                 let zoomed = IsZoomed(h.h()).as_bool();
-                let key = (h, width, inside);
-                if inside {
+                let key = (h, width, mode);
+                if mode != DockMode::Beside {
                     if room_for != Some(key) {
                         self.restore_host();
                         room_for = Some(key);
@@ -313,7 +408,27 @@ impl Dock {
                 r.right -= inset;
                 r.bottom -= inset;
                 let scale = windows::Win32::UI::HiDpi::GetDpiForWindow(h.h()) as f32 / 96.0;
-                let want = panel_rect(r, work_area(h), width, self.mode(), scale);
+                let mut hold = SET_WINDOW_POS_FLAGS(0);
+                let mut want = panel_rect(r, work_area(h), width, mode, scale);
+                if mode == DockMode::Free {
+                    let now = panel.rect();
+                    // Место и высоту выбирает человек. Ширину меняем, только когда сменился вид панели.
+                    want = match free_width {
+                        None => want,
+                        Some(w) if w == width => {
+                            hold = SWP_NOMOVE | SWP_NOSIZE;
+                            now
+                        }
+                        Some(_) => {
+                            let work = work_area(panel);
+                            let left = now.left.min(work.right - width).max(work.left);
+                            RECT { left, right: left + width, ..now }
+                        }
+                    };
+                    free_width = Some(width);
+                } else {
+                    free_width = None;
+                }
                 if !IsWindowVisible(panel.h()).as_bool() {
                     let _ = ShowWindow(panel.h(), SW_SHOWNOACTIVATE);
                     last = None;
@@ -323,7 +438,7 @@ impl Dock {
                 let raise = !is_above(panel, h);
                 if raise || last != Some((r, want)) {
                     let above = GetWindow(h.h(), GW_HWNDPREV).ok().filter(|a| *a != panel.h());
-                    let flags = SWP_NOACTIVATE | if raise { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOZORDER };
+                    let flags = SWP_NOACTIVATE | hold | if raise { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOZORDER };
                     let _ = SetWindowPos(
                         panel.h(),
                         Some(above.unwrap_or(HWND_TOP)),
@@ -361,13 +476,30 @@ mod tests {
         assert_eq!(panel_rect(r(0, 0, 1920, 1040), work, 440, DockMode::Beside, 1.0), r(1480, 0, 1920, 1040));
     }
     #[test]
+    fn mouse_moves_and_resizes() {
+        let s = r(100, 100, 600, 800);
+        assert_eq!(dragged(s, 10, -5, [false; 4]), r(110, 95, 610, 795));
+        assert_eq!(dragged(s, 400, 0, [true, false, false, false]), r(260, 100, 600, 800));
+        assert_eq!(dragged(s, 50, 20, [false, false, true, true]), r(100, 100, 650, 820));
+    }
+    #[test]
     fn inside_stays_in_host() {
         let p = panel_rect(r(0, 0, 1920, 1040), r(0, 0, 1920, 1040), 440, DockMode::Inside, 1.0);
         assert!(p.left >= 0 && p.right <= 1920 && p.top > 0 && p.bottom < 1040);
     }
     #[test]
+    fn width_leaves_room_for_host() {
+        let work = r(0, 0, 1920, 1040);
+        assert_eq!(fit_width(work, 1500, DockMode::Beside), 1280);
+        assert_eq!(fit_width(work, 1500, DockMode::Free), 1500);
+        assert_eq!(fit_width(r(0, 0, 800, 600), 440, DockMode::Beside), 300);
+    }
+    #[test]
     fn titles() {
         assert!(is_configurator_title("Конфигуратор - ERP"));
         assert!(!is_configurator_title("1С:Предприятие"));
+        assert_eq!(base_title("Общий модуль Цены: Модуль - Конфигуратор - ERP - тест"), Some("ERP - тест"));
+        assert_eq!(base_title("Конфигуратор"), Some(""));
+        assert_eq!(base_title("Торговля - 1С:Предприятие"), None);
     }
 }

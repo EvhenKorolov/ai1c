@@ -23,6 +23,7 @@ mod samples;
 mod settings;
 mod skd;
 mod spec;
+mod tidy;
 mod update;
 mod win;
 mod window;

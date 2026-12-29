@@ -9,6 +9,7 @@ const BSL = {
   show: ('Если Тогда ИначеЕсли Иначе КонецЕсли Для Каждого Из По Цикл КонецЦикла Пока Процедура Функция КонецПроцедуры КонецФункции ' +
     'Перем Возврат Попытка Исключение КонецПопытки ВызватьИсключение Новый Экспорт Знач Прервать Продолжить Истина Ложь Неопределено').split(' '),
 };
+const BSLWORDS = BSL.words.concat(BSL.values).join('|');
 
 function setupBsl(monaco, names) {
   monaco.languages.register({ id: 'bsl' });
@@ -67,8 +68,8 @@ function setupBsl(monaco, names) {
   });
   // Цвета как в редакторе конфигуратора и в панели помощника.
   const rules = c => Object.entries(c).map(([token, foreground]) => ({ token, foreground }));
-  monaco.editor.defineTheme('ai1c-light', { base: 'vs', inherit: true, colors: { 'editor.background': '#ffffff' },
+  monaco.editor.defineTheme('ai1c-light', { base: 'vs', inherit: true, colors: { 'editor.background': '#ffffff', 'editorLineNumber.foreground': '#a9aaa2', 'editor.lineHighlightBackground': '#f7f6ee', 'editorStickyScroll.background': '#fbfbf7' },
     rules: rules({ keyword: 'c80000', comment: '007a00', string: '33342f', number: '33342f', directive: '8a4b00', identifier: '0000c0', delimiter: 'c80000' }) });
-  monaco.editor.defineTheme('ai1c-dark', { base: 'vs-dark', inherit: true, colors: { 'editor.background': '#191a1c' },
+  monaco.editor.defineTheme('ai1c-dark', { base: 'vs-dark', inherit: true, colors: { 'editor.background': '#1b1d20', 'editorLineNumber.foreground': '#5d6167', 'editor.lineHighlightBackground': '#23262a', 'editorStickyScroll.background': '#202226' },
     rules: rules({ keyword: 'e58fb8', comment: '83a67c', string: 'd9c48f', number: 'd9c48f', directive: 'e0a46c', identifier: '8fbfea', delimiter: 'e58fb8' }) });
 }

@@ -48,8 +48,25 @@ fn indent(l: &str) -> &str {
     &l[..l.len() - l.trim_start().len()]
 }
 
+/// Строка без оформления.
+fn plain(line: &str) -> String {
+    line.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect::<String>().trim_end_matches(';').to_owned()
+}
+
 /// Обернуть изменение по шаблону: {date}, {datetime}, {newCode}, {oldCode}.
 pub fn mark(template: &str, stamp: &Stamp, old: &[String], new: &[String]) -> Vec<String> {
+    // Пробелы, регистр и точка с запятой ещё не доработка: такие строки остаются снаружи меток.
+    let same = |a: &String, b: &String| plain(a) == plain(b);
+    let head = old.iter().zip(new).take_while(|(a, b)| same(a, b)).count();
+    let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(|(a, b)| same(a, b)).count();
+    if head + tail > 0 {
+        let inner = mark(template, stamp, &old[head..old.len() - tail], &new[head..new.len() - tail]);
+        return [&new[..head], &inner, &new[new.len() - tail..]].concat();
+    }
+    // Описание метода и другие комментарии тоже без меток: иначе метка попала бы в само описание.
+    if old.iter().chain(new).all(|l| l.trim().is_empty() || l.trim_start().starts_with("//")) {
+        return new.to_vec();
+    }
     let full = |v: &[String]| v.iter().any(|l| !l.trim().is_empty());
     // Меняются только пустые строки: комментарии тут ни к чему.
     if !full(old) && !full(new) {
@@ -442,6 +459,11 @@ mod tests {
         assert_eq!(m, v("\t// Доработка START 01.02.2027 03:04:05\n\t// Б = 1;\n\tБ = 2;\n\tВ = 3;\n\t// Доработка END"));
         assert_eq!(mark(TEMPLATE, &stamp(), &v("\tБ = 1;"), &[]), v("\t// Доработка START 01.02.2027\n\t// Доработка END"));
         assert_eq!(mark("// {date}", &stamp(), &[], &v("А = 1;")), v("// 01.02.2027\nА = 1;"));
+        // Оформление и описания не помечаются, а заголовок метода остаётся перед меткой.
+        assert_eq!(mark(t, &stamp(), &v("процедура А(Б,В)\nКонецЦикла"), &v("Процедура А(Б, В)\nКонецЦикла;")), v("Процедура А(Б, В)\nКонецЦикла;"));
+        assert_eq!(mark(t, &stamp(), &[], &v("// Считает.\n//")), v("// Считает.\n//"));
+        let got = mark("// {date}\n{newCode}", &stamp(), &v("Процедура А(Б,В)\n\tВ = 1;"), &v("Процедура А(Б, В)\n\tВ = 2;"));
+        assert_eq!(got, v("Процедура А(Б, В)\n\t// 01.02.2027\n\tВ = 2;"));
         assert_eq!(mark(TEMPLATE, &stamp(), &[], &v("\n")), v("\n"));
     }
     #[test]

@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::SeqCst};
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
 
@@ -34,11 +34,42 @@ pub struct Problem {
     pub fix: bool,
 }
 
+/// Замечание сервера целиком, для списка под редактором.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Note {
+    /// Строки и позиции с единицы.
+    pub line: usize,
+    pub col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+    /// 1 ошибка, 2 предупреждение, 3 и 4 советы.
+    pub level: u8,
+    pub code: String,
+    pub text: String,
+}
+
+/// Сервер не видит форму и метаданные, поэтому эти замечания почти всегда ложные.
+const BLIND: [&str; 3] = ["UnusedLocalMethod", "MissingVariablesDescription", "UnknownPreprocessorSymbol"];
+/// Исправления сервера, которые не меняют смысл кода.
+const SAFE: [&str; 7] =
+    ["SemicolonPresence", "EmptyStatement", "CanonicalSpellingKeywords", "MissingSpace", "SpaceAtStartComment", "ConsecutiveEmptyLines", "TrailingWhitespace"];
+
+/// Что сейчас с сервером, для значка в заголовке.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum State {
+    Off,
+    Starting,
+    Ready,
+    Busy,
+}
+
 struct Proc {
     child: Child,
     input: Option<ChildStdin>,
     out: mpsc::UnboundedReceiver<Value>,
     warm: bool,
+    /// Номер последнего запроса.
+    id: u64,
     // Запускатель сервера создаёт дочерний процесс, задание Windows закрывает оба.
     _job: Option<Job>,
 }
@@ -55,6 +86,9 @@ impl Drop for Proc {
 pub struct Checker {
     slot: Mutex<Option<Proc>>,
     uses: AtomicU64,
+    state: AtomicU8,
+    /// Вызывается при смене состояния.
+    pub on_state: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 fn exe() -> PathBuf {
@@ -119,7 +153,7 @@ impl Proc {
                 }
             }
         });
-        let mut p = Proc { input: child.stdin.take(), child, out, warm: false, _job: job };
+        let mut p = Proc { input: child.stdin.take(), child, out, warm: false, id: 1, _job: job };
         p.send(json!({"id": 1, "method": "initialize", "params": {"processId": std::process::id(), "rootUri": null,
             "capabilities": {"textDocument": {"publishDiagnostics": {}}}}}))?;
         p.wait(FIRST, |m| m["id"] == 1 && m.get("method").is_none()).await?;
@@ -128,14 +162,88 @@ impl Proc {
     }
 
     async fn diagnostics(&mut self, code: &str, n: u64) -> Result<Vec<Value>, String> {
-        let uri = format!("file:///C:/ai1c/{n}.bsl");
+        let uri = uri(n);
         self.send(json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "bsl", "version": 1, "text": code}}}))?;
         let limit = if self.warm { NEXT } else { FIRST };
         let m = self.wait(limit, |m| m["method"] == "textDocument/publishDiagnostics" && m["params"]["uri"] == uri.as_str()).await?;
         self.warm = true;
-        self.send(json!({"method": "textDocument/didClose", "params": {"textDocument": {"uri": uri}}}))?;
         Ok(m["params"]["diagnostics"].as_array().cloned().unwrap_or_default())
     }
+
+    fn close(&mut self, n: u64) -> Result<(), String> {
+        self.send(json!({"method": "textDocument/didClose", "params": {"textDocument": {"uri": uri(n)}}}))
+    }
+
+    async fn ask(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.id += 1;
+        let id = self.id;
+        self.send(json!({"id": id, "method": method, "params": params}))?;
+        let mut m = self.wait(NEXT, |m| m["id"] == id && m.get("method").is_none()).await?;
+        Ok(m["result"].take())
+    }
+}
+
+fn uri(n: u64) -> String {
+    format!("file:///C:/ai1c/{n}.bsl")
+}
+
+/// Применить правки LSP. Позиции считаются в единицах UTF-16.
+fn apply(text: &str, edits: &[Value]) -> String {
+    let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    let at = |p: &Value| -> usize {
+        let (l, c) = (p["line"].as_u64().unwrap_or(0) as usize, p["character"].as_u64().unwrap_or(0) as usize);
+        let Some(&from) = starts.get(l) else { return text.len() };
+        let line = text[from..].split('\n').next().unwrap_or("");
+        let mut units = 0;
+        for (i, ch) in line.char_indices() {
+            if units >= c {
+                return from + i;
+            }
+            units += ch.len_utf16();
+        }
+        from + line.len()
+    };
+    let mut list: Vec<(usize, usize, &str)> = edits.iter().map(|e| (at(&e["range"]["start"]), at(&e["range"]["end"]), e["newText"].as_str().unwrap_or(""))).collect();
+    list.sort();
+    let (mut out, mut done) = (String::new(), 0);
+    for (a, b, new) in list {
+        if a < done || b < a {
+            continue;
+        }
+        out.push_str(&text[done..a]);
+        out.push_str(new);
+        done = b;
+    }
+    out.push_str(&text[done..]);
+    out
+}
+
+fn notes(code: &str, found: &[Value], shift: usize) -> Vec<Note> {
+    let total = code.split('\n').count().max(1);
+    let mut v: Vec<Note> = found
+        .iter()
+        .filter_map(|d| {
+            let code = d["code"].as_str()?;
+            if BLIND.contains(&code) {
+                return None;
+            }
+            let pos = |p: &Value| Some(((p["line"].as_u64()? as usize + 1).saturating_sub(shift).clamp(1, total), p["character"].as_u64()? as usize + 1));
+            let ((line, col), (end_line, end_col)) = (pos(&d["range"]["start"])?, pos(&d["range"]["end"])?);
+            Some(Note { line, col, end_line, end_col, level: d["severity"].as_u64().unwrap_or(3) as u8, code: code.to_owned(), text: d["message"].as_str()?.trim().to_owned() })
+        })
+        .collect();
+    let own = |line: usize, code: &str, text: String| Note { line, col: 1, end_line: line, end_col: 1000, level: 1, code: code.into(), text };
+    for p in problems(code, &[], 0) {
+        v.push(own(p.line, "Запрос", p.text));
+    }
+    for line in lint::queries_in_loops(code) {
+        if !v.iter().any(|n| n.code == "CreateQueryInCycle" && n.line == line) {
+            v.push(own(line, "Запрос", "Запрос выполняется в цикле".into()));
+        }
+    }
+    v.sort_by_key(|n| (n.line, n.col, n.level));
+    v.dedup();
+    v
 }
 
 fn read(r: &mut impl BufRead) -> Option<Value> {
@@ -214,48 +322,132 @@ fn problems(code: &str, found: &[Value], shift: usize) -> Vec<Problem> {
 }
 
 impl Checker {
+    pub fn state(&self) -> State {
+        match self.state.load(SeqCst) {
+            0 => State::Off,
+            1 => State::Starting,
+            2 => State::Ready,
+            _ => State::Busy,
+        }
+    }
+
+    fn set(&self, s: State) {
+        if self.state.swap(s as u8, SeqCst) != s as u8
+            && let Some(f) = self.on_state.get()
+        {
+            f();
+        }
+    }
+
     /// Запустить сервер заранее, пока модель пишет ответ.
     pub async fn warm(&self) {
         let _ = self.check("А = 1;").await;
     }
 
+    /// Поработать с сервером. На время работы забираем его себе: прерванный запрос не оставит его в неясном состоянии.
+    async fn with<T>(&self, f: impl AsyncFnOnce(&mut Proc, u64) -> Result<T, String>) -> Result<T, String> {
+        /// Отменённая работа роняет сервер, значок должен это показать.
+        struct Lost<'a>(&'a Checker, bool);
+        impl Drop for Lost<'_> {
+            fn drop(&mut self) {
+                self.0.set(if self.1 { State::Ready } else { State::Off });
+            }
+        }
+        let mut slot = self.slot.lock().await;
+        let n = self.uses.fetch_add(1, SeqCst) * 1000;
+        let mut lost = Lost(self, false);
+        let mut p = match slot.take() {
+            Some(p) => p,
+            None => {
+                self.set(State::Starting);
+                Proc::start().await?
+            }
+        };
+        self.set(if p.warm { State::Busy } else { State::Starting });
+        let r = f(&mut p, n).await?;
+        *slot = Some(p);
+        lost.1 = true;
+        Ok(r)
+    }
+
     /// Проверить фрагмент. Возвращает код с расставленными точками с запятой и список ошибок.
     pub async fn check(&self, code: &str) -> Result<(String, Vec<Problem>), String> {
         let code = &lint::real_names(code, "");
-        let mut slot = self.slot.lock().await;
-        let n = self.uses.fetch_add(1, SeqCst);
-        // На время работы забираем сервер себе: прерванный запрос не оставит его в неясном состоянии.
-        let mut p = match slot.take() {
-            Some(p) => p,
-            None => Proc::start().await?,
-        };
         let (text, shift) = wrap(code);
-        let mut found = p.diagnostics(&text, n * 2).await?;
-        let fixed = semicolons(code, &found, shift);
-        if fixed != *code {
-            found = p.diagnostics(&wrap(&fixed).0, n * 2 + 1).await?;
-        }
-        *slot = Some(p);
-        let list = problems(&fixed, &found, shift);
-        Ok((fixed, list))
+        self.with(async |p, n| {
+            let mut found = p.diagnostics(&text, n).await?;
+            p.close(n)?;
+            let fixed = semicolons(code, &found, shift);
+            if fixed != *code {
+                found = p.diagnostics(&wrap(&fixed).0, n + 1).await?;
+                p.close(n + 1)?;
+            }
+            let list = problems(&fixed, &found, shift);
+            Ok((fixed, list))
+        })
+        .await
     }
 
-    /// Замечания к коду как он есть, для редактора.
-    pub async fn look(&self, code: &str) -> Result<Vec<Problem>, String> {
-        let mut slot = self.slot.lock().await;
-        let n = self.uses.fetch_add(1, SeqCst);
-        let mut p = match slot.take() {
-            Some(p) => p,
-            None => Proc::start().await?,
-        };
+    /// Все замечания к коду как он есть, для редактора.
+    pub async fn look(&self, code: &str) -> Result<Vec<Note>, String> {
         let (text, shift) = wrap(code);
-        let found = p.diagnostics(&text, n * 2).await?;
-        *slot = Some(p);
-        Ok(problems(code, &found, shift))
+        self.with(async |p, n| {
+            let found = p.diagnostics(&text, n).await?;
+            p.close(n)?;
+            Ok(notes(code, &found, shift))
+        })
+        .await
+    }
+
+    /// Исправить без модели то, что сервер умеет сам: пробелы, точки с запятой, написание слов.
+    pub async fn tidy(&self, code: &str) -> Result<String, String> {
+        let (mut text, shift) = wrap(code);
+        self.with(async |p, n| {
+            let mut stuck: Vec<String> = vec![];
+            for i in 0..60 {
+                let found = p.diagnostics(&text, n + i).await?;
+                let next = found.iter().find(|d| d["code"].as_str().is_some_and(|c| SAFE.contains(&c) && !stuck.iter().any(|s| s == c)));
+                let Some(d) = next else {
+                    p.close(n + i)?;
+                    break;
+                };
+                let u = uri(n + i);
+                let got = p.ask("textDocument/codeAction", json!({"textDocument": {"uri": u}, "range": d["range"], "context": {"diagnostics": [d], "only": ["quickfix"]}})).await?;
+                p.close(n + i)?;
+                // Сервер предлагает исправить одно место или сразу все такие: берём то, где правок больше.
+                let edits = got.as_array().into_iter().flatten().filter_map(|a| a["edit"]["changes"][&u].as_array()).max_by_key(|e| e.len());
+                let new = edits.map_or_else(|| text.clone(), |e| apply(&text, e));
+                if new == text {
+                    stuck.push(d["code"].as_str().unwrap_or("").to_owned());
+                }
+                text = new;
+            }
+            Ok(())
+        })
+        .await?;
+        // После удаления лишней точки с запятой остаётся пробел. Чужие строки не трогаем.
+        let old: std::collections::HashSet<&str> = code.split('\n').collect();
+        Ok(unwrap(&text, shift).split('\n').map(|l| if old.contains(l) { l } else { l.trim_end() }).collect::<Vec<_>>().join("\n"))
+    }
+
+    /// Выровнять отступы и пробелы.
+    pub async fn format(&self, code: &str) -> Result<String, String> {
+        let (text, shift) = wrap(code);
+        let new = self
+            .with(async |p, n| {
+                p.diagnostics(&text, n).await?;
+                let e = p.ask("textDocument/formatting", json!({"textDocument": {"uri": uri(n)}, "options": {"tabSize": 4, "insertSpaces": false}})).await?;
+                p.close(n)?;
+                Ok(e.as_array().map_or_else(|| text.clone(), |e| apply(&text, e)))
+            })
+            .await?;
+        let new = unwrap(&new, shift);
+        Ok(if shift > 0 { new.split('\n').map(|l| l.strip_prefix('\t').unwrap_or(l)).collect::<Vec<_>>().join("\n") } else { new })
     }
 
     pub async fn stop(&self) {
         *self.slot.lock().await = None;
+        self.set(State::Off);
     }
 
     /// Закрыть сервер, если за время простоя его никто не вызывал.
@@ -266,6 +458,15 @@ impl Checker {
             self.stop().await;
         }
     }
+}
+
+/// Снять обёртку, которую добавил `wrap`.
+fn unwrap(text: &str, shift: usize) -> String {
+    if shift == 0 {
+        return text.to_owned();
+    }
+    let l: Vec<&str> = text.split('\n').collect();
+    l[1..l.len().saturating_sub(1).max(1)].join("\n")
 }
 
 #[cfg(test)]
@@ -310,5 +511,33 @@ mod tests {
         assert!(p.iter().any(|p| p.line == 3 && p.fix), "{p:?}");
         println!("всё {:.1?}", t.elapsed());
         c.stop().await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_tidy() {
+        let c = Checker::default();
+        let bad = "процедура Обработка(Отказ,Режим)\n    //Проверка\n\tЕсли Отказ=Истина Тогда\n\tВозврат;;\n\tКонецЕсли\n\tДля каждого Стр из Товары Цикл\n\t\tА=Стр.Цена+1;\n\tКонецЦикла;\nКонецПроцедуры\n";
+        println!("{:#?}", c.look(bad).await.unwrap());
+        let t = std::time::Instant::now();
+        let good = c.tidy(bad).await.unwrap();
+        println!("{:.1?}\n{good}\n---\n{}", t.elapsed(), c.format(&good).await.unwrap());
+        assert!(good.starts_with("Процедура Обработка(Отказ, Режим)\n    // Проверка\n\tЕсли Отказ = Истина Тогда\n\tВозврат;\n\tКонецЕсли;"), "{good}");
+        assert_eq!(c.format("Если А=1 Тогда\nБ=2;\nКонецЕсли;").await.unwrap(), "Если А = 1 Тогда\n\tБ = 2;\nКонецЕсли;");
+        c.stop().await;
+    }
+
+    #[test]
+    fn applies_edits_from_the_end() {
+        let e = |l: u64, a: u64, b: u64, t: &str| json!({"range": {"start": {"line": l, "character": a}, "end": {"line": l, "character": b}}, "newText": t});
+        assert_eq!(apply("А=1\nБ;;", &[e(1, 2, 3, ""), e(0, 1, 1, " "), e(0, 2, 2, " ")]), "А = 1\nБ;");
+        assert_eq!(unwrap(&wrap("А = 1;\nБ = 2;").0, 1), "А = 1;\nБ = 2;");
+    }
+    #[test]
+    fn list_hides_blind_notes() {
+        let mut v = [d("UnusedLocalMethod", 1, 1), d("MissingSpace", 2, 3)];
+        v[1]["severity"] = 4.into();
+        let n = notes("А\nБ=1", &v, 1);
+        assert_eq!((n.len(), n[0].line, n[0].end_col, n[0].level), (1, 2, 4, 4));
     }
 }

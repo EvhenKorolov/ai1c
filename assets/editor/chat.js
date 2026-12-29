@@ -1,0 +1,318 @@
+// Чат: заголовок, сообщения, поле ввода. Состояние присылает программа, страница его только показывает.
+'use strict';
+let S = { view: 'chat', intent: { v: 'auto' }, attached: [], actions: [], models: [], hosts: [] }, M = [], useCode = true, started = 0;
+const nf = new Intl.NumberFormat('ru');
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+
+// ---------- меню ----------
+const menu = $('menu');
+let owner = null;
+// items: [значок, название, пояснение, действие, выбран] либо null: черта.
+function openMenu(btn, items) {
+  if (owner === btn) return menu.hidePopover();
+  owner = btn;
+  menu.replaceChildren(...items.map(i => i === null ? el('hr') : el('button', { role: 'menuitem', class: i[4] ? 'on' : '', onclick: () => { menu.hidePopover(); i[3](); } }, i[0] && icon(i[0], 16), el('span', {}, el('b', { text: i[1] }), i[2] && el('small', { text: i[2] })), i[4] && icon('check', 15))));
+  menu.showPopover();
+  const b = btn.getBoundingClientRect(), m = menu.getBoundingClientRect();
+  menu.style.left = Math.max(8, Math.min(b.left, innerWidth - m.width - 8)) + 'px';
+  menu.style.top = (b.top - m.height - 6 > 8 && b.top > innerHeight / 2 ? b.top - m.height - 6 : Math.min(b.bottom + 6, innerHeight - m.height - 8)) + 'px';
+  menu.querySelector('button')?.focus();
+}
+menu.addEventListener('toggle', e => { if (e.newState === 'closed') { const b = owner; setTimeout(() => { if (owner === b) owner = null; }, 120); } });
+menu.addEventListener('keydown', e => {
+  const d = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+  if (!d) return;
+  e.preventDefault();
+  const b = [...menu.querySelectorAll('button')];
+  b[(b.indexOf(document.activeElement) + d + b.length) % b.length].focus();
+});
+
+// ---------- заголовок ----------
+const tool = (name, label, f, on) => el('button.tool' + (on ? '.on' : ''), { title: label, 'aria-label': label, onclick: f, ...(on === undefined ? {} : { 'aria-pressed': String(on) }) }, icon(name));
+const VIEWS = [['chat', 'Только чат'], ['split', 'Чат и код'], ['code', 'Только код']];
+$('views').append(...VIEWS.map(([v, t]) => el('button', { role: 'radio', title: t, 'aria-label': t, onclick: () => send({ type: 'view', v }) }, icon(v))));
+const SERVER = {
+  ready: ['BSL готов', 'Сервер проверки кода работает'], busy: ['BSL проверяет', 'Идёт проверка кода'], starting: ['BSL запускается', 'Первый запуск занимает несколько секунд'],
+  off: ['BSL спит', 'Сервер запустится при первой проверке. Нажмите, чтобы запустить сейчас'], disabled: ['Проверка выключена', 'Включается в настройках, раздел «Модель»'], none: ['Нет BSL LS', 'Рядом с программой нет папки bsl-language-server'],
+};
+$('bsl').onclick = () => S.bsl === 'disabled' ? send({ type: 'settings' }) : send({ type: 'bsl' });
+$('top').addEventListener('mousedown', e => { if (e.button === 0 && !e.target.closest('button')) send({ type: 'drag' }); });
+
+function drawTop() {
+  document.body.className = [S.view, S.dark ? 'dark' : '', S.compact ? 'compact' : '', S.free ? 'free' : '', S.running ? 'running' : ''].join(' ');
+  $('bsl').dataset.state = S.bsl;
+  $('bsl').querySelector('span').textContent = SERVER[S.bsl][0];
+  $('bsl').title = SERVER[S.bsl][1];
+  $('views').dataset.at = S.view;
+  [...$('views').querySelectorAll('button')].forEach((b, i) => b.setAttribute('aria-checked', String(VIEWS[i][0] === S.view)));
+  const clear = tool('trash', 'Очистить чат', () => send({ type: 'clear' }));
+  clear.disabled = S.running || !M.length;
+  $('tools').replaceChildren(
+    tool(S.free ? 'pin' : 'dock', S.free ? 'Прижать к конфигуратору' : 'Прижато к конфигуратору. Нажмите, чтобы открепить окно', () => send({ type: 'pin', on: S.free }), !S.free),
+    tool('compact', 'Свернуть в полоску', () => send({ type: 'compact', on: true })), clear,
+    tool(S.dark ? 'sun' : 'moon', S.dark ? 'Светлая тема' : 'Тёмная тема', () => send({ type: 'theme' })),
+    tool('gear', 'Настройки', () => send({ type: 'settings' })), tool('close', 'Закрыть помощника', () => send({ type: 'close' })));
+  const n = $('notice');
+  n.hidden = !S.notice;
+  if (S.notice) n.replaceChildren(icon('warn', 17), el('span', { text: S.notice }), tool('close', 'Скрыть', () => send({ type: 'hide' })));
+  const u = $('update');
+  u.hidden = !S.update;
+  if (S.update) u.replaceChildren(icon('get', 17), el('span', { text: `Готова версия ${S.update}` }), el('button.primary', { text: 'Обновить', title: 'Панель перезапустится. Без нажатия версия поставится, когда вы закроете помощника', disabled: S.running, onclick: () => send({ type: 'update' }) }));
+  $('rail').replaceChildren(el('button.big', { title: 'Развернуть помощника', 'aria-label': 'Развернуть помощника', onclick: () => send({ type: 'compact', on: false }) }, logo(34)),
+    ...S.actions.map(([name, about], i) => tool(ACT[i], `${name}: ${about}`, () => { send({ type: 'compact', on: false }); act(i); })),
+    el('span.grow'), el('i.dot', { 'data-state': S.bsl, title: SERVER[S.bsl][0] }), tool('expand', 'Развернуть', () => send({ type: 'compact', on: false })));
+}
+
+// ---------- первый экран ----------
+const ACT = ['bulb', 'search', 'wand', 'doc', 'data'];
+const EXAMPLES = ['Добавь описание процедур и функций', 'Исправь все ошибки и предупреждения', 'Напиши функцию, которая возвращает остаток товара на складе'];
+const TYPED = ['Процедура ОбработкаПроведения(Отказ, Режим)', '\tДвижения.Продажи.Записывать = Истина;', '\tДля Каждого Строка Из Товары Цикл', '\t\tДвижение = Движения.Продажи.Добавить();', '\t\tДвижение.Сумма = Строка.Цена * Строка.Количество;', '\tКонецЦикла;', 'КонецПроцедуры'];
+function fill(t) { $('input').value = t; grow(); $('input').focus(); }
+function hero() {
+  const card = (tint, i, t, about, f) => el('button.card', { 'data-tint': tint, onclick: f }, el('span.badge', {}, icon(i, 22)), el('b', { text: t }), el('small', { text: about }));
+  $('hero').append(
+    el('div.stage', {}, el('pre.typed', { 'aria-hidden': 'true' }), logo(84)),
+    el('h1', { text: 'AI-помощник 1С' }),
+    el('p', { text: 'Пишет, проверяет и правит код рядом с конфигуратором' }),
+    el('div.cards', {},
+      card('blue', 'search', 'Анализ кода', 'Ошибки, блокировки, запросы в цикле', () => act(1)),
+      card('amber', 'code', 'Генерация кода', 'Процедуры и запросы по описанию', () => { send({ type: 'intent', v: 'auto' }); fill('Напиши '); }),
+      card('green', 'shield', 'Проверка BSL LS', 'Весь модуль со списком замечаний', () => take('module')),
+      card('coral', 'form', 'Обработки и отчёты', 'Форма, реквизиты, СКД и модули', () => send({ type: 'intent', v: 'processing' }))),
+    el('div.examples', {}, ...EXAMPLES.map(t => el('button', { text: t, onclick: () => fill(t) })), el('button', { text: 'Разобрать готовую .epf или .erf', onclick: () => send({ type: 'samples' }) })));
+  const box = $('hero').querySelector('.typed'), full = TYPED.join('\n');
+  if (calm.matches) return box.append(...hl(full));
+  let n = 0;
+  setInterval(() => {
+    if (document.hidden || $('hero').hidden || S.view === 'code' || S.compact) return;
+    n = n > full.length + 60 ? 0 : n + 1;
+    if (n <= full.length) box.replaceChildren(...hl(full.slice(0, n)), el('i.type'));
+  }, 45);
+}
+
+// ---------- текст ответов ----------
+const WORDS = new RegExp('^(' + BSLWORDS + ')$', 'i');
+function hl(code) {
+  const out = [], re = /(\/\/[^\n]*)|("(?:[^"\n]|""|\n\s*\|)*"?)|(^[ \t]*[#&][^\n]*)|([A-Za-zА-Яа-яЁё_][\wА-Яа-яЁё]*)|(\d+(?:\.\d+)?)/gm;
+  let at = 0;
+  for (const m of code.matchAll(re)) {
+    if (m.index > at) out.push(code.slice(at, m.index));
+    const kind = m[1] ? 'c' : m[2] ? 's' : m[3] ? 'd' : m[5] ? 's' : WORDS.test(m[4]) && code[m.index - 1] !== '.' ? 'k' : 'n';
+    out.push(el('span.' + kind, { text: m[0] }));
+    at = m.index + m[0].length;
+  }
+  out.push(code.slice(at));
+  return out;
+}
+function inline(t) {
+  return t.split(/(`[^`]+`|\*\*[^*]+\*\*)/).filter(Boolean).map(p => p.length > 2 && p[0] === '`' && p.at(-1) === '`' ? el('code', { text: p.slice(1, -1) }) : p.startsWith('**') && p.endsWith('**') && p.length > 4 ? el('strong', { text: p.slice(2, -2) }) : p);
+}
+function codeBlock(lang, code) {
+  const copy = el('button.small', { title: 'Копировать', onclick: () => { send({ type: 'copy', text: code }); copy.replaceChildren(icon('check', 15), 'Скопировано'); setTimeout(() => copy.replaceChildren(icon('copy', 15), 'Копировать'), 1400); } }, icon('copy', 15), 'Копировать');
+  const bsl = ['', 'bsl', '1c', 'sdbl'].includes(lang);
+  return el('div.block', {}, el('div.cap', {}, el('span', { text: bsl ? '1С' : lang }), copy,
+    el('button.small.primary', { title: 'Заменит выделение в модуле или вставит у каретки. Отмена: Ctrl+Z', disabled: S.running, 'data-idle': '', onclick: () => send({ type: 'paste', text: code }) }, icon('insert', 15), 'Вставить')),
+    el('pre', {}, ...(bsl ? hl(code) : [code])));
+}
+function markdown(t) {
+  const out = [];
+  let list = null, para = [];
+  const flush = () => { if (para.length) out.push(el('p', {}, ...para.flatMap((l, i) => [i ? el('br') : null, ...inline(l)]))); para = []; list = null; };
+  const lines = t.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i], f = l.match(/^\s*```\s*(\S*)/);
+    if (f) {
+      flush();
+      const body = [];
+      while (++i < lines.length && !/^\s*```\s*$/.test(lines[i])) body.push(lines[i]);
+      out.push(codeBlock(f[1].toLowerCase(), body.join('\n').trimEnd()));
+      continue;
+    }
+    const h = l.match(/^#{1,6}\s+(.*)/), b = l.match(/^\s*(?:[-*•]|(\d+)[.)])\s+(.*)/);
+    if (h) { flush(); out.push(el('h3', {}, ...inline(h[1]))); }
+    else if (b) {
+      const kind = b[1] ? 'ol' : 'ul';
+      if (!list || list.localName !== kind) { flush(); list = el(kind, b[1] ? { start: b[1] } : {}); out.push(list); }
+      list.append(el('li', {}, ...inline(b[2])));
+    } else if (!l.trim()) flush();
+    else if (list && /^\s{2,}/.test(l)) list.lastChild.append(' ', ...inline(l.trim()));
+    else { list = null; para.push(l); }
+  }
+  flush();
+  return out;
+}
+
+// ---------- сообщения ----------
+const button = (name, text, f, cls = '') => el('button.small' + cls, { onclick: f, disabled: S.running, 'data-idle': '' }, name && icon(name, 15), text);
+const DRAW = {
+  user: m => [el('div.bubble', {}, el('span', { text: m.text }), m.attached && el('small', { text: m.attached }))],
+  bot: m => markdown(m.text),
+  tool: m => [icon('search', 14), el('span', { text: m.text })],
+  check: m => [icon(m.ok ? 'check' : 'warn', 16), el('span', { text: m.text })],
+  error: m => [icon('error', 17), el('span', { text: m.text })],
+  made: (m, i) => [el('div.object', {}, el('div.name', {}, el('span.badge', { 'data-tint': 'coral' }, icon(m.report ? 'chart' : 'form', 20)), el('div', {}, el('b', { text: m.title }), el('small', { text: m.file || 'Файл не собран' }))),
+    el('dl', {}, ...m.rows.flatMap(([a, b]) => [el('dt', { text: a }), el('dd', { text: b })])),
+    m.file && el('div.row', {}, button('open', 'Открыть в конфигураторе', () => send({ type: 'openfile', i }), '.primary'), button('folder', 'Показать файл', () => send({ type: 'reveal', i }))),
+    el('div.files', {}, ...m.sources.map((s, k) => el('button', { onclick: () => send({ type: 'source', i, k }) }, icon('file', 15), el('span', { text: s })))))],
+  sample: (m, i) => [el('div.object', {}, el('div.name', {}, el('span.badge', { 'data-tint': 'blue' }, icon(m.report ? 'chart' : 'form', 20)), el('div', {}, el('b', { text: m.name }), el('small', { text: `${m.report ? 'Внешний отчёт' : 'Внешняя обработка'}, методов: ${m.methods}` }))),
+    m.about && el('p', { text: m.about }), ...m.closed.map(c => el('p.bad', { text: c })),
+    m.found === null ? el('small', { text: 'Проверяю код' }) : m.found.length ? el('details', { open: m.found.length < 6 }, el('summary', { text: `Замечания проверки: ${m.found.length}` }), el('ul', {}, ...m.found.slice(0, 40).map(t => el('li', { text: t })))) : el('p.good', { text: 'Проверка не нашла ошибок' }),
+    el('div.row', {}, button('search', 'Разобрать', () => send({ type: 'study', i }), '.primary')),
+    el('div.files', {}, ...m.modules.map((s, k) => el('button', { onclick: () => send({ type: 'source', i, k }) }, icon('file', 15), el('span', { text: s.title }), el('small', { text: `строк: ${s.lines}` })))))],
+  review: (m, i) => {
+    const wait = m.hunks.filter(h => h.verdict === 'wait').length, yes = m.hunks.filter(h => h.verdict === 'yes').length;
+    const go = (name, text, act, h, verdict, cls) => { const b = button(name, text, () => send({ type: 'review', i, act, h: h || 0, verdict: verdict || '' }), cls); b.disabled ||= m.busy; if (m.busy) delete b.dataset.idle; return b; };
+    return [el('div.object', {}, el('div.name', {}, el('span.badge', { 'data-tint': 'amber' }, icon('wand', 20)), el('div', {}, el('b', { text: `Правки: ${m.hunks.length}` }), el('small', { text: m.title }))),
+      el('div.row', {}, wait > 0 && go('check', wait === m.hunks.length ? 'Принять всё' : 'Принять остальные', 'all', 0, '', '.primary'), (yes > 0 || wait > 0) && go('undo', yes ? 'Вернуть исходный' : 'Отклонить всё', 'undo'), go('window', 'В редакторе', 'window'))),
+      ...m.hunks.map((h, k) => el('div.block' + (h.verdict === 'no' ? '.off' : ''), {}, el('div.cap', {}, el('span', { text: `строка ${h.at + 1}` }),
+        ...(h.verdict === 'wait' ? [go('', 'Отклонить', 'set', k, 'no'), go('check', 'Принять', 'set', k, 'yes')] : h.verdict === 'yes' ? [el('span.good', { text: 'Принято' }), go('undo', 'Отменить', 'set', k, 'no')] : [el('span', { text: 'Отклонено' }), go('', 'Вернуть', 'set', k, 'wait')])),
+        el('pre', {}, ...h.old.map(l => el('div.del', {}, ...hl(l || ' '))), ...h.new.map(l => el('div.ins', {}, ...hl(l || ' '))))))];
+  },
+};
+const scroller = $('scroll');
+let stick = true;
+scroller.addEventListener('scroll', () => { stick = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40; $('bottom').hidden = stick || !M.length; });
+const toBottom = () => { if (stick && M.length) scroller.scrollTop = scroller.scrollHeight; };
+new ResizeObserver(toBottom).observe($('list'));
+$('bottom').append(icon('down'));
+$('bottom').onclick = () => { stick = true; scroller.scrollTo({ top: scroller.scrollHeight, behavior: calm.matches ? 'auto' : 'smooth' }); };
+function drawMessages(m) {
+  M.length = m.len;
+  const list = $('list');
+  while (list.children.length > m.len) list.lastChild.remove();
+  for (const [i, v] of m.set) {
+    const fresh = !list.children[i], open = !fresh && list.children[i].querySelector('details')?.open;
+    // Новый вопрос показываем, даже если чат был прокручен вверх.
+    if (fresh && v.kind === 'user') stick = true;
+    M[i] = v;
+    const n = el('article.' + v.kind + (fresh ? '.new' : ''), {}, ...DRAW[v.kind](v, i));
+    if (v.kind === 'check') n.classList.add(v.ok ? 'good' : 'bad');
+    if (open) n.querySelector('details')?.setAttribute('open', '');
+    if (fresh) list.append(n); else list.children[i].replaceWith(n);
+  }
+  $('hero').hidden = m.len > 0;
+  toBottom();
+}
+
+// ---------- поле ввода ----------
+const INTENTS = {
+  auto: ['wand', 'Авто', 'Сам решит: ответить или править код'], ask: ['chat', 'Вопрос', 'Только ответ, код не меняется'], edit: ['code', 'Правка', 'Точечные изменения в коде'],
+  processing: ['form', 'Обработка', 'Новая обработка с формой'], report: ['chart', 'Отчёт', 'Новый отчёт на СКД'], sample: ['search', 'Разбор', ''],
+};
+function hint() {
+  const v = S.intent.v;
+  if (v === 'processing') return S.intent.name ? 'Что изменить в обработке?' : 'Что делает обработка, какие поля и кнопки на форме';
+  if (v === 'report') return S.intent.name ? 'Что изменить в отчёте?' : 'Какие данные, из каких регистров или документов, группировки и отборы';
+  if (v === 'sample') return 'Спросите об этой обработке';
+  if (v === 'edit') return 'Что изменить в коде?';
+  return Code.on() && useCode ? 'Спросите о коде или попросите его изменить' : 'Спросите о коде или опишите, что написать';
+}
+const usesCode = () => Code.on() && useCode && !['processing', 'report', 'sample'].includes(S.intent.v);
+const codeNow = () => usesCode() ? Code.now() : null;
+function act(i) { if (!S.running) send({ type: 'action', i, code: Code.on() && S.view !== 'chat' ? Code.now() : null }); }
+function take(what, open = true) { send({ type: 'grab', what, open }); }
+
+function drawContext() {
+  const chip = (i, text, off, label) => el('span.tag', {}, icon(i, 14), el('span', { text }), el('button', { title: label, 'aria-label': label, onclick: off }, icon('close', 12)));
+  const list = [];
+  if (['processing', 'report', 'sample'].includes(S.intent.v)) list.push(chip(INTENTS[S.intent.v][0], S.intent.name ? `${S.intent.v === 'sample' ? 'Разбор' : 'Правка'}: ${S.intent.name}` : S.intent.v === 'report' ? 'Новый отчёт на СКД' : 'Новая обработка', () => send({ type: 'intent', v: 'auto' }), 'Вернуться к вопросам о коде'));
+  S.attached.forEach((a, i) => list.push(chip('file', `${a.title}, строк: ${a.lines}`, () => send({ type: 'detach', i }), 'Убрать')));
+  let size = S.attached.reduce((n, a) => n + a.chars, 0);
+  if (usesCode()) {
+    const c = Code.now(), part = c.to > c.from;
+    size += part ? c.text.split('\n').slice(c.from, c.to).join('\n').length : c.text.length;
+    list.push(chip('code', part ? `выделено строк: ${c.to - c.from}` : `${Code.title()}, строк: ${c.text.replace(/\n$/, '').split('\n').length}`, () => { useCode = false; drawContext(); }, 'Не показывать код модели'));
+  } else if (Code.on() && !useCode) list.push(el('button.tag.add', { onclick: () => { useCode = true; drawContext(); } }, icon('code', 14), 'Добавить код из редактора'));
+  $('context').replaceChildren(...list);
+  $('size').textContent = size ? `${nf.format(size)} зн.` : '';
+  $('size').title = S.local && size > 9000 ? 'Локальная модель увидит подходящие к вопросу методы и список остальных' : 'Сколько кода увидит модель';
+  $('size').classList.toggle('big', Boolean(S.local && size > 9000));
+  $('input').placeholder = hint();
+}
+function drawComposer() {
+  const it = INTENTS[S.intent.v];
+  $('intent').replaceChildren(icon(it[0], 15), el('span', { text: it[1] }), icon('down', 13));
+  $('intent').title = it[2];
+  $('model').replaceChildren(el('span', { text: S.model }), icon('down', 13));
+  $('model').title = S.local ? 'Модель на этом компьютере, код никуда не отправляется' : 'Код отправляется в Claude API';
+  $('host').replaceChildren(el('i.dot', { 'data-state': S.host === null ? 'off' : 'ready' }), el('span', { text: S.host === null ? 'Жду конфигуратор' : S.host || 'Конфигуратор' }), icon('down', 13));
+  $('host').title = S.host === null ? 'Откройте базу в режиме конфигуратора' : `Конфигуратор ${S.platform || ''}: ${S.host}`;
+  $('get').disabled = $('getmore').disabled = S.host === null;
+  $('intent').disabled = $('model').disabled = S.running;
+  $('send').replaceChildren(icon(S.running ? 'stop' : 'up'));
+  $('send').title = S.running ? 'Остановить' : 'Отправить (Enter)';
+  $('send').setAttribute('aria-label', $('send').title);
+  document.querySelectorAll('#list [data-idle]').forEach(b => { b.disabled = S.running; });
+  const names = S.actions.map(([name, about], i) => el('button', { title: about, disabled: S.running, onclick: () => act(i) }, icon(ACT[i], 14), name));
+  $('quick').replaceChildren(...names, el('button', { title: 'Загрузить внешнюю обработку или отчёт и разобрать код', disabled: S.running || S.loading > 0, onclick: () => send({ type: 'samples' }) }, icon('folder', 14), 'Разобрать .epf'));
+  drawContext();
+  work();
+}
+function work() {
+  if (!S.running) started = 0; else if (!started) started = Date.now();
+  $('work').hidden = !S.running && !S.loading;
+  $('work').querySelector('.what').textContent = S.running ? S.status : '1С раскладывает обработку на модули';
+  const n = started ? Math.floor((Date.now() - started) / 1000) : 0;
+  $('work').querySelector('.time').textContent = n > 2 ? (n < 60 ? `${n} с` : `${Math.floor(n / 60)} мин ${n % 60} с`) : '';
+  Code.work(S.running ? $('work').querySelector('.what').textContent + ($('work').querySelector('.time').textContent && ', ' + $('work').querySelector('.time').textContent) : '');
+}
+setInterval(() => { if (S.running) work(); }, 1000);
+function grow() { const t = $('input'); t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight, 200) + 'px'; $('composer').classList.toggle('full', t.value.trim() !== ''); }
+function submit() {
+  if (S.running) return send({ type: 'stop' });
+  const text = $('input').value.trim();
+  if (!text) return;
+  if (Code.offers() && usesCode()) return Code.say('Сначала примите или отклоните прошлые правки', true);
+  send({ type: 'send', text, code: codeNow() });
+}
+$('composer').addEventListener('submit', e => { e.preventDefault(); submit(); });
+$('input').addEventListener('input', grow);
+$('input').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!S.running) submit(); }
+  if (e.key === 'Escape' && S.running) send({ type: 'stop' });
+});
+$('get').append(icon('get', 16), 'Получить код');
+$('get').title = 'Открыть модуль целиком в редакторе';
+$('get').onclick = () => take('module');
+$('getmore').append(icon('down', 14));
+$('getmore').onclick = () => openMenu($('getmore'), [
+  ['file', 'Модуль целиком', 'Откроется в редакторе', () => take('module')], ['code', 'Метод или выделение', 'Метод под кареткой, если ничего не выделено', () => take('auto')], null,
+  ['insert', 'Приложить выделение к вопросу', 'Без редактора', () => take('selection', false)], ['insert', 'Приложить модуль к вопросу', 'Без редактора', () => take('module', false)]]);
+$('intent').onclick = () => openMenu($('intent'), ['auto', 'ask', 'edit', null, 'processing', 'report'].map(k => k && [INTENTS[k][0], INTENTS[k][1], INTENTS[k][2], () => send({ type: 'intent', v: k }), S.intent.v === k]));
+$('model').onclick = () => openMenu($('model'), [...S.models.map(([id, name]) => [null, name, '', () => send({ type: 'model', name: id }), id === S.modelId]), ...(S.models.length ? [null] : []), ['gear', 'Настроить модели', '', () => send({ type: 'settings' })]]);
+let wantHosts = false;
+$('host').onclick = () => { if (owner === $('host')) return menu.hidePopover(); wantHosts = true; send({ type: 'hosts' }); setTimeout(showHosts, 250); };
+function showHosts() {
+  if (!wantHosts) return;
+  wantHosts = false;
+  openMenu($('host'), S.hosts.length ? S.hosts.map(([id, t]) => ['window', t || 'Конфигуратор', '', () => send({ type: 'host', id }), id === S.hostId]) : [[null, 'Открытых конфигураторов нет', 'Запустите 1С в режиме конфигуратора', () => {}]]);
+}
+
+// ---------- ширина чата рядом с кодом ----------
+const share = () => Number(localStorage.getItem('share')) || 0.42;
+const setShare = v => { v = Math.max(0.25, Math.min(0.7, v)); localStorage.setItem('share', v); document.body.style.setProperty('--chat', v * 100 + '%'); };
+setShare(share());
+$('splitter').addEventListener('pointerdown', e => { $('splitter').setPointerCapture(e.pointerId); e.preventDefault(); });
+$('splitter').addEventListener('pointermove', e => { if ($('splitter').hasPointerCapture(e.pointerId)) setShare(e.clientX / innerWidth); });
+$('splitter').addEventListener('keydown', e => { const d = { ArrowLeft: -0.03, ArrowRight: 0.03 }[e.key]; if (d) setShare(share() + d); });
+
+// ---------- сообщения программы ----------
+const on = {
+  state(m) {
+    const theme = S.dark !== m.dark, busy = S.running !== m.running;
+    S = m;
+    drawTop();
+    drawComposer();
+    if (theme) Code.theme(m.dark);
+    if (busy) Code.refresh();
+  },
+  msgs(m) { drawMessages(m); drawTop(); },
+  sent() { $('input').value = ''; $('ask').value = ''; grow(); },
+  focus() { (S.view === 'code' ? $('ask') : $('input')).focus(); },
+  open(m) { useCode = true; Code.open(m); drawContext(); },
+  names: m => Code.names(m), markers: m => Code.markers(m), lock: () => Code.lock(), answer: m => Code.answer(m), saved: m => Code.saved(m),
+};
+window.fromHost = m => on[m.type](m);
+hero();
+grow();
+send({ type: 'ready' });

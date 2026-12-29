@@ -156,10 +156,11 @@ impl App {
                     caption(ui, "Тема");
                     look::segmented(ui, &mut c.theme, &[(Theme::System, "Как в Windows"), (Theme::Light, "Светлая"), (Theme::Dark, "Тёмная")]);
                     caption(ui, "Положение панели");
-                    look::segmented(ui, &mut c.dock, &[(DockMode::Beside, "Рядом с редактором"), (DockMode::Inside, "Поверх окна")]);
+                    look::segmented(ui, &mut c.dock, &[(DockMode::Beside, "Рядом с редактором"), (DockMode::Inside, "Поверх окна"), (DockMode::Free, "Отдельно")]);
                     ui.label(small(
                         match c.dock {
                             DockMode::Beside => "Конфигуратор сужается, панель не закрывает код. При выходе размер вернётся.",
+                            DockMode::Free => "Обычное окно: двигайте его за заголовок и меняйте размер за края, в том числе на другом мониторе.",
                             DockMode::Inside => "Размер конфигуратора не меняется, панель закрывает его правую часть.",
                         },
                         &p,

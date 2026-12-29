@@ -9,6 +9,17 @@ pub enum DockMode {
     Beside,
     /// Панель лежит поверх правой части рабочей области конфигуратора.
     Inside,
+    /// Отдельное окно: человек сам ставит его, хоть на второй монитор.
+    Free,
+}
+
+/// Что показывает панель.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum View {
+    Chat,
+    Split,
+    Code,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -40,6 +51,9 @@ pub struct Config {
     pub chat_model: String,
     pub completion_model: String,
     pub panel_width: i32,
+    /// Ширина, когда рядом с чатом открыт код.
+    pub wide_width: i32,
+    pub view: View,
     pub dock: DockMode,
     pub theme: Theme,
     /// Проверять код ответов и возвращать ошибки модели.
@@ -67,6 +81,8 @@ impl Default for Config {
             chat_model: "claude-opus-5-6".into(),
             completion_model: "claude-opus-5-6".into(),
             panel_width: 440,
+            wide_width: 1100,
+            view: View::Chat,
             dock: DockMode::Beside,
             theme: Theme::System,
             check: true,
@@ -91,7 +107,8 @@ impl Config {
         match std::fs::read_to_string(Self::path()) {
             Ok(text) => match toml::from_str::<Config>(&text) {
                 Ok(mut c) => {
-                    c.panel_width = c.panel_width.clamp(300, 1200);
+                    c.panel_width = c.panel_width.clamp(340, 1200);
+                    c.wide_width = c.wide_width.clamp(640, 3000);
                     (c, None)
                 }
                 Err(e) => (Self::default(), Some(format!("Ошибка в config.toml, взяты настройки по умолчанию: {e}"))),

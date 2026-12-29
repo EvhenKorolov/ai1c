@@ -1,7 +1,7 @@
 //! Панель: чат, быстрые действия, настройки.
 use crate::ai::{self, History, Progress};
 use crate::bsl::{self, Checker};
-use crate::config::{Backend, Config, DockMode};
+use crate::config::{Backend, Config, DockMode, View};
 use crate::engine::{self, Engine, Role};
 use crate::local::{self, Turn};
 use crate::markup::{self, Part};
@@ -14,7 +14,7 @@ use crate::win::{self, Dock, Win};
 use crate::patch::{self, Review, Stamp, Verdict};
 use crate::samples::{self, Sample};
 use crate::window;
-use crate::{edit, editor, menu, popup, refine, settings};
+use crate::{edit, editor, menu, popup, refine, settings, tidy};
 use eframe::egui::{self, CornerRadius, FontId, Frame, Margin, RichText, Stroke};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::SeqCst;
@@ -22,6 +22,10 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Runtime;
 use tokio::task::AbortHandle;
+
+mod view;
+
+const STUDY: &str = "Разбери этот файл: что он делает, как устроен, какие в коде ошибки и риски, что стоит улучшить в первую очередь. Называй методы и строки.";
 
 pub const TITLE: &str = "AI-помощник 1С";
 
@@ -38,12 +42,14 @@ enum Ev {
     Applied(usize, Result<Box<Review>, String>),
     Sample(Result<Box<Sample>, String>),
     Findings(String, Vec<String>),
-    /// Открыть код в окне редактора.
+    /// Открыть код в редакторе панели.
     Open(Grab),
-    Editor(window::From),
-    /// Правка из окна редактора: новый текст либо ошибка.
-    EditorEdit(Result<(String, String, String), String>),
-    EditorSaved(Result<String, String>),
+    Page(window::From),
+    /// Правка кода в редакторе панели: прежний текст, новый и пояснение.
+    Desk(u64, Result<(String, String, String), String>),
+    DeskSaved(Result<String, String>),
+    /// Окно растянули мышью.
+    Resized(i32),
     Folder(PathBuf),
     Progress(u64, Progress),
     /// Ответ готов, дальше идёт проверка кода.
@@ -69,20 +75,20 @@ enum Pick {
     None,
 }
 
-/// Открытое окно редактора.
+/// Код в редакторе панели.
 struct Desk {
-    win: window::Handle,
-    ready: bool,
-    open: serde_json::Value,
     title: String,
     /// Что сейчас стоит в модуле.
     base: String,
-    task: Option<AbortHandle>,
+    /// Код взят из конфигуратора, его можно записать обратно.
+    writable: bool,
 }
 
 /// Чем сейчас занят разговор. Без режима это обычные вопросы о коде.
 #[derive(Clone, PartialEq)]
 enum Mode {
+    /// Только вопросы, даже если просьба похожа на правку.
+    Ask,
     Make(spec::Kind),
     Edit,
     Sample(Box<Sample>),
@@ -370,6 +376,15 @@ pub struct App {
     made: Option<Box<Made>>,
     pub update: State,
     desk: Option<Desk>,
+    /// Страница панели. None: WebView2 нет, рисуем сами.
+    page: Option<window::Page>,
+    /// Что странице уже отправлено.
+    shown: view::Shown,
+    /// Панель свёрнута в узкую полоску.
+    compact: bool,
+    hosts: Vec<Win>,
+    /// Что уже сделано в долгой правке модуля: при остановке показываем это.
+    partial: Arc<Mutex<Option<(String, String)>>>,
     /// Правка записывается в модуль.
     applying: bool,
     /// Читаются внешние обработки.
@@ -439,8 +454,6 @@ pub struct Asker {
     client: Option<anthropic::Client>,
     id: u64,
     status: Arc<Mutex<String>>,
-    /// Ход работы показываем в окне редактора, а не в чате.
-    win: Option<window::Handle>,
 }
 
 impl Asker {
@@ -452,11 +465,7 @@ impl Asker {
     }
 
     fn show(&self, p: Progress) {
-        match (&self.win, p) {
-            (None, p) => self.sh.send(Ev::Progress(self.id, p)),
-            (Some(w), Progress::Status(s)) => drop(w.send(serde_json::json!({"type": "status", "text": s, "bad": false}))),
-            _ => {}
-        }
+        self.sh.send(Ev::Progress(self.id, p));
     }
 
     async fn ask(self, q: make::Query) -> Result<String, String> {
@@ -517,8 +526,8 @@ impl App {
         look::set_theme(&cc.egui_ctx, cfg.theme);
         let backend = cfg.backend;
         let dock = Arc::new(Dock::default());
-        dock.width.store(cfg.panel_width, SeqCst);
-        dock.inside.store(cfg.dock == DockMode::Inside, SeqCst);
+        dock.width.store(if cfg.view == View::Chat { cfg.panel_width } else { cfg.wide_width }, SeqCst);
+        dock.set_mode(cfg.dock);
         let (tx, rx) = channel();
         let (ptx, prx) = channel();
         let sh = Arc::new(Shared {
@@ -533,6 +542,13 @@ impl App {
             checker: Checker::default(),
             updating: Default::default(),
         });
+        let ctx = cc.egui_ctx.clone();
+        let _ = sh.checker.on_state.set(Box::new(move || ctx.request_repaint()));
+        let events = sh.clone();
+        let dark = cc.egui_ctx.global_style().visuals.dark_mode;
+        let page = window::Page::new(cc, cc.egui_ctx.clone(), dark, move |m| events.send(Ev::Page(m)));
+        let no_page = page.as_ref().err().map(|e| format!("Показан упрощённый вид без редактора: {e}. Установите Microsoft Edge WebView2 и перезапустите помощника."));
+        let page = page.ok();
         if update::installed() {
             let s = sh.clone();
             sh.rt.spawn(async move {
@@ -575,7 +591,7 @@ impl App {
             ];
             menu::run(d, items.iter().map(|i| i.0).collect(), || m.cfg.lock().unwrap().menu, |i| m.send(Ev::Pick(items[i].1)));
         });
-        let notice = warn.or_else(|| if backend == Backend::Claude { ai::client().err() } else { None });
+        let notice = warn.or(no_page).or_else(|| if backend == Backend::Claude { ai::client().err() } else { None });
         Self {
             sh,
             rx,
@@ -595,6 +611,11 @@ impl App {
             made: None,
             update: State::Idle,
             desk: None,
+            page,
+            shown: Default::default(),
+            compact: false,
+            hosts: vec![],
+            partial: Default::default(),
             applying: false,
             loading: 0,
             host_title: None,
@@ -611,8 +632,11 @@ impl App {
         self.attached.push(Attachment { kind, title, text });
     }
 
-    fn events(&mut self) {
+    /// Ложь: ничего не произошло.
+    fn events(&mut self) -> bool {
+        let mut any = false;
         while let Ok(e) = self.rx.try_recv() {
+            any = true;
             match e {
                 Ev::Host(h) => {
                     self.host_title = h.map(|w| w.title());
@@ -635,7 +659,11 @@ impl App {
                 Ev::Ask(Ok(Some(t)), a) => {
                     self.notice = None;
                     // Действие работает со своим кодом, прежний режим ему мешает.
-                    if self.running.is_none() {
+                    if self.running.is_none() && a.edit && self.wide() {
+                        self.mode = None;
+                        self.open_editor(t.1, t.0.clone(), &t.0);
+                        self.desk_edit(a.prompt.to_owned(), Some(a.name), window::Code { text: t.0, from: 0, to: 0 });
+                    } else if self.running.is_none() {
                         self.mode = None;
                         self.attached.clear();
                         self.attach(Kind::Auto, t);
@@ -669,7 +697,10 @@ impl App {
                             if !note.is_empty() {
                                 self.msgs.insert(at, Msg::Bot(note));
                             }
-                            if !review.hunks.is_empty() {
+                            if !review.hunks.is_empty() && self.wide() {
+                                self.msgs.push(Msg::Tool(format!("Правок: {}. Они отмечены в редакторе справа", review.hunks.len())));
+                                self.open_editor(review.title.clone(), review.original.clone(), &review.offered());
+                            } else if !review.hunks.is_empty() {
                                 self.msgs.insert(at + !matches!(self.msgs.get(at), None | Some(Msg::Check(..))) as usize, Msg::Review(Box::new(review)));
                             }
                         }
@@ -713,24 +744,21 @@ impl App {
                     self.notice = None;
                     self.open_editor(title, text.clone(), &text);
                 }
-                Ev::Editor(m) => self.editor_event(m),
-                Ev::EditorEdit(r) => {
-                    if let Some(d) = &mut self.desk {
-                        d.task = None;
-                        let m = match r {
-                            Ok((old, new, note)) => serde_json::json!({"type": "answer", "text": note, "bad": false, "hunks": window::hunks(&patch::diff(&old, &new))}),
-                            Err(e) => serde_json::json!({"type": "answer", "text": e, "bad": true, "hunks": []}),
-                        };
-                        d.win.send(m);
+                Ev::Page(m) => self.page_event(m),
+                Ev::Desk(id, r) if self.running.as_ref().is_some_and(|r| r.0 == id) => {
+                    self.running = None;
+                    self.desk_done(r);
+                }
+                Ev::DeskSaved(r) => {
+                    self.applying = false;
+                    self.tell(serde_json::json!({"type": "saved", "text": r.as_ref().ok(), "error": r.as_ref().err()}));
+                    if let (Ok(t), Some(d)) = (r, &mut self.desk) {
+                        d.base = t;
                     }
                 }
-                Ev::EditorSaved(r) => {
-                    if let Some(d) = &mut self.desk {
-                        d.win.send(serde_json::json!({"type": "saved", "text": r.as_ref().ok(), "error": r.as_ref().err()}));
-                        if let Ok(t) = r {
-                            d.base = t;
-                        }
-                    }
+                Ev::Resized(w) => {
+                    self.sh.dock.width.store(w, SeqCst);
+                    self.keep_width();
                 }
                 Ev::Attach(_, Ok(None)) | Ev::Ask(Ok(None), _) | Ev::Edit(Ok(None)) | Ev::Open(Ok(None)) => {
                     self.notice = Some("Текст не получен. Откройте модуль и выделите в нём код".into());
@@ -783,10 +811,11 @@ impl App {
                         self.update = s;
                     }
                 }
-                Ev::Progress(..) | Ev::Done(..) | Ev::Answered(..) | Ev::Made(..) | Ev::Edited(..) => {}
+                Ev::Progress(..) | Ev::Done(..) | Ev::Answered(..) | Ev::Made(..) | Ev::Edited(..) | Ev::Desk(..) => {}
                 Ev::FocusInput => self.focus = true,
             }
         }
+        any
     }
 
     fn ask(&mut self, text: String, title: Option<&str>) {
@@ -942,7 +971,7 @@ impl App {
                 let s = sh.clone();
                 sh.rt.spawn(async move { s.checker.warm().await });
             }
-            let asker = Asker { sh: sh.clone(), cfg: cfg.clone(), client, id, status: Default::default(), win: None };
+            let asker = Asker { sh: sh.clone(), cfg: cfg.clone(), client, id, status: Default::default() };
             let progress = |p: Progress| asker.progress(p);
             let ask = |q: make::Query| asker.clone().ask(q);
             let r = make::run(job, check.then_some(&sh.checker), progress, ask).await;
@@ -986,109 +1015,12 @@ impl App {
         let id = self.next_id;
         let sh = self.sh.clone();
         let task = self.sh.rt.spawn(async move {
-            let asker = Asker { sh: sh.clone(), cfg: cfg.clone(), client, id, status: Default::default(), win: None };
+            let asker = Asker { sh: sh.clone(), cfg: cfg.clone(), client, id, status: Default::default() };
             let r = asker.edit(&code.text, &text).await;
             let mark = cfg.mark.then(|| (cfg.mark_template.clone(), Stamp::now()));
             sh.send(Ev::Edited(id, r.map(|(new, note)| Box::new((Review::new(code.title, code.text, &new, mark), note)))));
         });
         self.running = Some((id, task.abort_handle()));
-    }
-
-    /// Показать код в окне редактора. `base` стоит в модуле, `offer`: он же с предложенными правками.
-    fn open_editor(&mut self, title: String, base: String, offer: &str) {
-        let dark = self.sh.ctx.global_style().visuals.dark_mode;
-        let open = serde_json::json!({"type": "open", "title": title, "text": base, "hunks": window::hunks(&patch::diff(&base, offer)), "dark": dark});
-        if let Some(d) = &mut self.desk {
-            if let Some(t) = d.task.take() {
-                t.abort();
-            }
-            if !d.ready || d.win.send(open.clone()) {
-                (d.open, d.title, d.base) = (open, title, base);
-                return;
-            }
-        }
-        let host = self.sh.dock.host().map(|h| h.rect()).unwrap_or(windows::Win32::Foundation::RECT { left: 100, top: 80, right: 1100, bottom: 780 });
-        let near = windows::Win32::Foundation::RECT { left: host.left.max(0) + 60, top: host.top.max(0) + 60, right: host.right - 40, bottom: host.bottom - 40 };
-        let sh = self.sh.clone();
-        self.desk = Some(Desk { win: window::open(near, dark, move |m| sh.send(Ev::Editor(m))), ready: false, open, title, base, task: None });
-    }
-
-    fn editor_event(&mut self, m: window::From) {
-        use window::From;
-        let Some(d) = &mut self.desk else { return };
-        let (sh, win) = (self.sh.clone(), d.win.clone());
-        let cfg = sh.cfg.lock().unwrap().clone();
-        match m {
-            From::Ready => {
-                d.ready = true;
-                win.send(d.open.clone());
-                if let Some(root) = project_dir(&cfg) {
-                    sh.rt.spawn_blocking(move || win.send(serde_json::json!({"type": "names", "names": crate::project::index(&root).managers()})));
-                }
-            }
-            From::Lint { text, n } => {
-                if cfg.check && bsl::installed() {
-                    sh.clone().rt.spawn(async move {
-                        let mut found = sh.checker.look(&text).await.unwrap_or_default();
-                        for line in crate::lint::queries_in_loops(&text) {
-                            if !found.iter().any(|p| p.line == line) {
-                                found.push(bsl::Problem { line, text: "Запрос выполняется в цикле".into(), fix: true });
-                            }
-                        }
-                        let list: Vec<_> = found.iter().map(|p| serde_json::json!({"line": p.line, "text": p.text, "fix": p.fix})).collect();
-                        win.send(serde_json::json!({"type": "markers", "n": n, "list": list}));
-                        sh.checker.stop_when_idle().await;
-                    });
-                }
-            }
-            From::Ask { request, text, from, to } => {
-                let client = match cfg.backend {
-                    Backend::Local => None,
-                    Backend::Claude => match ai::client() {
-                        Ok(c) => Some(c),
-                        Err(e) => return sh.send(Ev::EditorEdit(Err(e))),
-                    },
-                };
-                let task = self.sh.rt.spawn(async move {
-                    let asker = Asker { sh: sh.clone(), cfg, client, id: 0, status: Default::default(), win: Some(win) };
-                    let part = if to > from { patch::lines_of(&text, from, to) } else { text.clone() };
-                    let r = asker.edit(&part, &request).await.map(|(new, note)| {
-                        let new = if to > from {
-                            let all: Vec<&str> = text.split('\n').collect();
-                            [&all[..from], &new.split('\n').collect::<Vec<_>>(), &all[to.min(all.len())..]].concat().join("\n")
-                        } else {
-                            new
-                        };
-                        (text, new, note)
-                    });
-                    sh.send(Ev::EditorEdit(r));
-                });
-                d.task = Some(task.abort_handle());
-            }
-            From::Stop => {
-                if let Some(t) = d.task.take() {
-                    t.abort();
-                }
-                win.send(serde_json::json!({"type": "answer", "text": "Остановлено", "bad": false, "hunks": []}));
-            }
-            From::Save { text } => {
-                let mark = cfg.mark.then(|| (cfg.mark_template.clone(), Stamp::now()));
-                let mut review = Review::new(d.title.clone(), d.base.clone(), &text, mark);
-                review.set_all(Verdict::Wait, Verdict::Yes);
-                let (from, to) = (d.base.clone(), review.accepted());
-                std::thread::spawn(move || {
-                    let r = sh.dock.host().ok_or_else(|| "Конфигуратор не найден".to_owned()).and_then(|h| editor::rewrite(h, |m| patch::swap(m, &from, &to)));
-                    sh.send(Ev::EditorSaved(r.map(|_| to)));
-                });
-            }
-            From::Failed(e) => self.notice = Some(e),
-            From::Closed => {
-                if let Some(t) = d.task.take() {
-                    t.abort();
-                }
-                self.desk = None;
-            }
-        }
     }
 
     /// Выполнить кнопку под правкой.
@@ -1160,12 +1092,12 @@ impl App {
     pub fn apply(&mut self, ctx: &egui::Context, c: Config) {
         let local = c.backend == Backend::Local;
         let switched = c.backend != self.sh.cfg.lock().unwrap().backend;
-        self.sh.dock.inside.store(c.dock == DockMode::Inside, SeqCst);
         look::set_theme(ctx, c.theme);
         if let Err(e) = c.save() {
             self.notice = Some(format!("Настройки не сохранены: {e}"));
         }
         *self.sh.cfg.lock().unwrap() = c;
+        self.lay_out();
         if switched {
             self.history = Memory::new(if local { Backend::Local } else { Backend::Claude });
             self.notice = if local { None } else { ai::client().err() };
@@ -1196,10 +1128,7 @@ impl App {
                     self.open_settings(&ctx);
                 }
                 if look::icon_button(ui, icon::ADD, "Новый чат", self.running.is_none() && !self.msgs.is_empty()).clicked() {
-                    self.msgs.clear();
-                    self.mode = None;
-                    self.made = None;
-                    self.history = Memory::new(self.sh.cfg.lock().unwrap().backend);
+                    self.clear();
                 }
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -1288,7 +1217,7 @@ impl App {
                         .desired_width(f32::INFINITY)
                         .frame(Frame::NONE)
                         .hint_text(match (&self.mode, &self.made) {
-                            (None, _) => "Спросите о коде или опишите, что написать",
+                            (None | Some(Mode::Ask), _) => "Спросите о коде или опишите, что написать",
                             (Some(Mode::Sample(_)), _) => "Спросите об этой обработке",
                             (Some(Mode::Edit), _) | (_, Some(_)) => "Что изменить?",
                             (Some(Mode::Make(spec::Kind::Processing)), _) => "Что делает обработка, какие поля и кнопки на форме",
@@ -1313,8 +1242,7 @@ impl App {
                     if let Some((_, h)) = &self.running {
                         if look::round_button(ui, true, true).clicked() {
                             h.abort();
-                            self.running = None;
-                            self.msgs.push(Msg::Tool(if self.answered { "Проверка кода остановлена" } else { "Остановлено. Этот вопрос и ответ не войдут в контекст следующих" }.into()));
+                            self.stopped();
                         }
                     } else {
                         send |= look::round_button(ui, false, !self.input.trim().is_empty()).clicked();
@@ -1328,7 +1256,7 @@ impl App {
             match self.mode {
                 Some(Mode::Make(k)) => self.create(k, text),
                 Some(Mode::Edit) => self.edit(text, None),
-                Some(Mode::Sample(_)) | None => self.ask(text, None),
+                Some(Mode::Sample(_) | Mode::Ask) | None => self.ask(text, None),
             }
             if self.running.is_some() {
                 self.input.clear();
@@ -1342,6 +1270,7 @@ impl App {
         let p = look::pal(ui);
         let (ic, name) = match (mode, &self.made) {
             (Mode::Edit, _) => (icon::EDIT, "Изменить код".to_owned()),
+            (Mode::Ask, _) => (icon::HELP, "Только вопрос".to_owned()),
             (Mode::Sample(s), _) => (icon::SEARCH, format!("Разбор: {}", s.name)),
             (Mode::Make(k), Some(m)) => (if *k == spec::Kind::Report { icon::REPORT } else { icon::FORM }, format!("Правка: {}", m.spec.title)),
             (Mode::Make(spec::Kind::Report), None) => (icon::REPORT, "Новый отчёт на СКД".into()),
@@ -1536,7 +1465,7 @@ impl App {
         }
         if let Some(s) = study {
             self.mode = Some(Mode::Sample(s));
-            self.ask("Разбери этот файл: что он делает, как устроен, какие в коде ошибки и риски, что стоит улучшить в первую очередь. Называй методы и строки.".into(), Some("Разобрать"));
+            self.ask(STUDY.into(), Some("Разобрать"));
         }
         if self.running.is_some() {
             ui.horizontal_top(|ui| {
@@ -1791,45 +1720,71 @@ impl App {
         self.attached.push(Attachment { kind: Kind::Auto, title: "метод Заполнить".into(), text: "А\nБ\nВ".into() });
     }
 
-    /// Левая кромка панели меняет её ширину.
-    fn resize_edge(&mut self, ui: &mut egui::Ui) {
-        let r = ui.max_rect();
-        let edge = egui::Rect::from_min_max(r.min, egui::pos2(r.min.x + 5.0, r.max.y));
-        let resp = ui.interact(edge, ui.scope_id().with("edge"), egui::Sense::drag());
-        if resp.hovered() || resp.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    /// Кромки окна меняют его размер: у прижатой панели левая, у свободного окна все.
+    fn edges(&mut self, ui: &mut egui::Ui) {
+        if self.compact {
+            return;
         }
+        let r = ui.max_rect();
+        let e = view::EDGE;
+        let free = self.sh.dock.mode() == DockMode::Free;
         ui.painter().rect_filled(egui::Rect::from_min_size(r.min, egui::vec2(1.0, r.height())), 0.0, look::pal(ui).line);
-        if resp.dragged() {
+        let resp = ui.interact(r, ui.scope_id().with("edge"), egui::Sense::drag());
+        let Some(p) = ui.input(|i| i.pointer.interact_pos()) else { return };
+        let corner = if free { 14.0 } else { 0.0 };
+        let near = |d: f32, other: f32| d <= e || (other <= e && d <= corner);
+        let (l, t, rt, b) = (p.x - r.min.x, p.y - r.min.y, r.max.x - p.x, r.max.y - p.y);
+        let side = [near(l, t.min(b)), free && near(t, l.min(rt)), free && near(rt, t.min(b)), free && near(b, l.min(rt))];
+        if side == [false; 4] && !self.dragging || !resp.hovered() && !resp.dragged() {
+            return;
+        }
+        use egui::CursorIcon as C;
+        ui.ctx().set_cursor_icon(match side {
+            [true, true, ..] | [.., true, true] => C::ResizeNwSe,
+            [true, _, _, true] | [_, true, true, _] => C::ResizeNeSw,
+            [_, true, ..] | [.., true] => C::ResizeVertical,
+            _ => C::ResizeHorizontal,
+        });
+        if free {
+            if resp.drag_started() {
+                let sh = self.sh.clone();
+                win::follow_mouse(sh.dock.panel(), side, move |r| sh.send(Ev::Resized(r.right - r.left)));
+            }
+        } else if resp.dragged() {
             self.dragging = true;
             let mut p = windows::Win32::Foundation::POINT::default();
             if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) }.is_ok() {
-                let w = (self.sh.dock.panel().rect().right - p.x).clamp(300, 1200);
-                self.sh.dock.width.store(w, SeqCst);
+                let min = if self.wide() { 640 } else { 340 };
+                self.sh.dock.width.store((self.sh.dock.panel().rect().right - p.x).max(min), SeqCst);
             }
         } else if std::mem::take(&mut self.dragging) {
-            let mut c = self.sh.cfg.lock().unwrap();
-            c.panel_width = self.sh.dock.width.load(SeqCst);
-            let _ = c.save();
+            self.keep_width();
         }
     }
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, _ctx: &egui::Context, _f: &mut eframe::Frame) {
-        self.events();
+    fn logic(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
+        let changed = self.events();
+        self.push(ctx, changed);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
         let p = look::pal(ui);
-        let frame = Frame::new().fill(p.bg).inner_margin(Margin::symmetric(12, 8));
-        egui::Panel::top("head").frame(frame).show(ui, |ui| self.header(ui));
-        egui::Panel::bottom("foot").show_separator_line(false).frame(frame).show(ui, |ui| self.footer(ui));
-        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| self.messages(ui));
-        });
-        self.resize_edge(ui);
         let ctx = ui.ctx().clone();
+        if self.page.is_some() {
+            ui.painter().rect_filled(ui.max_rect(), 0.0, p.bg);
+            self.edges(ui);
+            self.place_page(ui.max_rect(), &ctx);
+        } else {
+            let frame = Frame::new().fill(p.bg).inner_margin(Margin::symmetric(12, 8));
+            egui::Panel::top("head").frame(frame).show(ui, |ui| self.header(ui));
+            egui::Panel::bottom("foot").show_separator_line(false).frame(frame).show(ui, |ui| self.footer(ui));
+            egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| self.messages(ui));
+            });
+            self.edges(ui);
+        }
         self.settings_window(&ctx);
     }
 
