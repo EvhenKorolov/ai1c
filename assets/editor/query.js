@@ -13,6 +13,7 @@ const Query = (() => {
     editor.pushUndoStop();
     editor.setPosition({ lineNumber: 1, column: 1 });
     editor.revealLine(1);
+    editor.setScrollLeft(0);
   }
   function build() {
     built = true;
