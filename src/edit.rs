@@ -36,6 +36,8 @@ pub struct Task<'a> {
     pub background: &'a str,
     /// Сколько знаков кода помещается в вопрос.
     pub limit: usize,
+    /// Выгрузка конфигурации: по ней чинятся запросы.
+    pub root: Option<&'a std::path::Path>,
 }
 
 /// Пояснение модели без блоков кода.
@@ -86,7 +88,8 @@ where
             Err(e) => return Err(format!("Модель не смогла точно указать место правки: {e}. Выделите меньший фрагмент или опишите правку подробнее.")),
         }
     };
-    new = lint::real_names(&new, task.text);
+    // Что чинится по точным правилам, на то модель времени не тратит.
+    new = crate::translate::mend(&lint::real_names(&new, task.text), task.text, task.root);
     let note = words(&answer);
     if new.trim_end() == task.text.trim_end() {
         return Ok((task.text.to_owned(), if note.is_empty() { "Модель не предложила изменений.".into() } else { note }));
@@ -149,7 +152,7 @@ mod tests {
             let a = replies.lock().unwrap().pop().unwrap().to_owned();
             async move { Ok::<_, String>(a) }
         };
-        let r = run(Task { text, request: "поменяй", background: "", limit: 1000 }, None, |_| (), ask).await.unwrap();
+        let r = run(Task { text, request: "поменяй", background: "", limit: 1000, root: None }, None, |_| (), ask).await.unwrap();
         assert_eq!(r, (text.replace("Б = 1", "Б = 2"), "Готово.".into()));
         assert!(asked.lock().unwrap()[1].contains("«В = 1;»"));
     }
@@ -176,7 +179,7 @@ mod tests {
                 Progress::Check(ok, s) => println!("{:.0?} {ok} {s}", t.elapsed()),
                 _ => {}
             };
-            match run(Task { text, request, background: "", limit: 9000 }, Some(&checker), say, ask).await {
+            match run(Task { text, request, background: "", limit: 9000, root: None }, Some(&checker), say, ask).await {
                 Ok((new, note)) => println!("{:.0?}\n{new}\n--- {note}\n{:#?}", t.elapsed(), patch::diff(text, &new)),
                 Err(e) => println!("ОШИБКА {e}"),
             }

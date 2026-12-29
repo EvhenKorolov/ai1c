@@ -1,0 +1,438 @@
+//! Рабочее место программиста в панели: новый код с дополнением, ускорение, запросы, инструменты.
+use super::*;
+use crate::query::{self, Dialect};
+use crate::{help, optimize, perf, project, tools, translate};
+use serde_json::{Value, json};
+use window::Code;
+
+pub const DRAFT: &str = "Новый код";
+
+/// Просьба написать код, а не рассказать о нём.
+fn wants_code(text: &str) -> bool {
+    let low = text.trim().to_lowercase();
+    !low.ends_with('?') && ["напиши", "написать", "создай", "сгенерируй", "сделай", "допиши", "дополни", "нужна ", "нужен ", "нужно ", "функци", "процедур", "запрос"].iter().any(|w| low.starts_with(w))
+}
+
+/// Первый блок кода из ответа модели, а без блока весь ответ.
+fn block(answer: &str) -> String {
+    let found = crate::markup::split(answer).into_iter().find_map(|p| match p {
+        crate::markup::Part::Code { code, .. } if !code.trim().is_empty() => Some(code),
+        _ => None,
+    });
+    found.unwrap_or_else(|| ai::strip_fence(answer)).trim_matches('\n').trim_end().to_owned()
+}
+
+/// Вставить новые строки после строки `line`. Пустую строку под кареткой заменяем.
+fn insert_after(text: &str, line: usize, new: &str) -> String {
+    let mut all: Vec<&str> = text.split('\n').collect();
+    let at = line.min(all.len() - 1);
+    let empty = all[at].trim().is_empty();
+    // Внутри метода модель пишет без отступа, у каретки он уже есть.
+    let pad: String = all[at].chars().take_while(|c| *c == '\t').collect();
+    let flat = !pad.is_empty() && !new.starts_with('\t') && patch::methods(new).is_empty();
+    let shifted = if flat { new.lines().map(|l| if l.is_empty() { String::new() } else { format!("{pad}{l}") }).collect::<Vec<_>>().join("\n") } else { new.to_owned() };
+    let from = at + !empty as usize;
+    all.splice(from..at + 1, shifted.split('\n'));
+    all.join("\n")
+}
+
+impl Shared {
+    /// Прочитать справку платформы: по ней работают подсказки.
+    pub(super) fn load_help(self: &Arc<Self>, page: window::Handle) {
+        let me = self.clone();
+        self.rt.spawn_blocking(move || {
+            let Some(exe) = crate::onec::platform(me.dock.host().and_then(win::exe)) else {
+                return page.send(json!({"type": "help", "error": "Платформа 1С не найдена, подсказки по её типам недоступны"}));
+            };
+            page.send(match help::load(&exe, &update::local()) {
+                Ok(h) => json!({"type": "help", "version": h.version}),
+                Err(e) => json!({"type": "help", "error": e}),
+            });
+        });
+    }
+
+    /// Ответить странице на просьбу с номером.
+    pub(super) fn page_call(self: &Arc<Self>, page: window::Handle, n: u64, what: String, arg: Value) {
+        let reply = move |r: Result<Value, String>| {
+            page.send(match r {
+                Ok(v) => json!({"type": "reply", "n": n, "value": v}),
+                Err(e) => json!({"type": "reply", "n": n, "error": e}),
+            })
+        };
+        let text = |k: &str| arg[k].as_str().unwrap_or("").to_owned();
+        let me = self.clone();
+        match what.as_str() {
+            "ghost" => {
+                let ctx = editor::Context { prefix: text("prefix"), suffix: text("suffix") };
+                let task = self.rt.spawn(async move { reply(me.ghost(ctx).await.map(Value::from)) });
+                // Прошлая подсказка уже не нужна, модель освобождаем сразу.
+                if let Some(old) = self.ghost.lock().unwrap().replace(task.abort_handle()) {
+                    old.abort();
+                }
+            }
+            "paste" | "append" => {
+                let t = text("text").trim_end().to_owned();
+                std::thread::spawn(move || {
+                    let there = std::cell::Cell::new(false);
+                    let r = me.dock.host().ok_or_else(|| "Конфигуратор не найден".to_owned()).and_then(|h| {
+                        if what == "paste" {
+                            return editor::paste(h, &t);
+                        }
+                        // Правка могла примениться раньше, второй раз тот же код не дописываем.
+                        editor::rewrite(h, |m| Ok(if m.trim_end().replace("\r\n", "\n").ends_with(&t) { there.set(true); m.to_owned() } else { format!("{}\n\n{t}\n", m.trim_end()).trim_start().to_owned() }))
+                    });
+                    reply(r.map(|_| if there.get() { json!("Этот код уже стоит в конце модуля") } else { Value::Null }));
+                });
+            }
+            "console" => {
+                let q = text("text");
+                self.rt.spawn_blocking(move || {
+                    let run = || {
+                        let exe = crate::onec::platform(me.dock.host().and_then(win::exe)).ok_or("Платформа 1С не найдена")?;
+                        let (spec, code) = tools::console(&q);
+                        let dir = win::documents().join("AI-помощник 1С");
+                        let out = (1..).map(|i| dir.join(if i == 1 { "ПроверкаЗапроса.epf".to_owned() } else { format!("ПроверкаЗапроса{i}.epf") })).find(|p| !p.exists()).unwrap();
+                        crate::onec::build(&exe, &update::local().join("build"), &spec, &code, &out)?;
+                        win::reveal(&out);
+                        Ok(json!(out.file_name().map(|n| n.to_string_lossy())))
+                    };
+                    reply(run());
+                });
+            }
+            _ => {
+                let root = project_dir(&self.cfg.lock().unwrap());
+                self.rt.spawn_blocking(move || {
+                    let root = root.and_then(|r| project::resolve(&r, "").ok());
+                    let help = help::ready().unwrap_or_default();
+                    let r = serde_json::from_value(arg).map_err(|e| e.to_string());
+                    // Недописанный код бывает любым: сбой разбора не должен оставить страницу без ответа.
+                    let r = r.and_then(|a| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tools::call(&what, &a, root.as_deref(), &help))).unwrap_or_else(|_| Err("Этот код разобрать не удалось".into())));
+                    reply(r);
+                });
+            }
+        }
+    }
+
+    /// Продолжение кода у каретки редактора панели.
+    async fn ghost(&self, ctx: editor::Context) -> Result<String, String> {
+        let cfg = self.cfg.lock().unwrap().clone();
+        if cfg.backend == Backend::Claude {
+            return ai::complete(ai::client()?, cfg.completion_model, self.dock.host().and_then(win::platform_version), ctx).await;
+        }
+        let link = self.engine.link(Role::Fim, &cfg.local_completion, cfg.gpu, |_| ()).await?;
+        local::complete(link, project_dir(&cfg).as_deref(), ctx, |_| ()).await
+    }
+}
+
+impl App {
+    /// Пустой лист для нового кода. Текст хранит страница.
+    pub(super) fn open_draft(&mut self) {
+        if self.page.is_none() {
+            return;
+        }
+        self.desk = Some(Desk { title: DRAFT.into(), base: String::new(), writable: false, draft: true });
+        if !self.wide() {
+            self.set_view(View::Split);
+        }
+        self.tell(json!({"type": "draft"}));
+        if let Some(root) = project_dir(&self.sh.cfg.lock().unwrap()) {
+            // Указатель объектов строится в стороне, к первой подсказке он обычно готов.
+            project::ready(&root);
+        }
+    }
+
+    /// Просьба относится к новому коду: его пишем сразу в редактор.
+    pub(super) fn drafts(&self, text: &str, code: &Code) -> bool {
+        self.desk.as_ref().is_some_and(|d| d.draft) && code.to <= code.from && (wants_code(text) || code.text.trim().is_empty() && !text.trim().ends_with('?'))
+    }
+
+    /// Написать код по описанию и показать его правкой в редакторе.
+    pub(super) fn desk_write(&mut self, request: String, code: Code) {
+        let Some((id, asker)) = self.begin(request.clone(), DRAFT.into()) else { return };
+        let (sh, version) = (self.sh.clone(), self.version.clone());
+        let task = self.sh.rt.spawn(async move {
+            let r = asker.write(&request, &code, version).await.map(|(new, note)| (code.text.clone(), insert_after(&code.text, code.at, &new), note));
+            sh.send(Ev::Desk(id, r));
+        });
+        self.running = Some((id, task.abort_handle()));
+    }
+
+    /// Ускорить метод, в котором стоит строка, а без строки весь код.
+    pub(super) fn desk_faster(&mut self, text: String, line: Option<usize>) {
+        let root = project_dir(&self.sh.cfg.lock().unwrap()).and_then(|r| project::resolve(&r, "").ok());
+        let help = help::ready().unwrap_or_default();
+        let title = self.desk_title();
+        let list = perf::report(&crate::types::Scope::new(&text, &help, root.as_deref(), &title)).list;
+        let lines = text.split('\n').count();
+        let method = line.and_then(|l| patch::method_at(&text, l)).map(|m| (m.name.clone(), m.from, m.to.min(lines)));
+        let (name, from, to) = method.unwrap_or((title, 0, 0));
+        let mine: Vec<perf::Advice> = list.into_iter().filter(|a| to <= from || from <= a.line && a.line < to).collect();
+        if mine.is_empty() {
+            self.notice = Some("Здесь нечего ускорять: медленных мест не найдено".into());
+            return;
+        }
+        // Сначала точные правила: ответ сразу и без ошибок модели. Остальное ей.
+        let (new, done) = optimize::rewrite(&text, from, to);
+        if new != text {
+            let Some((id, _)) = self.begin(format!("Ускорить: {name}"), format!("{}, строк: {}", self.desk_title(), if to > from { to - from } else { lines })) else { return };
+            let scope = crate::types::Scope::new(&new, &help, root.as_deref(), "");
+            let left = perf::report(&scope).list.len();
+            let more = if left > 0 { format!(" Осталось замечаний: {left}. Примите правки и нажмите «Ускорить с AI» ещё раз.") } else { String::new() };
+            let note = format!("Готово без модели, по правилам: {}. Проверьте результат на своих данных.{more}", done.join("; "));
+            self.running = Some((id, self.sh.rt.spawn(async {}).abort_handle()));
+            self.sh.send(Ev::Desk(id, Ok((text, new, note))));
+            return;
+        }
+        self.desk_edit(perf::request(&mine), Some(&format!("Ускорить: {name}")), Code { text, from, to, at: 0 });
+    }
+
+    /// Исправить одно замечание: модель видит метод целиком и строку с ошибкой.
+    pub(super) fn desk_repair(&mut self, text: String, line: usize, about: String) {
+        let lines = text.split('\n').count();
+        let wrong = text.split('\n').nth(line).unwrap_or("").trim().to_owned();
+        let (from, to) = patch::method_at(&text, line).map_or((line, line + 1), |m| (m.from, m.to));
+        self.desk_edit(format!("Исправь в строке «{wrong}»: {about}"), Some(&format!("Исправить: {about}")), Code { text, from, to: to.min(lines), at: line });
+    }
+
+    /// Поручение модели из редактора запросов: перевести на другой диалект, ускорить, написать.
+    pub(super) fn query_job(&mut self, n: u64, what: String, text: String, about: String, to: Dialect) {
+        let from = Dialect::guess(&text);
+        let name = match what.as_str() {
+            "translate" => format!("Перевести запрос: {}", to.title()),
+            "faster" => "Ускорить запрос".to_owned(),
+            _ => about.clone(),
+        };
+        let lines = text.lines().count();
+        let Some((id, asker)) = self.begin(name, if lines > 0 { format!("запрос, строк: {lines}") } else { "новый запрос".into() }) else {
+            return self.tell(json!({"type": "reply", "n": n, "error": "Модель занята"}));
+        };
+        self.waiting = Some(n);
+        let sh = self.sh.clone();
+        let task = self.sh.rt.spawn(async move { sh.send(Ev::Query(id, asker.query(&what, &text, &about, from, to).await)) });
+        self.running = Some((id, task.abort_handle()));
+    }
+
+    pub(super) fn query_done(&mut self, r: Result<(String, String), String>) {
+        self.tell(json!({"type": "answer", "hunks": []}));
+        let n = self.waiting.take();
+        match r {
+            Ok((text, note)) => {
+                self.msgs.push(Msg::Bot(note));
+                self.tell(json!({"type": "reply", "n": n, "value": text}));
+            }
+            Err(e) => {
+                self.msgs.push(Msg::Error(e.clone()));
+                self.tell(json!({"type": "reply", "n": n, "error": e}));
+            }
+        }
+    }
+}
+
+impl Asker {
+    async fn facts(&self, text: &str) -> String {
+        let Some(root) = project_dir(&self.cfg) else { return String::new() };
+        let (q, limit) = (text.to_owned(), if self.client.is_none() { 2500 } else { 20_000 });
+        let (names, facts) = tokio::task::spawn_blocking(move || project::related(&root, &q, limit)).await.unwrap_or_default();
+        if !names.is_empty() {
+            self.progress(Progress::Tool(format!("Из выгрузки: {names}")));
+        }
+        if facts.is_empty() { facts } else { format!("Сведения из конфигурации, имена бери отсюда:\n{facts}\n\n") }
+    }
+
+    async fn write(&self, request: &str, code: &Code, version: Option<String>) -> Result<(String, String), String> {
+        let sh = &self.sh;
+        let check = self.cfg.check && bsl::installed();
+        if check {
+            let s = sh.clone();
+            sh.rt.spawn(async move { s.checker.warm().await });
+        }
+        let local = self.client.is_none();
+        let mut background = self.facts(&format!("{request}\n{}", code.text)).await;
+        if self.cfg.style {
+            background.push_str(&samples::library().style(request, if local { 1500 } else { 12_000 }).1);
+        }
+        let inside = patch::method_at(&code.text, code.at).filter(|m| code.at > m.from && code.at + 1 < m.to);
+        let place = match &inside {
+            Some(m) => format!("Курсор стоит внутри метода {}: верни только строки, которые нужно туда вставить, без заголовка метода.", m.name),
+            None => "Верни готовую процедуру или функцию целиком, с описанием в комментарии над ней.".to_owned(),
+        };
+        let shown = patch::focus(&code.text, request, if local { 5000 } else { 100_000 });
+        let shown = if shown.trim().is_empty() { String::new() } else { format!("Уже написано:\n```bsl\n{shown}\n```\n\n") };
+        self.progress(Progress::Status("Пишу код".into()));
+        let system = local::chat_system(version.as_deref());
+        let ask = |prompt: String| self.clone().ask(make::Query { system: system.clone(), prompt, schema: None, one_block: true });
+        let answer = ask(format!("{background}{shown}Напиши код: {request}\n{place}\nОтвет: один блок ```bsl без пояснений.")).await?;
+        let mut new = block(&answer);
+        if new.trim().is_empty() {
+            return Err("Модель не написала код. Опишите задачу подробнее.".into());
+        }
+        let idle = translate::idle(&new);
+        if !idle.is_empty() {
+            self.progress(Progress::Status("Исправляю запрос".into()));
+            if let Ok(a) = ask(format!("{background}Задание: {request}\n```bsl\n{new}\n```\nКод передаёт в запрос параметры, но в тексте запроса их нет: {}. Добавь отбор по ним в запрос, у виртуальной таблицы в её параметры, например Остатки(&Дата, Склад = &Склад И Номенклатура = &Номенклатура). Верни весь код одним блоком ```bsl.", idle.join(", "))).await {
+                let next = block(&a);
+                if !next.trim().is_empty() && translate::idle(&next).len() < idle.len() {
+                    new = next;
+                }
+            }
+        }
+        let root = project_dir(&self.cfg).and_then(|r| project::resolve(&r, "").ok());
+        new = translate::mend(&new, &code.text, root.as_deref());
+        if check {
+            for (_, better) in refine::run(&sh.checker, &format!("```bsl\n{new}\n```"), |p| if !matches!(p, Progress::Replace(..)) { self.progress(p) }, ask).await {
+                new = better;
+            }
+            let s = sh.clone();
+            sh.rt.spawn(async move { s.checker.stop_when_idle().await });
+        }
+        Ok(self.settle(new.trim_end(), &code.text, "Код написан.".into()))
+    }
+
+    /// Точный ремонт запросов в готовом коде и список того, что осталось проверить человеку.
+    pub(super) fn settle(&self, new: &str, old: &str, mut note: String) -> (String, String) {
+        let root = project_dir(&self.cfg).and_then(|r| project::resolve(&r, "").ok());
+        let new = translate::mend(new, old, root.as_deref());
+        let was: Vec<String> = translate::slips(old, root.as_deref()).into_iter().map(|s| s.text).collect();
+        let left: Vec<String> = translate::slips(&new, root.as_deref()).into_iter().map(|s| s.text).filter(|t| !was.contains(t)).collect();
+        if !left.is_empty() {
+            note.push_str(&format!("\n\nПроверьте вручную:\n- {}", left.join("\n- ")));
+        }
+        (new, note)
+    }
+
+    async fn query(&self, what: &str, text: &str, about: &str, from: Dialect, to: Dialect) -> Result<(String, String), String> {
+        const BASE: &str = "Ты пишешь и правишь запросы: язык запросов 1С:Предприятие 8.3, T-SQL, MySQL, PostgreSQL, Oracle, SQLite. Отвечай одним блоком кода с готовым запросом, без пояснений.\n\
+            Язык запросов 1С: ВЫБРАТЬ, ИЗ, ГДЕ, СГРУППИРОВАТЬ ПО, УПОРЯДОЧИТЬ ПО, ЛЕВОЕ СОЕДИНЕНИЕ ... ПО, ПЕРВЫЕ 10, ЕСТЬNULL(а, б), ПОДСТРОКА, ПОДОБНО, ДАТАВРЕМЯ(2026, 1, 31), НАЧАЛОПЕРИОДА(дата, МЕСЯЦ), параметры &Имя, временные таблицы ПОМЕСТИТЬ ВТ_Имя, запросы пакета через точку с запятой. LIMIT, WITH, оконных функций и || в нём нет.\n\
+            Параметры в T-SQL и MySQL: @Имя, в PostgreSQL и Oracle: :Имя.";
+        let before = query::advise(text, from);
+        const NAMES: &str = " Имена таблиц остались прежними: в самой базе они другие, замените их на настоящие.";
+        let other = what == "translate" && (from == Dialect::OneC) != (to == Dialect::OneC);
+        let mut draft = String::new();
+        if what == "translate" {
+            // Обычный запрос переводится по правилам сразу и точно, модель нужна для остального.
+            let (new, hard) = translate::rules(text, from, to);
+            // Виртуальной таблицы в SQL нет, модель тут не поможет: только придумает имя.
+            let made: Vec<&str> = hard.iter().map(String::as_str).filter(|h| ["остатки", "обороты", "остаткииобороты", "срезпоследних", "срезпервых", "движенияссубконто"].contains(&h.to_lowercase().as_str())).collect();
+            if hard.len() == made.len() {
+                let virtual_ = if made.is_empty() { String::new() } else { format!("\n\nПроверьте вручную:\n- {}: такую таблицу 1С считает на лету, в SQL её нет. Замените её подзапросом к таблицам итогов и движений.", made.join(", ")) };
+                return Ok((new, format!("Запрос переведён по правилам, без модели: {}. Он в редакторе запросов.{}{virtual_}", to.title(), if other { NAMES } else { "" })));
+            }
+            draft = format!("\nЧасть уже переведена, замени в ней то, чего нет в {}: {}.\n```\n{new}\n```", to.title(), hard.join(", "));
+        }
+        if what == "faster" && from == Dialect::OneC {
+            let new = translate::inward(text);
+            if new != text && !before.is_empty() && query::advise(&new, from).is_empty() {
+                return Ok((query::format(&new, from), "Отбор перенесён в параметры виртуальной таблицы, результат тот же. Модель не понадобилась. Запрос в редакторе запросов.".into()));
+            }
+        }
+        let facts = if to == Dialect::OneC && what != "translate" { self.facts(&format!("{about}\n{text}")).await } else { String::new() };
+        let (prompt, status) = match what {
+            "translate" => (format!("Переведи запрос. Было: {}. Нужно: {}. Смысл, поля результата, их имена и имена таблиц сохрани.\n```\n{text}\n```{draft}", from.title(), to.title()), "Перевожу запрос"),
+            "faster" => {
+                let list: String = before.iter().take(8).map(|a| format!("- {}: {}\n", a.title, a.how)).collect();
+                (format!("{facts}Сделай запрос быстрее. {}. Поля результата и их имена сохрани, результат должен остаться тем же.\n{}```\n{text}\n```", from.title(), if list.is_empty() { String::new() } else { format!("Что мешает:\n{list}") }), "Ускоряю запрос")
+            }
+            _ => (format!("{facts}Напиши запрос. {}. Задание: {about}. Отборы добавляй, только если о них просят.{}", to.title(), if text.trim().is_empty() { String::new() } else { format!("\nСейчас запрос такой, измени его по заданию:\n```\n{text}\n```") }), "Пишу запрос"),
+        };
+        self.progress(Progress::Status(status.into()));
+        let want = if what == "faster" { from } else { to };
+        let ask = |p: String| self.clone().ask(make::Query { system: BASE.into(), prompt: p, schema: None, one_block: true });
+        let root = project_dir(&self.cfg).and_then(|r| project::resolve(&r, "").ok());
+        let wrong = |new: &str| -> Vec<String> {
+            // После перевода имена таблиц чужие, с выгрузкой их сверять рано.
+            let mut out = translate::faults(new, want, root.as_deref().filter(|_| what != "translate"));
+            if what == "translate" {
+                out.extend(translate::differs(text, new));
+            }
+            out
+        };
+        let clean = |a: &str| {
+            let q = translate::tidy(&block(a), want);
+            query::format(&if want == Dialect::OneC { translate::inward(&q) } else { q }, want)
+        };
+        let mut new = clean(&ask(prompt.clone()).await?);
+        let mut left = wrong(&new);
+        for _ in 0..2 {
+            if left.is_empty() {
+                break;
+            }
+            self.progress(Progress::Status("Исправляю запрос".into()));
+            let Ok(a) = ask(format!("{prompt}\n\nТвой ответ:\n```\n{new}\n```\nВ нём ошибки:\n- {}\nПришли исправленный запрос целиком.", left.join("\n- "))).await else { break };
+            let next = clean(&a);
+            let l = wrong(&next);
+            if next.trim().is_empty() || l.len() >= left.len() {
+                break;
+            }
+            (new, left) = (next, l);
+        }
+        if new.trim().is_empty() {
+            return Err("Модель не ответила запросом. Попробуйте ещё раз или упростите задание.".into());
+        }
+        let mut note = match what {
+            "translate" => format!("Запрос переведён: {}. Он в редакторе запросов.", to.title()),
+            "faster" => format!("Запрос переписан. Замечаний по скорости было {}, стало {}. Сравните результат с прежним на своих данных.", before.len(), query::advise(&new, want).len()),
+            _ => "Запрос написан. Он в редакторе запросов.".into(),
+        };
+        if other {
+            note.push_str(NAMES);
+        }
+        if !left.is_empty() {
+            note.push_str(&format!("\n\nПроверьте вручную:\n- {}", left.join("\n- ")));
+        }
+        Ok((new, note))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn inserts_new_code() {
+        assert_eq!(insert_after("", 0, "Процедура А()\nКонецПроцедуры"), "Процедура А()\nКонецПроцедуры");
+        assert_eq!(insert_after("А = 1;\n\nВ = 1;", 1, "Б = 1;"), "А = 1;\nБ = 1;\nВ = 1;");
+        assert_eq!(insert_after("\tА = 1;", 0, "Б = 1;\nВ = 2;"), "\tА = 1;\n\tБ = 1;\n\tВ = 2;");
+        assert_eq!(block("Вот:\n```bsl\nА = 1;\n```\nконец"), "А = 1;");
+        assert!(wants_code("Напиши функцию остатка") && !wants_code("Напиши, что тут не так?") && !wants_code("Округли сумму"));
+    }
+
+    /// Настоящая модель: AI1C_HOME=папка с моделями, запуск с --ignored --nocapture.
+    #[test]
+    #[ignore]
+    fn real_studio() {
+        let root = crate::meta::tests::sample("studio");
+        let cfg = Config { backend: Backend::Local, project_dir: root.to_string_lossy().into_owned(), ..Default::default() };
+        let (tx, _rx) = channel();
+        let (pop, _cmds) = channel();
+        let sh = Arc::new(Shared::new(Default::default(), tx, Default::default(), cfg.clone(), pop));
+        let a = Asker { sh: sh.clone(), cfg, client: None, id: 1, status: Default::default() };
+        let job = std::env::var("AI1C_JOB").unwrap_or_default();
+        let t = std::time::Instant::now();
+        sh.rt.block_on(async {
+            if job.is_empty() || job == "write" {
+                let r = a.write("Напиши функцию, которая возвращает остаток номенклатуры на складе на дату", &Code { text: String::new(), from: 0, to: 0, at: 0 }, None).await.unwrap();
+                println!("--- write {:?}\n{}", t.elapsed(), r.0);
+            }
+            if job.is_empty() || job == "faster" {
+                let text = "Процедура Заполнить(Товары)\n\tДля Каждого Стр Из Товары Цикл\n\t\tЗапрос = Новый Запрос(\"ВЫБРАТЬ О.КоличествоОстаток КАК Остаток ИЗ РегистрНакопления.Запасы.Остатки КАК О ГДЕ О.Номенклатура = &Номенклатура\");\n\t\tЗапрос.УстановитьПараметр(\"Номенклатура\", Стр.Номенклатура);\n\t\tВыборка = Запрос.Выполнить().Выбрать();\n\t\tЕсли Выборка.Следующий() Тогда\n\t\t\tСтр.Остаток = Выборка.Остаток;\n\t\tКонецЕсли;\n\tКонецЦикла;\nКонецПроцедуры";
+                let score = |t: &str| perf::report(&crate::types::Scope::new(t, &Default::default(), Some(&root), ""));
+                let was = score(text);
+                let r = a.edit(text, &perf::request(&was.list)).await.unwrap();
+                let now = score(&r.0);
+                println!("--- faster {:?} {} -> {}\n{}\n{:?}", t.elapsed(), was.score, now.score, r.0, now.list.iter().map(|a| &a.title).collect::<Vec<_>>());
+            }
+            if job.is_empty() || job == "query" {
+                let q = "ВЫБРАТЬ ПЕРВЫЕ 10\n\tТ.Наименование КАК Наименование,\n\tЕСТЬNULL(Т.Артикул, \"\") КАК Артикул\nИЗ\n\tСправочник.Номенклатура КАК Т\nГДЕ\n\tТ.Код = &Код\nУПОРЯДОЧИТЬ ПО\n\tНаименование";
+                for (what, text, about, to) in [("translate", q, "", Dialect::MySql), ("translate", "SELECT TOP 5 c.Name, ISNULL(SUM(o.Total), 0) AS Total FROM Customers c LEFT JOIN Orders o ON o.CustomerId = c.Id WHERE c.City = @City GROUP BY c.Name ORDER BY Total DESC", "", Dialect::OneC), ("translate", "ВЫБРАТЬ О.Номенклатура, О.КоличествоОстаток КАК Остаток ИЗ РегистрНакопления.Запасы.Остатки(&Дата, Склад = &Склад) КАК О ГДЕ О.КоличествоОстаток > 0", "", Dialect::Postgres), ("translate", "SELECT id, ROW_NUMBER() OVER (PARTITION BY c ORDER BY d DESC) AS n FROM t WHERE d >= DATEADD(day, -7, GETDATE())", "", Dialect::Postgres), ("write", "", "остатки номенклатуры по складам на дату", Dialect::OneC)] {
+                    let r = a.query(what, text, about, Dialect::guess(text), to).await;
+                    println!("--- {what} {:?}\n{:?}", t.elapsed(), r.map(|r| println!("{}\n// {}", r.0, r.1)));
+                }
+            }
+            if job.is_empty() || job == "ghost" {
+                let g = sh.ghost(editor::Context { prefix: "Функция ПолучитьОстаток(Номенклатура, Склад)\n\n\tЗапрос = Новый Запрос;\n\t".into(), suffix: "\n\nКонецФункции".into() }).await;
+                println!("--- ghost {:?}\n{g:?}", t.elapsed());
+            }
+            sh.engine.stop().await;
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

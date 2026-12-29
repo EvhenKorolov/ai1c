@@ -109,7 +109,7 @@ impl App {
         let _ = c.save();
     }
 
-    fn set_view(&mut self, v: View) {
+    pub(super) fn set_view(&mut self, v: View) {
         {
             let mut c = self.sh.cfg.lock().unwrap();
             c.view = v;
@@ -130,6 +130,9 @@ impl App {
     /// Работа остановлена человеком.
     pub(super) fn stopped(&mut self) {
         self.running = None;
+        if let Some(n) = self.waiting.take() {
+            self.tell(json!({"type": "reply", "n": n, "error": "Остановлено"}));
+        }
         let part = self.partial.lock().unwrap().take();
         if let Some((old, new)) = part {
             self.desk_done(Ok((old, new, "Остановлено. Показано то, что успело получиться.".into())));
@@ -249,7 +252,7 @@ impl App {
         // Страница хранит строки с \n, с ним же сравниваем правки.
         let (base, offer) = (base.replace('\r', ""), offer.replace('\r', ""));
         self.tell(json!({"type": "open", "title": title, "text": base, "writable": writable, "hunks": window::hunks(&patch::diff(&base, &offer))}));
-        self.desk = Some(Desk { title, base, writable });
+        self.desk = Some(Desk { title, base, writable, draft: false });
         if !self.wide() {
             self.set_view(View::Split);
         } else if self.compact {
@@ -264,7 +267,7 @@ impl App {
     }
 
     /// Начать работу над кодом редактора: сообщение в чате, номер и помощник для модели.
-    fn begin(&mut self, text: String, attached: String) -> Option<(u64, Asker)> {
+    pub(super) fn begin(&mut self, text: String, attached: String) -> Option<(u64, Asker)> {
         if self.running.is_some() {
             return None;
         }
@@ -288,7 +291,7 @@ impl App {
         Some((self.next_id, Asker { sh: self.sh.clone(), cfg, client, id: self.next_id, status: Default::default() }))
     }
 
-    fn desk_title(&self) -> String {
+    pub(super) fn desk_title(&self) -> String {
         self.desk.as_ref().map_or("код".into(), |d| d.title.clone())
     }
 
@@ -300,7 +303,7 @@ impl App {
         let Some((id, asker)) = self.begin(title.map_or(request.clone(), str::to_owned), about) else { return };
         let sh = self.sh.clone();
         let task = self.sh.rt.spawn(async move {
-            let Code { text, from, to } = code;
+            let Code { text, from, to, .. } = code;
             let part = if whole { text.clone() } else { patch::lines_of(&text, from, to) };
             let r = asker.edit(&part, &request).await.map(|(new, note)| {
                 let new = if whole {
@@ -383,6 +386,7 @@ impl App {
         match (&self.mode, code) {
             (Some(Mode::Make(k)), _) => self.create(*k, text),
             (Some(Mode::Sample(_)), _) => self.ask(text, None),
+            (m, Some(c)) if !matches!(m, Some(Mode::Ask)) && self.attached.is_empty() && self.drafts(&text, &c) => self.desk_write(text, c),
             (_, Some(c)) if edit && self.attached.is_empty() => match whole_job(&text) {
                 Some(job) if c.to <= c.from => self.desk_job(job, text, c.text),
                 _ => self.desk_edit(text, None, c),
@@ -427,7 +431,12 @@ impl App {
                 }
                 // Страница могла перезагрузиться: показываем всё заново.
                 self.shown = Default::default();
-                if let Some(d) = &self.desk {
+                if let Some(p) = &self.page {
+                    sh.load_help(p.handle.clone());
+                }
+                if self.desk.as_ref().is_some_and(|d| d.draft) {
+                    self.tell(json!({"type": "draft"}));
+                } else if let Some(d) = &self.desk {
                     self.tell(json!({"type": "open", "title": d.title, "text": d.base, "writable": d.writable, "hunks": []}));
                 }
                 if self.sh.cfg.lock().unwrap().check && bsl::installed() && self.wide() {
@@ -590,6 +599,15 @@ impl App {
                 });
             }
             From::Shut => self.desk = None,
+            From::Call { n, what, arg } => {
+                if let Some(p) = &self.page {
+                    sh.page_call(p.handle.clone(), n, what, arg);
+                }
+            }
+            From::Draft => self.open_draft(),
+            From::Faster { text, line } => self.desk_faster(text, line),
+            From::Repair { text, line, about } => self.desk_repair(text, line, about),
+            From::Query { n, what, text, about, to } => self.query_job(n, what, text, about, to),
             From::Detach { .. } | From::Clear | From::Model { .. } | From::Update | From::Drag => {}
         }
     }

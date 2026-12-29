@@ -7,18 +7,20 @@ const calm = matchMedia('(prefers-reduced-motion: reduce)');
 // ---------- меню ----------
 const menu = $('menu');
 let owner = null;
-// items: [значок, название, пояснение, действие, выбран] либо null: черта.
-function openMenu(btn, items) {
+// items: [значок, название, пояснение, действие, выбран, примерка] либо null: черта, строка: заголовок.
+let closed = null;
+function openMenu(btn, items, after = null) {
   if (owner === btn) return menu.hidePopover();
   owner = btn;
-  menu.replaceChildren(...items.map(i => i === null ? el('hr') : el('button', { role: 'menuitem', class: i[4] ? 'on' : '', onclick: () => { menu.hidePopover(); i[3](); } }, i[0] && icon(i[0], 16), el('span', {}, el('b', { text: i[1] }), i[2] && el('small', { text: i[2] })), i[4] && icon('check', 15))));
+  closed = after;
+  menu.replaceChildren(...items.map(i => i === null ? el('hr') : typeof i === 'string' ? el('h4', { text: i }) : el('button', { role: 'menuitem', onmouseenter: () => i[5]?.(), onfocus: () => i[5]?.(), class: i[4] ? 'on' : '', onclick: () => { menu.hidePopover(); i[3](); } }, i[0] && (typeof i[0] === 'string' ? icon(i[0], 16) : i[0]), el('span', {}, el('b', { text: i[1] }), i[2] && el('small', { text: i[2] })), i[4] && icon('check', 15))));
   menu.showPopover();
   const b = btn.getBoundingClientRect(), m = menu.getBoundingClientRect();
   menu.style.left = Math.max(8, Math.min(b.left, innerWidth - m.width - 8)) + 'px';
   menu.style.top = (b.top - m.height - 6 > 8 && b.top > innerHeight / 2 ? b.top - m.height - 6 : Math.min(b.bottom + 6, innerHeight - m.height - 8)) + 'px';
-  menu.querySelector('button')?.focus();
+  (menu.querySelector('button.on') || menu.querySelector('button'))?.focus();
 }
-menu.addEventListener('toggle', e => { if (e.newState === 'closed') { const b = owner; setTimeout(() => { if (owner === b) owner = null; }, 120); } });
+menu.addEventListener('toggle', e => { if (e.newState === 'closed') { closed?.(); closed = null; const b = owner; setTimeout(() => { if (owner === b) owner = null; }, 120); } });
 menu.addEventListener('keydown', e => {
   const d = { ArrowDown: 1, ArrowUp: -1 }[e.key];
   if (!d) return;
@@ -77,6 +79,8 @@ function hero() {
     el('div.cards', {},
       card('blue', 'search', 'Анализ кода', 'Ошибки, блокировки, запросы в цикле', () => act(1)),
       card('amber', 'code', 'Генерация кода', 'Процедуры и запросы по описанию', () => { send({ type: 'intent', v: 'auto' }); fill('Напиши '); }),
+      card('blue', 'plus', 'Новый код', 'Редактор с подсказками, дополнением AI и оценкой скорости', () => send({ type: 'draft' })),
+      card('green', 'data', 'Запросы', '1С, MS SQL, MySQL, PostgreSQL: разбор, ускорение, перевод', () => { showTab('query'); send({ type: 'view', v: 'split' }); }),
       card('green', 'shield', 'Проверка BSL LS', 'Весь модуль со списком замечаний', () => take('module')),
       card('coral', 'form', 'Обработки и отчёты', 'Форма, реквизиты, СКД и модули', () => send({ type: 'intent', v: 'processing' }))),
     el('div.examples', {}, ...EXAMPLES.map(t => el('button', { text: t, onclick: () => fill(t) })), el('button', { text: 'Разобрать готовую .epf или .erf', onclick: () => send({ type: 'samples' }) })));
@@ -109,8 +113,9 @@ function inline(t) {
 }
 function codeBlock(lang, code) {
   const copy = el('button.small', { title: 'Копировать', onclick: () => { send({ type: 'copy', text: code }); copy.replaceChildren(icon('check', 15), 'Скопировано'); setTimeout(() => copy.replaceChildren(icon('copy', 15), 'Копировать'), 1400); } }, icon('copy', 15), 'Копировать');
-  const bsl = ['', 'bsl', '1c', 'sdbl'].includes(lang);
+  const bsl = ['', 'bsl', '1c', 'sdbl'].includes(lang), query = /^\s*(выбрать|select|with)\s/i.test(code);
   return el('div.block', {}, el('div.cap', {}, el('span', { text: bsl ? '1С' : lang }), copy,
+    el('button.small', { title: query ? 'Открыть в редакторе запросов' : 'Вставить в редактор помощника', onclick: () => query ? Query.open(code) : Code.put(code) }, icon('code', 15), 'В редактор'),
     el('button.small.primary', { title: 'Заменит выделение в модуле или вставит у каретки. Отмена: Ctrl+Z', disabled: S.running, 'data-idle': '', onclick: () => send({ type: 'paste', text: code }) }, icon('insert', 15), 'Вставить')),
     el('pre', {}, ...(bsl ? hl(code) : [code])));
 }
@@ -304,14 +309,19 @@ const on = {
     drawTop();
     drawComposer();
     if (theme) Code.theme(m.dark);
-    if (busy) Code.refresh();
+    if (busy) { Code.refresh(); Query.refresh(); }
   },
   msgs(m) { drawMessages(m); drawTop(); },
   sent() { $('input').value = ''; $('ask').value = ''; grow(); },
   focus() { (S.view === 'code' ? $('ask') : $('input')).focus(); },
+  reply: m => replied(m), draft() { useCode = true; Code.draft(); drawContext(); },
+  help(m) { Syntax.state(m); Code.repaint(); },
   open(m) { useCode = true; Code.open(m); drawContext(); },
-  names: m => Code.names(m), markers: m => Code.markers(m), lock: () => Code.lock(), answer: m => Code.answer(m), saved: m => Code.saved(m),
+  names(m) { Code.names(m); Meta.reset(); }, markers: m => Code.markers(m), lock: () => Code.lock(), answer: m => Code.answer(m), saved: m => Code.saved(m),
 };
+$('themes').append(icon('palette', 17));
+$('themes').onclick = () => Theme.menu($('themes'));
+showTab('code');
 window.fromHost = m => on[m.type](m);
 hero();
 grow();

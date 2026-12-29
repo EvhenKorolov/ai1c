@@ -16,7 +16,7 @@ pub struct Turn {
     pub text: String,
 }
 
-fn chat_system(version: Option<&str>) -> String {
+pub fn chat_system(version: Option<&str>) -> String {
     let version = version.map(|v| format!(" Платформа 1С:Предприятие {v}.")).unwrap_or_default();
     format!(
         "Ты помощник разработчика 1С, встроенный в Конфигуратор.{version} Отвечай по-русски, кратко и по делу.\n\
@@ -310,7 +310,11 @@ pub async fn complete(link: Link, project: Option<&Path>, ctx: Context, partial:
     })
     .await?;
     let one_line = !raw.contains('\n');
-    Ok(shape(&raw, natural || one_line, &suffix).0)
+    let text = shape(&raw, natural || one_line, &suffix).0;
+    Ok(match project {
+        Some(root) => project::settle(root, prefix, &text, &suffix),
+        None => text,
+    })
 }
 
 /// Прочитать образец заранее, чтобы первое дополнение не ждало.

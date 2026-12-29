@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use tokio::runtime::Runtime;
 use tokio::task::AbortHandle;
 
+mod studio;
 mod view;
 
 const STUDY: &str = "Разбери этот файл: что он делает, как устроен, какие в коде ошибки и риски, что стоит улучшить в первую очередь. Называй методы и строки.";
@@ -48,6 +49,8 @@ enum Ev {
     /// Правка кода в редакторе панели: прежний текст, новый и пояснение.
     Desk(u64, Result<(String, String, String), String>),
     DeskSaved(Result<String, String>),
+    /// Запрос готов: текст и пояснение.
+    Query(u64, Result<(String, String), String>),
     /// Окно растянули мышью.
     Resized(i32),
     Folder(PathBuf),
@@ -82,6 +85,8 @@ struct Desk {
     base: String,
     /// Код взят из конфигуратора, его можно записать обратно.
     writable: bool,
+    /// Новый код: в модуле его ещё нет.
+    draft: bool,
 }
 
 /// Чем сейчас занят разговор. Без режима это обычные вопросы о коде.
@@ -170,6 +175,8 @@ pub struct Shared {
     pub cfg: Mutex<Config>,
     pop: Sender<Cmd>,
     completion: Mutex<Option<AbortHandle>>,
+    /// Дополнение в редакторе панели.
+    ghost: Mutex<Option<AbortHandle>>,
     engine: Engine,
     checker: Checker,
     /// Идёт проверка обновлений.
@@ -177,6 +184,21 @@ pub struct Shared {
 }
 
 impl Shared {
+    fn new(dock: Arc<Dock>, tx: Sender<Ev>, ctx: egui::Context, cfg: Config, pop: Sender<Cmd>) -> Self {
+        Self {
+            dock,
+            rt: tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio"),
+            tx,
+            ctx,
+            cfg: Mutex::new(cfg),
+            pop,
+            completion: Mutex::new(None),
+            ghost: Mutex::new(None),
+            engine: Engine::new(),
+            checker: Checker::default(),
+            updating: Default::default(),
+        }
+    }
     fn send(&self, e: Ev) {
         let _ = self.tx.send(e);
         self.ctx.request_repaint();
@@ -376,6 +398,8 @@ pub struct App {
     made: Option<Box<Made>>,
     pub update: State,
     desk: Option<Desk>,
+    /// Номер просьбы страницы, на которую отвечает модель.
+    waiting: Option<u64>,
     /// Страница панели. None: WebView2 нет, рисуем сами.
     page: Option<window::Page>,
     /// Что странице уже отправлено.
@@ -509,13 +533,14 @@ impl Asker {
         if self.cfg.style {
             background.push_str(&samples::library().style(&format!("{request}\n{code}"), if local { 1500 } else { 12_000 }).1);
         }
-        let task = edit::Task { text: code, request, background: &background, limit: if local { 7500 } else { 200_000 } };
+        let root = project_dir(&self.cfg).and_then(|r| crate::project::resolve(&r, "").ok());
+        let task = edit::Task { text: code, request, background: &background, limit: if local { 7500 } else { 200_000 }, root: root.as_deref() };
         let r = edit::run(task, check.then_some(&sh.checker), |p| self.progress(p), |q| self.clone().ask(q)).await;
         if check {
             let s = sh.clone();
             sh.rt.spawn(async move { s.checker.stop_when_idle().await });
         }
-        r
+        r.map(|(new, note)| self.settle(&new, code, note))
     }
 }
 
@@ -530,18 +555,7 @@ impl App {
         dock.set_mode(cfg.dock);
         let (tx, rx) = channel();
         let (ptx, prx) = channel();
-        let sh = Arc::new(Shared {
-            dock: dock.clone(),
-            rt: tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio"),
-            tx,
-            ctx: cc.egui_ctx.clone(),
-            cfg: Mutex::new(cfg),
-            pop: ptx,
-            completion: Mutex::new(None),
-            engine: Engine::new(),
-            checker: Checker::default(),
-            updating: Default::default(),
-        });
+        let sh = Arc::new(Shared::new(dock.clone(), tx, cc.egui_ctx.clone(), cfg, ptx));
         let ctx = cc.egui_ctx.clone();
         let _ = sh.checker.on_state.set(Box::new(move || ctx.request_repaint()));
         let events = sh.clone();
@@ -611,6 +625,7 @@ impl App {
             made: None,
             update: State::Idle,
             desk: None,
+            waiting: None,
             page,
             shown: Default::default(),
             compact: false,
@@ -642,6 +657,9 @@ impl App {
                     self.host_title = h.map(|w| w.title());
                     self.version = h.and_then(win::platform_version);
                     if h.is_some() {
+                        if let Some(p) = self.page.as_ref().filter(|p| p.ready) {
+                            self.sh.load_help(p.handle.clone());
+                        }
                         self.sh.warm_up();
                     }
                 }
@@ -662,7 +680,7 @@ impl App {
                     if self.running.is_none() && a.edit && self.wide() {
                         self.mode = None;
                         self.open_editor(t.1, t.0.clone(), &t.0);
-                        self.desk_edit(a.prompt.to_owned(), Some(a.name), window::Code { text: t.0, from: 0, to: 0 });
+                        self.desk_edit(a.prompt.to_owned(), Some(a.name), window::Code { text: t.0, from: 0, to: 0, at: 0 });
                     } else if self.running.is_none() {
                         self.mode = None;
                         self.attached.clear();
@@ -749,6 +767,10 @@ impl App {
                     self.running = None;
                     self.desk_done(r);
                 }
+                Ev::Query(id, r) if self.running.as_ref().is_some_and(|r| r.0 == id) => {
+                    self.running = None;
+                    self.query_done(r);
+                }
                 Ev::DeskSaved(r) => {
                     self.applying = false;
                     self.tell(serde_json::json!({"type": "saved", "text": r.as_ref().ok(), "error": r.as_ref().err()}));
@@ -811,7 +833,7 @@ impl App {
                         self.update = s;
                     }
                 }
-                Ev::Progress(..) | Ev::Done(..) | Ev::Answered(..) | Ev::Made(..) | Ev::Edited(..) | Ev::Desk(..) => {}
+                Ev::Progress(..) | Ev::Done(..) | Ev::Answered(..) | Ev::Made(..) | Ev::Edited(..) | Ev::Desk(..) | Ev::Query(..) => {}
                 Ev::FocusInput => self.focus = true,
             }
         }

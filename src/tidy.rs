@@ -182,7 +182,7 @@ where
         let list: String = mine.iter().take(8).map(|n| format!("- строка «{}»: {}\n", now.lines().nth(n.line - 1).unwrap_or("").trim(), n.text)).collect();
         let request = format!("исправь замечания проверки, поведение не меняй:\n{list}");
         let quiet = |_| ();
-        let Ok((new, _)) = edit::run(edit::Task { text: &part, request: &request, background: "", limit }, None, quiet, &ask).await else { continue };
+        let Ok((new, _)) = edit::run(edit::Task { text: &part, request: &request, background: "", limit, root: None }, None, quiet, &ask).await else { continue };
         let all: Vec<&str> = now.split('\n').collect();
         let next = [&all[..m.from], &new.split('\n').collect::<Vec<_>>(), &all[m.to.min(all.len())..]].concat().join("\n");
         // Берём правку, только если замечаний стало меньше и ошибок не прибавилось.

@@ -16,6 +16,9 @@ pub struct Code {
     pub text: String,
     pub from: usize,
     pub to: usize,
+    /// Строка каретки с нуля.
+    #[serde(default)]
+    pub at: usize,
 }
 
 /// Сообщения от страницы.
@@ -63,6 +66,16 @@ pub enum From {
     /// Правка всего кода: fix, describe, format.
     Tidy { what: String, text: String },
     Save { text: String },
+    /// Просьба с номером: ответ придёт сообщением reply.
+    Call { n: u64, what: String, arg: Value },
+    /// Открыть лист для нового кода.
+    Draft,
+    /// Ускорить метод под строкой или весь код.
+    Faster { text: String, line: Option<usize> },
+    /// Исправить одно замечание в методе под строкой.
+    Repair { text: String, line: usize, about: String },
+    /// Поручение модели из редактора запросов: translate, faster, write.
+    Query { n: u64, what: String, text: String, about: String, to: crate::query::Dialect },
     Shut,
 }
 
@@ -84,7 +97,7 @@ pub fn hunks(h: &[Hunk]) -> Value {
     h.iter().map(|h| json!({"at": h.at, "old": h.old, "new": h.new})).collect()
 }
 
-fn file(path: &str) -> Option<(&'static str, &'static [u8])> {
+pub fn file(path: &str) -> Option<(&'static str, &'static [u8])> {
     macro_rules! f {
         ($t:literal, $p:literal) => {
             ($t, include_bytes!(concat!("../assets/", $p)).as_slice())
@@ -97,6 +110,9 @@ fn file(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/chat.js" => f!("text/javascript; charset=utf-8", "editor/chat.js"),
         "/code.js" => f!("text/javascript; charset=utf-8", "editor/code.js"),
         "/bsl.js" => f!("text/javascript; charset=utf-8", "editor/bsl.js"),
+        "/themes.js" => f!("text/javascript; charset=utf-8", "editor/themes.js"),
+        "/query.js" => f!("text/javascript; charset=utf-8", "editor/query.js"),
+        "/tools.js" => f!("text/javascript; charset=utf-8", "editor/tools.js"),
         "/vs/loader.js" => f!("text/javascript; charset=utf-8", "monaco/vs/loader.js"),
         "/vs/nls.messages.ru.js" => f!("text/javascript; charset=utf-8", "monaco/vs/nls.messages.ru.js"),
         "/vs/editor/editor.main.js" => f!("text/javascript; charset=utf-8", "monaco/vs/editor/editor.main.js"),
@@ -192,7 +208,7 @@ mod tests {
     #[test]
     fn page_sends_known_types() {
         let known = include_str!("window.rs").to_lowercase();
-        for js in ["/chat.js", "/code.js"] {
+        for js in ["/chat.js", "/code.js", "/bsl.js", "/query.js", "/tools.js"] {
             let text = String::from_utf8_lossy(file(js).unwrap().1).into_owned();
             for m in regex::Regex::new(r"send\(\{ type: '([a-z]+)'").unwrap().captures_iter(&text) {
                 assert!(regex::Regex::new(&format!(r"(?m)^    {}(,| \{{)", &m[1])).unwrap().is_match(&known), "{js}: {}", &m[1]);

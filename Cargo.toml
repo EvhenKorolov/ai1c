@@ -1,6 +1,6 @@
 [package]
 name = "ai1c"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 
 [dependencies]
@@ -8,6 +8,7 @@ anthropic = { version = "0.5.0", features = ["schemars"] }
 arboard = "3.7.0"
 eframe = "0.38.1"
 reqwest = { version = "0.13.5", default-features = false }
+flate2 = "1.2.0"
 regex = "1.13.2"
 rfd = { version = "0.18.0", default-features = false }
 schemars = "1.2.3"

@@ -163,11 +163,12 @@ dependencies = [
 
 [[package]]
 name = "ai1c"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anthropic",
  "arboard",
  "eframe",
+ "flate2",
  "regex",
  "reqwest",
  "rfd",

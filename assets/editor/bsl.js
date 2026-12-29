@@ -47,29 +47,143 @@ function setupBsl(monaco, names) {
       { beforeText: /^\s*(если|иначеесли|иначе|для|пока|попытка|исключение|процедура|функция|асинх)(?![\wа-яё])(?!.*конец)/i, action: { indentAction: monaco.languages.IndentAction.Indent } },
     ],
   });
+  hints(monaco, names);
+}
+
+const SNIPPETS = [
+  ['если', 'Если ... Тогда', 'Если ${1:Условие} Тогда\n\t$0\nКонецЕсли;'], ['длякаждого', 'Для Каждого ... Из', 'Для Каждого ${1:Строка} Из ${2:Таблица} Цикл\n\t$0\nКонецЦикла;'], ['дляпо', 'Для ... По', 'Для ${1:Индекс} = 0 По ${2:Количество} - 1 Цикл\n\t$0\nКонецЦикла;'],
+  ['попытка', 'Попытка ... Исключение', 'Попытка\n\t$1\nИсключение\n\tЗаписьЖурналаРегистрации("${2:Событие}", УровеньЖурналаРегистрации.Ошибка,,, ПодробноеПредставлениеОшибки(ИнформацияОбОшибке()));\n\tВызватьИсключение;\nКонецПопытки;'],
+  ['процедура', 'Процедура', '// ${1:Описание}\n//\nПроцедура ${2:Имя}(${3})\n\n\t$0\n\nКонецПроцедуры'], ['функция', 'Функция', '// ${1:Описание}\n//\n// Возвращаемое значение:\n//   ${2:Тип} - ${3:что возвращает}\n//\nФункция ${4:Имя}(${5})\n\n\t$0\n\n\tВозврат ${6:Результат};\n\nКонецФункции'],
+  ['запрос', 'Запрос с выборкой', 'Запрос = Новый Запрос;\nЗапрос.Текст =\n\t"ВЫБРАТЬ\n\t|\t${1:Поле}\n\t|ИЗ\n\t|\t${2:Таблица} КАК ${3:Т}";\nЗапрос.УстановитьПараметр("${4:Имя}", ${5:Значение});\n\nВыборка = Запрос.Выполнить().Выбрать();\nПока Выборка.Следующий() Цикл\n\t$0\nКонецЦикла;'],
+  ['область', '#Область', '#Область ${1:Имя}\n\n$0\n\n#КонецОбласти'],
+];
+const DIRECTIVES = ['&НаКлиенте', '&НаСервере', '&НаСервереБезКонтекста', '&НаКлиентеНаСервере', '&НаКлиентеНаСервереБезКонтекста', '&Перед("")', '&После("")', '&Вместо("")', '&ИзменениеИКонтроль("")'];
+const METHOD = /^\s*(?:асинх\s+)?(процедура|функция|procedure|function)\s+([\wа-яё]+)\s*(\([^)]*\)?)/i;
+
+// Методы модуля: имя, заголовок, строки с единицы.
+function methodsOf(model) {
+  const out = [];
+  let m = null;
+  model.getLinesContent().forEach((l, i) => {
+    const h = l.match(METHOD);
+    if (h) m = { name: h[2], args: h[3], fn: /^(ф|f)/i.test(h[1]), from: i + 1, to: i + 1, col: l.indexOf(h[2]) + 1 };
+    if (m && /^\s*(конецпроцедуры|конецфункции|endprocedure|endfunction)/i.test(l)) { m.to = i + 1; out.push(m); m = null; }
+  });
+  if (m) out.push(m);
+  return out;
+}
+
+// Ответ программы в список Monaco.
+function suggest(monaco, items, range) {
   const K = monaco.languages.CompletionItemKind;
-  monaco.languages.registerCompletionItemProvider('bsl', {
-    triggerCharacters: ['.'],
-    provideCompletionItems(model, pos) {
-      const line = model.getLineContent(pos.lineNumber).slice(0, pos.column - 1);
-      const part = line.match(/[\wа-яё]*$/i)[0];
-      const range = new monaco.Range(pos.lineNumber, pos.column - part.length, pos.lineNumber, pos.column);
-      const item = (label, kind) => ({ label, kind, insertText: label, range });
-      const owner = line.slice(0, line.length - part.length).match(/([\wа-яё]+)\s*\.\s*$/i);
-      if (owner) {
-        const list = names()[owner[1].toLowerCase()] || [];
-        return { suggestions: list.map(n => item(n, K.Class)) };
+  const kinds = { variable: K.Variable, function: K.Function, method: K.Method, property: K.Property, field: K.Field, class: K.Class, module: K.Module, value: K.EnumMember, keyword: K.Keyword };
+  return items.map(i => ({
+    label: { label: i.label, description: i.type || '' }, kind: kinds[i.kind] ?? K.Text, range, documentation: i.about || undefined, filterText: i.label, sortText: (i.near ? '0' : '1') + i.label.toLowerCase(),
+    insertText: i.call ? i.label + '($0)' : i.method ? i.label + '()' : i.label, insertTextRules: i.call ? monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet : 0,
+    command: i.call ? { id: 'editor.action.triggerParameterHints', title: '' } : undefined,
+  }));
+}
+function signatureOf(v) {
+  return v && { value: { activeSignature: 0, activeParameter: v.active, signatures: [{ label: v.label, documentation: v.about, parameters: v.params.map(p => ({ label: p.label, documentation: p.about })) }] }, dispose() {} };
+}
+
+function hints(monaco, names) {
+  const L = monaco.languages, arg = (model, pos) => ({ text: model.getValue(1), title: Code.context(), line: pos.lineNumber - 1, col: pos.column - 1 });
+  const ask = (what, model, pos) => call(what, arg(model, pos)).catch(() => null);
+  const mine = model => model.getLanguageId() === 'bsl';
+  L.registerCompletionItemProvider('bsl', {
+    triggerCharacters: ['.', '&'],
+    async provideCompletionItems(model, pos) {
+      const line = model.getLineContent(pos.lineNumber).slice(0, pos.column - 1), part = line.match(/&?[\wа-яё]*$/i)[0];
+      const range = new monaco.Range(pos.lineNumber, pos.column - part.length, pos.lineNumber, pos.column), K = L.CompletionItemKind;
+      if (/^\s*&/.test(line)) return { suggestions: DIRECTIVES.map(label => ({ label, kind: K.Keyword, insertText: label, range })) };
+      const r = await ask('complete', model, pos), dot = /\.\s*[\wа-яё]*$/i.test(line);
+      const list = suggest(monaco, r?.items || [], range);
+      if (dot && !list.length) {
+        const owner = line.match(/([\wа-яё]+)\s*\.\s*[\wа-яё]*$/i);
+        list.push(...(owner && names()[owner[1].toLowerCase()] || []).map(n => ({ label: n, kind: K.Class, insertText: n, range })));
       }
-      const own = new Set();
-      const re = /^\s*(?:асинх\s+)?(?:процедура|функция)\s+([\wа-яё]+)/gim;
-      for (let m; (m = re.exec(model.getValue()));) own.add(m[1]);
-      return { suggestions: [...BSL.show.map(w => item(w, K.Keyword)), ...[...own].map(w => item(w, K.Function))] };
+      if (!dot && !r?.query) {
+        list.push(...BSL.show.map(w => ({ label: w, kind: K.Keyword, insertText: w, range, sortText: '2' + w })));
+        list.push(...SNIPPETS.map(([label, detail, insertText]) => ({ label: { label, description: detail }, kind: K.Snippet, insertText, insertTextRules: L.CompletionItemInsertTextRule.InsertAsSnippet, range, sortText: '3' + label })));
+      }
+      return { suggestions: list };
     },
   });
-  // Цвета как в редакторе конфигуратора и в панели помощника.
-  const rules = c => Object.entries(c).map(([token, foreground]) => ({ token, foreground }));
-  monaco.editor.defineTheme('ai1c-light', { base: 'vs', inherit: true, colors: { 'editor.background': '#ffffff', 'editorLineNumber.foreground': '#a9aaa2', 'editor.lineHighlightBackground': '#f7f6ee', 'editorStickyScroll.background': '#fbfbf7' },
-    rules: rules({ keyword: 'c80000', comment: '007a00', string: '33342f', number: '33342f', directive: '8a4b00', identifier: '0000c0', delimiter: 'c80000' }) });
-  monaco.editor.defineTheme('ai1c-dark', { base: 'vs-dark', inherit: true, colors: { 'editor.background': '#1b1d20', 'editorLineNumber.foreground': '#5d6167', 'editor.lineHighlightBackground': '#23262a', 'editorStickyScroll.background': '#202226' },
-    rules: rules({ keyword: 'e58fb8', comment: '83a67c', string: 'd9c48f', number: 'd9c48f', directive: 'e0a46c', identifier: '8fbfea', delimiter: 'e58fb8' }) });
+  L.registerSignatureHelpProvider('bsl', { signatureHelpTriggerCharacters: ['(', ','], provideSignatureHelp: async (model, pos) => signatureOf(await ask('signature', model, pos)) });
+  L.registerHoverProvider('bsl', {
+    async provideHover(model, pos) {
+      const v = await ask('hover', model, pos);
+      if (!v) return null;
+      const [l, c, n] = v.span, contents = [{ value: '```bsl\n' + v.code + '\n```' }];
+      if (v.keys?.length) contents.push({ value: v.keys.map(k => '- `' + k + '`').join('\n') });
+      if (v.about) contents.push({ value: v.about });
+      return { range: new monaco.Range(l + 1, c + 1, l + 1, c + 1 + n), contents };
+    },
+  });
+  L.registerDocumentSymbolProvider('bsl', {
+    provideDocumentSymbols: model => methodsOf(model).map(m => ({ name: m.name, detail: m.args, kind: m.fn ? L.SymbolKind.Function : L.SymbolKind.Method, tags: [], range: new monaco.Range(m.from, 1, m.to, model.getLineMaxColumn(m.to)), selectionRange: new monaco.Range(m.from, m.col, m.from, m.col + m.name.length) })),
+  });
+  const own = (model, pos) => { const w = model.getWordAtPosition(pos)?.word.toLowerCase(); return w && methodsOf(model).find(m => m.name.toLowerCase() === w); };
+  L.registerDefinitionProvider('bsl', { provideDefinition(model, pos) { const m = own(model, pos); return m && { uri: model.uri, range: new monaco.Range(m.from, m.col, m.from, m.col + m.name.length) }; } });
+  // Дополнение серым текстом. Само появляется только с локальной моделью: код никуда не уходит.
+  L.registerInlineCompletionsProvider('bsl', {
+    async provideInlineCompletions(model, pos, ctx, token) {
+      const none = { items: [] }, asked = ctx.triggerKind === L.InlineCompletionTriggerKind.Explicit;
+      if (!mine(model) || S.running || !asked && (!Code.ghost() || !S.local || model.getLineContent(pos.lineNumber).slice(pos.column - 1).trim())) return none;
+      if (!asked) await new Promise(r => setTimeout(r, 600));
+      if (token.isCancellationRequested) return none;
+      const at = model.getOffsetAt(pos), t = model.getValue(1);
+      const stop = new Promise(r => token.onCancellationRequested(() => r('')));
+      const text = await Promise.race([stop, call('ghost', { prefix: t.slice(Math.max(0, at - 6000), at), suffix: t.slice(at, at + 2000) }).catch(e => { if (asked) Code.say(e.message, true); return ''; })]);
+      return text.trim() ? { items: [{ insertText: text.trimEnd(), range: new monaco.Range(pos.lineNumber, pos.column, pos.lineNumber, pos.column) }] } : none;
+    },
+    freeInlineCompletions() {},
+  });
+  // Над методами: сколько раз они обращаются к базе.
+  const changed = new monaco.Emitter();
+  Code.onspeed = () => changed.fire();
+  L.registerCodeLensProvider('bsl', {
+    onDidChange: changed.event,
+    provideCodeLenses: () => ({ lenses: Code.costs().map(c => ({ range: new monaco.Range(c.line + 1, 1, c.line + 1, 1), command: { id: 'ai1c.speed', title: `Обращений к базе: ${c.formula}, оценка ${c.score}` } })), dispose() {} }),
+  });
+  L.registerCodeActionProvider('bsl', {
+    provideCodeActions(model, range, ctx) {
+      const actions = ctx.markers.flatMap(m => m.source === 'скорость'
+        ? [{ title: 'Сделать быстрее с AI', kind: 'quickfix', diagnostics: [m], command: { id: 'ai1c.faster', title: '', arguments: [m.startLineNumber] } }, { title: 'Показать быстрый вариант', kind: 'quickfix', diagnostics: [m], command: { id: 'ai1c.speed', title: '' } }]
+        : [{ title: 'Исправить с AI', kind: 'quickfix', diagnostics: [m], command: { id: 'ai1c.repair', title: '', arguments: [m.startLineNumber, m.message] } }]);
+      return { actions, dispose() {} };
+    },
+  });
+}
+
+// Языки запросов: 1С и SQL. Цвета берут из тех же тем.
+const SDBL = 'выбрать разрешенные различные первые поместить из как внутреннее левое правое полное внешнее соединение по где сгруппировать имеющие упорядочить возр убыв итоги общие объединить все и или не в есть null между подобно спецсимвол выбор когда тогда иначе конец ссылка иерархии иерархия уничтожить индексировать для изменения автоупорядочивание выразить истина ложь неопределено набору группирующим наборам добавить уникально'.split(' ');
+const SQL = 'select distinct top from as inner left right full outer cross join on where group by having order asc desc union all and or not in is null between like case when then else end with insert into values update set delete limit offset fetch next rows only create table temporary temp drop alter index view over partition exists any declare begin commit rollback returning using merge apply lateral recursive if row_number true false primary key default references constraint exec execute'.split(' ');
+function setupQuery(monaco) {
+  const L = monaco.languages;
+  for (const [id, keywords] of [['sdbl', SDBL], ['sql', SQL]]) {
+    L.register({ id });
+    L.setMonarchTokensProvider(id, {
+      ignoreCase: true, keywords,
+      tokenizer: {
+        root: [[/(--|\/\/).*$/, 'comment'], [/\/\*/, 'comment', '@note'], [/[&@:#$]+[a-zа-яё_][\wа-яё]*/, 'directive'], [/\.\s*[a-zа-яё_][\wа-яё]*/, 'identifier'],
+          [/[a-zа-яё_][\wа-яё]*/, { cases: { '@keywords': 'keyword', '@default': 'identifier' } }], [/\d+(\.\d+)?/, 'number'], [/N?'/, 'string', '@quote'], id === 'sql' ? [/"[^"]*"|`[^`]*`|\[[^\]]*\]/, 'identifier'] : [/"(?:[^"]|"")*"/, 'string'], [/[-+*/%=<>()[\]{},.;|]/, 'delimiter']],
+        note: [[/[^*]+/, 'comment'], [/\*\//, 'comment', '@pop'], [/\*/, 'comment']],
+        quote: [[/[^']+/, 'string'], [/''/, 'string'], [/'/, 'string', '@pop']],
+      },
+    });
+    L.setLanguageConfiguration(id, { comments: { lineComment: id === 'sql' ? '--' : '//' }, brackets: [['(', ')']], autoClosingPairs: [{ open: '(', close: ')' }] });
+    const show = keywords.map(w => w.toUpperCase());
+    L.registerCompletionItemProvider(id, {
+      triggerCharacters: ['.', '&'],
+      async provideCompletionItems(model, pos) {
+        const line = model.getLineContent(pos.lineNumber).slice(0, pos.column - 1), part = line.match(/&?[\wа-яё]*$/i)[0], range = new monaco.Range(pos.lineNumber, pos.column - part.length, pos.lineNumber, pos.column);
+        const items = id === 'sdbl' ? await call('query.complete', { text: model.getValue(1), line: pos.lineNumber - 1, col: pos.column - 1 }).catch(() => []) : [];
+        const words = /[.&][\wа-яё]*$/i.test(line) ? [] : show.map(w => ({ label: w, kind: L.CompletionItemKind.Keyword, insertText: w, range, sortText: '2' + w }));
+        return { suggestions: [...suggest(monaco, items, range), ...words] };
+      },
+    });
+  }
+  L.registerSignatureHelpProvider('sdbl', { signatureHelpTriggerCharacters: ['(', ','], provideSignatureHelp: async (model, pos) => signatureOf(await call('query.signature', { text: model.getValue(1), line: pos.lineNumber - 1, col: pos.column - 1 }).catch(() => null)) });
 }

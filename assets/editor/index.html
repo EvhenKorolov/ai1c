@@ -40,17 +40,20 @@
   </section>
   <div id="splitter" role="separator" aria-orientation="vertical" aria-label="Ширина чата" tabindex="0"></div>
   <section id="code" aria-label="Код">
+    <div class="tabs"><div id="tabs" role="tablist" aria-label="Инструменты"></div><span class="grow"></span><button id="themes" class="tool" title="Цвета редактора" aria-label="Цвета редактора"></button></div>
+    <div id="t-code" class="tab">
     <div id="empty"></div>
     <div id="desk" hidden>
       <div class="bar">
         <div id="title"></div>
         <button id="counts" class="chip" aria-label="Замечания"></button>
+        <button id="speed" class="chip" hidden></button>
         <span class="grow"></span>
         <div id="modes" class="seg" role="radiogroup" aria-label="Вид кода"></div>
         <div id="codetools"></div>
       </div>
       <div id="offer" hidden></div>
-      <div id="panes"><div id="editor"></div><div id="diff" hidden></div></div>
+      <div id="panes" class="themed"><div id="editor"></div><div id="diff" hidden></div></div>
       <div id="problems" hidden><div class="head"></div><div class="rows" role="list"></div></div>
       <div class="foot">
         <form id="askbar"><input id="ask" type="text" spellcheck="false" aria-label="Что изменить" placeholder="Что изменить в коде?"><button id="asksend" class="round" aria-label="Изменить"></button></form>
@@ -59,13 +62,20 @@
         <button id="save" class="primary"></button>
       </div>
     </div>
+    </div>
+    <div id="t-query" class="tab" hidden></div>
+    <div id="t-meta" class="tab" hidden></div>
+    <div id="t-help" class="tab" hidden></div>
   </section>
 </main>
 <div id="menu" popover role="menu"></div>
 <script src="/icons.js"></script>
+<script src="/themes.js"></script>
 <script src="/vs/loader.js"></script>
 <script src="/bsl.js"></script>
 <script src="/code.js"></script>
+<script src="/query.js"></script>
+<script src="/tools.js"></script>
 <script src="/chat.js"></script>
 </body>
 </html>

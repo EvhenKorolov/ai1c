@@ -39,13 +39,13 @@ pub struct ListInput {
     pub path: String,
 }
 
-fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
+pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let root = root.canonicalize().map_err(|e| format!("Папка выгрузки недоступна: {e}"))?;
     let p = root.join(rel.trim_start_matches(['/', '\\'])).canonicalize().map_err(|e| format!("{rel}: {e}"))?;
     if p.starts_with(&root) { Ok(p) } else { Err("Путь вне папки выгрузки".into()) }
 }
 
-fn read(p: &Path) -> Result<String, String> {
+pub fn read(p: &Path) -> Result<String, String> {
     let b = std::fs::read(p).map_err(|e| e.to_string())?;
     Ok(String::from_utf8_lossy(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b)).into_owned())
 }
@@ -162,6 +162,16 @@ pub struct Object {
     own: Vec<String>,
 }
 
+/// Папка выгрузки для вида объекта.
+pub fn dir_of(kind: &str) -> Option<&'static str> {
+    KINDS.iter().chain(&OTHER).find(|k| k.1 == kind).map(|k| k.0)
+}
+
+/// Все виды: папка выгрузки и название.
+pub fn kinds() -> impl Iterator<Item = (&'static str, &'static str)> {
+    KINDS.iter().chain(&OTHER).copied()
+}
+
 /// Указатель всех объектов выгрузки.
 #[derive(Default)]
 pub struct Index {
@@ -191,8 +201,10 @@ fn synonym(xml: &str) -> String {
 
 /// Указатель строится один раз для папки, дальше берётся из памяти.
 pub fn index(root: &Path) -> std::sync::Arc<Index> {
+    // Одну папку можно записать по-разному, указатель у неё один.
+    let root = &resolve(root, "").unwrap_or_else(|_| root.to_owned());
     let mut slot = INDEX.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(i) = slot.as_ref().filter(|i| i.root == root) {
+    if let Some(i) = slot.as_ref().filter(|i| i.root == *root) {
         return i.clone();
     }
     let i = std::sync::Arc::new(Index::build(root));
@@ -221,6 +233,8 @@ pub fn ready(root: &Path) -> Option<std::sync::Arc<Index>> {
 
 /// После новой выгрузки в ту же папку.
 pub fn forget() {
+    crate::meta::forget();
+    crate::tools::forget();
     *INDEX.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
@@ -526,6 +540,23 @@ pub fn related(root: &Path, text: &str, limit: usize) -> (String, String) {
             add(format!("{}.{}", o.kind, o.name), describe(o.kind, &o.name, &xml));
         }
     }
+    // Остатки и цены лежат в регистрах, а называют в просьбе их измерения.
+    for o in registers(&root, &index.objects, text) {
+        if limit >= 2000 && !words.contains(&o.name.to_lowercase()) {
+            if let Ok(xml) = read(&root.join(if o.kind == "РегистрНакопления" { "AccumulationRegisters" } else { "InformationRegisters" }).join(format!("{}.xml", o.name))) {
+                add(format!("{}.{}", o.kind, o.name), describe(&o.kind, &o.name, &xml));
+            }
+        }
+        let (table, params) = match (o.kind.as_str(), o.balance) {
+            ("РегистрНакопления", true) => ("Остатки", "&Дата"),
+            ("РегистрНакопления", false) => ("Обороты", "&Начало, &Конец,"),
+            _ => ("СрезПоследних", "&Дата"),
+        };
+        let path = format!("{}.{}.{table}", o.kind, o.name);
+        let fields: Vec<String> = crate::meta::table(&root, &path).into_iter().map(|a| a.name).collect();
+        let dim = o.dims.last().map_or(String::new(), |d| format!(", {0} = &{0}", d.name));
+        add(String::new(), format!("Таблица запроса: ИЗ {path}({params}) КАК Т. Её поля: {}. Если просят отбор, он пишется в скобках: {table}({params}{dim}), а не в ГДЕ", fields.join(", ")));
+    }
     // Дополнению кода у каретки нужны только точные имена, и быстро.
     if limit < 2000 {
         return (names.join(", "), out.trim_end().to_owned());
@@ -561,8 +592,89 @@ pub fn related(root: &Path, text: &str, limit: usize) -> (String, String) {
     (names.join(", "), out.trim_end().to_owned())
 }
 
+/// Поправить дополнение: придуманный регистр заменить настоящим, если подходит ровно один,
+/// и передать в запрос аргументы метода, про которые модель забыла.
+pub fn settle(root: &Path, before: &str, text: &str, after: &str) -> String {
+    let Ok(root) = resolve(root, "") else { return text.to_owned() };
+    let table = regex::Regex::new(r"(РегистрСведений|РегистрНакопления)\.([\p{L}_][\p{L}\p{N}_]*)").unwrap();
+    let mut out = table
+        .replace_all(text, |c: &regex::Captures| {
+            if exists(&root, &c[1], &c[2]) == Some(false) {
+                let fit: Vec<_> = registers(&root, &index(&root).objects, &format!("{before}\n{text}")).into_iter().filter(|o| o.kind == c[1]).collect();
+                if let [one] = &fit[..] {
+                    return format!("{}.{}", &c[1], one.name);
+                }
+            }
+            c[0].to_owned()
+        })
+        .into_owned();
+    // Код текущего метода: заголовок до каретки, дополнение и всё, что стоит после неё.
+    let head = regex::Regex::new(r"(?im)^\s*(?:процедура|функция)\s+[\p{L}_][\p{L}\p{N}_]*\s*\(([^)]*)\)").unwrap();
+    let Some(h) = head.captures_iter(before).last() else { return out };
+    let whole = format!("{}{out}{after}", &before[h.get(0).unwrap().end()..]).to_lowercase();
+    let set = regex::Regex::new(r"(?m)^([ \t]*)([\p{L}_][\p{L}\p{N}_]*)\.УстановитьПараметр\(.*$").unwrap();
+    for arg in h[1].split(',').filter_map(|a| a.split('=').next()?.split_whitespace().last()) {
+        let low = arg.to_lowercase();
+        let used = regex::Regex::new(&format!(r"&{}($|[^\p{{L}}\p{{N}}_])", regex::escape(&low))).unwrap().is_match(&out.to_lowercase());
+        if !used || whole.contains(&format!("установитьпараметр(\"{low}\"")) {
+            continue;
+        }
+        let Some(c) = set.captures_iter(&out).last() else { continue };
+        let (at, line) = (c.get(0).unwrap().end(), format!("\n{}{}.УстановитьПараметр(\"{arg}\", {arg});", &c[1], &c[2]));
+        out.insert_str(at, &line);
+    }
+    out
+}
+
+/// Регистры, где хранится то, о чём просят: до двух, по совпадению измерений и ресурсов со словами просьбы.
+fn registers(root: &Path, all: &[Object], text: &str) -> Vec<std::sync::Arc<crate::meta::Object>> {
+    let low = text.to_lowercase();
+    let any = |w: &[&str]| w.iter().any(|w| low.contains(w));
+    let (stock, flow, slice) = (any(&["остат", "остач"]), any(&["оборот", "движен", "приход", "расход", "продаж"]), any(&["цен", "курс", "срез", "последн"]));
+    if !(stock || flow || slice) {
+        return vec![];
+    }
+    let words: Vec<Vec<char>> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() > 3).map(|w| w.chars().collect()).collect();
+    // Окончания не важны: «складам» и «Склад» это одно слово.
+    let same = |name: &str| {
+        let n: Vec<char> = name.to_lowercase().chars().collect();
+        words.iter().any(|w| w.iter().zip(&n).take_while(|(a, b)| a == b).count() >= n.len().min(5).max(4))
+    };
+    let mut found: Vec<(usize, std::sync::Arc<crate::meta::Object>)> = all
+        .iter()
+        .filter(|o| o.kind == "РегистрНакопления" && (stock || flow) || o.kind == "РегистрСведений" && slice)
+        .take(400)
+        .filter_map(|o| crate::meta::object(root, o.kind, &o.name))
+        .filter(|o| if o.kind == "РегистрСведений" { o.periodic } else { o.balance || !stock })
+        .map(|o| (o.dims.iter().chain(&o.res).filter(|a| same(&a.name)).count(), o))
+        .filter(|x| x.0 > 0)
+        .collect();
+    found.sort_by_key(|x| std::cmp::Reverse(x.0));
+    let best = found.first().map_or(0, |x| x.0);
+    found.into_iter().filter(|x| x.0 == best).take(2).map(|x| x.1).collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finds_register_by_dimensions() {
+        let _one = crate::meta::tests::alone();
+        let root = crate::meta::tests::sample("registers");
+        let (names, facts) = super::related(&root, "остатки номенклатуры по складам на дату", 2500);
+        assert!(names.contains("РегистрНакопления.Запасы") && facts.contains("РегистрНакопления.Запасы.Остатки(&Дата) КАК Т") && facts.contains("Остатки(&Дата, Склад = &Склад)") && facts.contains("КоличествоОстаток"), "{names}\n{facts}");
+        assert!(super::related(&root, "последняя цена номенклатуры", 2500).1.contains("РегистрСведений.Цены.СрезПоследних(&Дата"));
+        // Придуманный регистр и забытый параметр.
+        let head = "Функция ЦенаНаДату(Номенклатура, Знач Дата = Неопределено) Экспорт\n\tЗапрос = Новый Запрос;\n\t";
+        let ghost = "Запрос.Текст = \"ВЫБРАТЬ Т.Цена ИЗ РегистрСведений.ЦеныТоваров.СрезПоследних(&Дата, Номенклатура = &Номенклатура) КАК Т\";\n\tЗапрос.УстановитьПараметр(\"Дата\", Дата);\n\tА = 1;";
+        let fixed = super::settle(&root, head, ghost, "\nКонецФункции");
+        assert_eq!(fixed, ghost.replace("ЦеныТоваров", "Цены").replace("Дата);\n", "Дата);\n\tЗапрос.УстановитьПараметр(\"Номенклатура\", Номенклатура);\n"));
+        assert_eq!(super::settle(&root, head, &fixed, "\nКонецФункции"), fixed);
+        assert_eq!(super::settle(&root, "", "А = 1;", ""), "А = 1;");
+        // Дополнение у каретки тоже должно знать настоящий регистр.
+        assert!(super::related(&root, "Функция ЦенаНаДату(Номенклатура, Дата)", 1500).1.contains("РегистрСведений.Цены.СрезПоследних(&Дата"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn finds_objects_by_words() {
         let root = std::env::temp_dir().join(format!("ai1c-index-{}", std::process::id()));
