@@ -132,6 +132,11 @@ function hints(monaco, names) {
     if (!w || /\.\s*$/.test(before) && !/(^|[^\wа-яё.])(этотобъект|этаформа|thisobject|thisform)\s*\.\s*$/i.test(before)) return null;
     return methodsOf(model).find(m => m.name.toLowerCase() === w.word.toLowerCase());
   };
+  // Monaco ищет определение и просто при наведении с Ctrl. Вслух говорим, только если о переходе просили.
+  let asked = 0;
+  const mark = () => { asked = Date.now(); };
+  addEventListener('keydown', e => { if (e.key === 'F12') mark(); }, true);
+  addEventListener('mousedown', e => { if (e.ctrlKey) mark(); }, true);
   L.registerDefinitionProvider('bsl', {
     async provideDefinition(model, pos) {
       const m = own(model, pos);
@@ -139,7 +144,7 @@ function hints(monaco, names) {
       try {
         const v = await call('definition', arg(model, pos));
         return v && { uri: Outer.keep(v), range: new monaco.Range(v.line + 1, v.col + 1, v.line + 1, v.col + 1 + v.len) };
-      } catch (e) { if (!S.running) Code.say(e.message); return null; }
+      } catch (e) { if (!S.running) Code.say(e.message); if (Date.now() - asked < 15000) { asked = 0; trouble(e.message, 'find'); } return null; }
     },
   });
   // Дополнение серым текстом. Само появляется только с локальной моделью: код никуда не уходит.

@@ -400,6 +400,8 @@ pub struct App {
     answered: bool,
     next_id: u64,
     pub notice: Option<String>,
+    /// О чём уже сказано голосом: сообщение внизу и сколько ошибок в истории.
+    voiced: (Option<String>, usize),
     pub settings: settings::Window,
     focus: bool,
     /// Что создаём следующим сообщением. None: обычный разговор.
@@ -657,6 +659,7 @@ impl App {
             answered: false,
             next_id: 0,
             notice,
+            voiced: (None, 0),
             settings: Default::default(),
             focus: false,
             mode: None,
@@ -689,6 +692,30 @@ impl App {
         // Метод и модуль, взятые сами, заменяют прежнее вложение.
         self.attached.retain(|a| a.kind != kind && kind != Kind::Auto && a.kind != Kind::Auto);
         self.attached.push(Attachment { kind, title, text });
+    }
+
+    fn voice(&self, p: Option<crate::voice::Phrase>) {
+        if let Some(p) = p.filter(|_| self.sh.cfg.lock().unwrap().voice) {
+            crate::voice::say(p);
+        }
+    }
+
+    /// Сказать о том, что появилось с прошлого раза.
+    fn voice_new(&mut self) {
+        let bad = |m: &&Msg| matches!(m, Msg::Error(_) | Msg::Check(false, _));
+        let count = self.msgs.iter().filter(bad).count();
+        if count > self.voiced.1 {
+            let kind = match self.msgs.iter().rev().find(bad) {
+                Some(Msg::Error(t)) => crate::voice::phrase(t),
+                _ => Some(crate::voice::Phrase::Code),
+            };
+            self.voice(kind);
+        }
+        self.voiced.1 = count;
+        if self.notice != self.voiced.0 {
+            self.voice(self.notice.as_deref().and_then(crate::voice::phrase));
+            self.voiced.0 = self.notice.clone();
+        }
     }
 
     /// Ложь: ничего не произошло.
@@ -1904,6 +1931,7 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
         let changed = self.events();
+        self.voice_new();
         if self.scale != ctx.pixels_per_point() {
             self.scale = ctx.pixels_per_point();
             self.lay_out();

@@ -12,3 +12,6 @@ Qwen2.5-Coder 7B и 1.5B Instruct GGUF, лицензия Apache 2.0
 Monaco Editor 0.52.2, лицензия MIT (встроен в ai1c.exe)
   https://github.com/microsoft/monaco-editor
 Библиотеки Microsoft Visual C++ (папка engine), распространяемые файлы Microsoft
+Голосовые фразы (встроены в ai1c.exe) созданы моделью Chatterbox Multilingual, лицензия MIT
+  Голос синтезирован по образцу с согласия его владельца
+  https://github.com/resemble-ai/chatterbox

@@ -340,7 +340,7 @@ async function pickBase(btn, note, act, extra = []) {
   openMenu(btn, [note, ...list.map(([name, place]) => ['data', name, place, () => go(name)]), list.length ? null : 'Список баз 1С пуст', ...extra, ['folder', 'Папка файловой базы', 'Если базы нет в списке', async () => { const p = await call('folder'); if (p) go(p); }]]);
 }
 const start1c = btn => pickBase(btn, 'Открыть в конфигураторе', name => call('launch', { name }).catch(e => alarm(e.message)), [['window', 'Окно запуска 1С', 'Обычный список баз', () => call('launch', { name: '' }).catch(e => alarm(e.message))]]);
-const alarm = t => { const n = $('notice'); n.hidden = false; n.replaceChildren(icon('warn', 17), el('span', { text: t }), tool('close', 'Скрыть', () => { n.hidden = true; })); };
+const alarm = t => { trouble(t); const n = $('notice'); n.hidden = false; n.replaceChildren(icon('warn', 17), el('span', { text: t }), tool('close', 'Скрыть', () => { n.hidden = true; })); };
 $('host').onclick = () => { if (S.host === null && S.launch) return start1c($('host')); if (owner === $('host')) return menu.hidePopover(); wantHosts = true; send({ type: 'hosts' }); setTimeout(showHosts, 250); };
 function showHosts() {
   if (!wantHosts) return;

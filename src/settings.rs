@@ -463,6 +463,14 @@ fn view_tab(ui: &mut Ui, c: &mut Config) {
         };
         look::setting(ui, "Место панели", hint, |ui| look::segmented(ui, &mut c.dock, &[(DockMode::Beside, "Рядом"), (DockMode::Inside, "Поверх"), (DockMode::Free, "Отдельно")]));
     });
+    look::group(ui, "", |ui| {
+        look::switch(ui, "Говорить об ошибках", "Короткая фраза, когда что-то не получилось: код с ошибкой, модель не ответила, база закрыта", &mut c.voice, true);
+        look::setting(ui, "Как это звучит", "Громкость меняется в микшере Windows", |ui| {
+            if look::pill(ui, icon::PLAY, "Прослушать", true).clicked() {
+                crate::voice::play(crate::voice::Phrase::Code);
+            }
+        });
+    });
     ui.add_space(4.0);
     let p = look::pal(ui);
     ui.label(small("Ширина меняется мышью за левый край панели. Пока конфигуратор закрыт, панель всегда стоит отдельным окном.", &p));

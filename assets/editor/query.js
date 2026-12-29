@@ -4,7 +4,7 @@ const DIALECTS = [['1c', '1С'], ['mssql', 'MS SQL Server'], ['mysql', 'MySQL'],
 const Query = (() => {
   let monaco, editor, model, differ, old, info = null, dialect = '', from = null, before = null, comparing = false, part = 'advice', result = null, running = 0, typed = {}, tall = false, unlift, tick, timer, count = 0, lit = 0, built = false;
   const text = () => model.getValue(1), name = d => DIALECTS.find(x => x[0] === d)?.[1] || '', now = () => dialect || info?.dialect || '1c';
-  const say = (t, bad) => { $('qstatus').textContent = t || ''; $('qstatus').className = 'status' + (bad ? ' bad' : ''); };
+  const say = (t, bad) => { if (bad && t) trouble(t); $('qstatus').textContent = t || ''; $('qstatus').className = 'status' + (bad ? ' bad' : ''); };
   const attempt = f => async (...a) => { say(''); try { await f(...a); } catch (e) { say(e.message, true); } };
   function set(t) {
     compare(false);
@@ -189,9 +189,10 @@ const Query = (() => {
     clearInterval(tick);
     tick = setInterval(drawResult, 500);
     refresh();
-    try { await f(); } catch (e) { result = { fail: e.message }; }
+    try { await f(); } catch (e) { result = { fail: e.message }; trouble(e.message, 'query'); }
     clearInterval(tick);
     running = 0;
+    if (result?.parts?.some(p => p.error)) trouble('', 'query');
     const bad = result?.parts?.find(p => p.error), place = bad?.error.match(/\((\d+),\s*(\d+)\)/), l = bad && bad.line + result.from + (place ? Number(place[1]) - 1 : 0);
     monaco.editor.setModelMarkers(model, 'run', bad ? [{ severity: monaco.MarkerSeverity.Error, message: bad.error, source: '1С', startLineNumber: l + 1, endLineNumber: l + 1, startColumn: place ? Number(place[2]) : 1, endColumn: 1000 }] : []);
     drawResult.done = null;

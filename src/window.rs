@@ -77,6 +77,8 @@ pub enum From {
     Faster { text: String, line: Option<usize> },
     /// Исправить одно замечание в методе под строкой.
     Repair { text: String, line: usize, about: String },
+    /// На странице что-то не получилось: об этом можно сказать голосом.
+    Trouble { text: String, kind: String },
     /// Поручение модели из редактора запросов: translate, faster, write.
     Query { n: u64, what: String, text: String, about: String, to: crate::query::Dialect },
     Shut,

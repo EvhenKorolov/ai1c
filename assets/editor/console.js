@@ -119,7 +119,7 @@ const Runner = (() => {
       const plan = await call('con.plan', { text: c.text, line: c.at });
       if (plan.params.length) { const saved = JSON.parse(localStorage.getItem('args') || '{}'); form = { c, plan, values: plan.params.map(p => saved[p.name.toLowerCase()] ?? p.value) }; result = null; return show(); }
       check(c, plan, []);
-    } catch (e) { result = { error: { text: e.message, line: null } }; show(); }
+    } catch (e) { trouble(e.message); result = { error: { text: e.message, line: null } }; show(); }
   }
   // Без отката каждый запуск кода, который пишет данные, подтверждаем отдельно.
   function check(c, plan, args) {
@@ -135,8 +135,8 @@ const Runner = (() => {
     tick = setInterval(() => Code.rerun(), 500);
     show();
     const kept = Base.keep();
-    try { result = await call('con.code', { text: c.text, line: c.at, args, rollback: !kept, limit: Base.limit() }); result.saved = kept; }
-    catch (e) { result = { error: { text: e.message, line: null } }; }
+    try { result = await call('con.code', { text: c.text, line: c.at, args, rollback: !kept, limit: Base.limit() }); result.saved = kept; if (result.error) trouble('', 'run'); }
+    catch (e) { trouble(e.message, 'run'); result = { error: { text: e.message, line: null } }; }
     clearInterval(tick);
     state = 'idle';
     if (result.error && result.error.line !== null) Code.fault({ line: result.error.line + c.from, col: result.error.col, text: result.error.text });

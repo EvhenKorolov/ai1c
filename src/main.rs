@@ -37,6 +37,7 @@ mod tools;
 mod translate;
 mod types;
 mod update;
+mod voice;
 mod win;
 mod window;
 

@@ -71,6 +71,8 @@ pub struct Config {
     pub auto: bool,
     /// Предложение включить это уже показано.
     pub auto_asked: bool,
+    /// Говорить об ошибках голосом.
+    pub voice: bool,
     /// Кнопка запуска 1С в панели.
     pub launch: bool,
     /// Для этих моделей предложение скачать уже отклонено.
@@ -103,6 +105,7 @@ impl Default for Config {
             menu: true,
             auto: true,
             auto_asked: false,
+            voice: true,
             launch: true,
             skipped: String::new(),
             chosen: 0,

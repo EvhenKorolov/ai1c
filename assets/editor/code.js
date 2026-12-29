@@ -2,6 +2,8 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const send = m => window.ipc.postMessage(JSON.stringify(m));
+// Сообщить программе о проблеме: она решит, что сказать голосом. kind: code, run, query, find или пусто.
+const trouble = (text, kind = '') => send({ type: 'trouble', text: String(text || ''), kind });
 // Просьба программе с ответом. На каждую приходит reply с тем же номером.
 let calls = 0;
 const waits = new Map();
@@ -93,7 +95,7 @@ const Outer = (() => {
 
 const Code = (() => {
   let monaco, editor, differ, model, original, names = {}, waiting = null;
-  let open = false, writable = true, title = '', base = '', hunks = [], busy = false, saving = false, linted = 0, timer, quiet = false, mode = 'edit';
+  let open = false, fresh = false, writable = true, title = '', base = '', hunks = [], busy = false, saving = false, linted = 0, timer, quiet = false, mode = 'edit';
   let draft = false, put = null, lints = [], slips = [], perf = null, before = null, looked = 0, ptab = 'notes', asked = false, looking, tall = false;
   const unfolded = new Set();
   let notes = [], shown = [], note = -1, state = 'wait', panel = localStorage.getItem('problems') !== 'no', levels = JSON.parse(localStorage.getItem('levels') || '[1,2]');
@@ -286,7 +288,7 @@ const Code = (() => {
     drawContext();
   }
   function draw() { $('desk').hidden = !open; $('empty').hidden = open; }
-  function say(t, bad) { $('status').textContent = t || ''; $('status').className = bad ? 'bad' : ''; if (bad && t) { $('status').animate([{ transform: 'translateX(-4px)' }, { transform: 'translateX(4px)' }, { transform: 'none' }], 160); } }
+  function say(t, bad) { if (bad && t) trouble(t); $('status').textContent = t || ''; $('status').className = bad ? 'bad' : ''; if (bad && t) { $('status').animate([{ transform: 'translateX(-4px)' }, { transform: 'translateX(4px)' }, { transform: 'none' }], 160); } }
   function job(what) { if (!S.running) send({ type: 'tidy', what, text: text() }); }
 
   const ghost = () => localStorage.getItem('ghost') !== 'no';
@@ -466,6 +468,7 @@ const Code = (() => {
     busy = saving = false;
     clean();
     state = 'wait';
+    fresh = true;
     editor.updateOptions({ readOnly: !writable });
     setText(m.text);
     editor.setScrollTop(0);
@@ -562,6 +565,8 @@ const Code = (() => {
       if (m.n !== linted || !open) return;
       state = m.list ? 'ok' : 'none';
       lints = m.list || [];
+      // Вслух один раз для открытого кода, а не на каждую букву.
+      if (fresh && m.list) { fresh = false; if (lints.some(l => l.level === 1)) trouble('', 'code'); }
       merge();
       const total = model.getLineCount(), sev = [0, monaco.MarkerSeverity.Error, monaco.MarkerSeverity.Warning, monaco.MarkerSeverity.Info, monaco.MarkerSeverity.Hint];
       monaco.editor.setModelMarkers(model, 'bsl', lints.map(p => ({ severity: sev[p.level], message: p.text, source: p.code, startLineNumber: Math.min(p.line, total), endLineNumber: Math.min(p.end_line, total), startColumn: p.col, endColumn: p.end_col })));

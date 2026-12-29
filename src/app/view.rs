@@ -593,6 +593,7 @@ impl App {
                     _ => {}
                 }
             }
+            From::Trouble { text, kind } => self.voice(crate::voice::about(&kind, &text)),
             From::Hide => self.notice = None,
             From::Minimize => win::minimize(self.sh.dock.panel()),
             From::Drag if self.sh.dock.loose() => win::follow_mouse(self.sh.dock.panel(), [false; 4], |_| ()),
