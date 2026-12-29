@@ -2,7 +2,7 @@
 'use strict';
 const DIALECTS = [['1c', '1С'], ['mssql', 'MS SQL Server'], ['mysql', 'MySQL'], ['postgres', 'PostgreSQL'], ['oracle', 'Oracle'], ['sqlite', 'SQLite']];
 const Query = (() => {
-  let monaco, editor, model, differ, old, info = null, dialect = '', from = null, before = null, comparing = false, part = 'advice', timer, count = 0, lit = 0, built = false;
+  let monaco, editor, model, differ, old, info = null, dialect = '', from = null, before = null, comparing = false, part = 'advice', result = null, running = 0, typed = {}, tall = false, unlift, tick, timer, count = 0, lit = 0, built = false;
   const text = () => model.getValue(1), name = d => DIALECTS.find(x => x[0] === d)?.[1] || '', now = () => dialect || info?.dialect || '1c';
   const say = (t, bad) => { $('qstatus').textContent = t || ''; $('qstatus').className = 'status' + (bad ? ' bad' : ''); };
   const attempt = f => async (...a) => { say(''); try { await f(...a); } catch (e) { say(e.message, true); } };
@@ -24,6 +24,7 @@ const Query = (() => {
         el('button', { id: 'qcode', title: 'Код с этим запросом: параметры, выполнение, обход результата', onclick: attempt(async () => Code.put(await call('query.code', { text: text(), dialect: now() }))) }, icon('code', 16), 'Код 1С'),
         el('button.primary', { id: 'qput', onclick: attempt(toCode) }, icon('insert', 16), 'В код')),
       el('div.status', { id: 'qstatus', role: 'status' }));
+    unlift = lift($('qhead').parentElement, 'lift-query');
     $('qsend').type = 'submit';
     $('qask').addEventListener('submit', e => {
       e.preventDefault();
@@ -38,6 +39,7 @@ const Query = (() => {
       old = make();
       model.setValue(localStorage.getItem('query') || '');
       editor = m.editor.create($('qedit'), { ...Code.options(), model, detectIndentation: false });
+      editor.addAction({ id: 'ai1c.run', label: 'Выполнить в базе 1С', keybindings: [m.KeyMod.CtrlCmd | m.KeyCode.Enter], contextMenuGroupId: 'navigation', run: () => start($('qtools').firstChild) });
       editor.onDidChangeModelContent(look);
       refresh();
       look();
@@ -120,22 +122,111 @@ const Query = (() => {
     $('qdialect').replaceChildren(icon('data', 14), el('span', { text: name(now()) }), icon('down', 13));
     const t = (i, label, f, off) => el('button.tool', { title: label, 'aria-label': label, disabled: off, onclick: f }, icon(i, 17));
     $('qtools').replaceChildren(
+      el('button.tool.run' + (running ? '.on' : ''), { title: running ? 'Не ждать окончания' : c1 ? 'Выполнить в базе 1С, Ctrl+Enter' : 'Выполняются только запросы 1С', 'aria-label': 'Выполнить запрос', disabled: empty || !c1, onclick: e => start(e.currentTarget) }, icon(running ? 'stop' : 'play', 17)), el('i.sep'),
       t('get', 'Взять запрос из кода под курсором', () => fromCode(), !Code.on()), t('format', 'Форматировать', attempt(async () => set(await call('query.format', { text: text(), dialect: now() }))), empty),
       t('tree', 'Вынести вложенный запрос под курсором во временную таблицу', attempt(async () => set(await call('query.extract', { text: text(), line: editor.getPosition().lineNumber - 1 }))), empty), el('i.sep'),
       t('bolt', 'Ускорить с AI', attempt(() => job('faster', '', now())), empty || busy),
       t('swap', 'Перевести на другой язык запросов', e => openMenu(e.currentTarget, ['Перевести на', ...DIALECTS.filter(d => d[0] !== now()).map(([id, n]) => ['data', n, '', attempt(() => job('translate', '', id))])]), empty || busy),
       t('split', comparing ? 'Вернуться к правке' : 'Сравнить с прежним текстом', () => compare(!comparing), before === null), el('i.sep'),
-      t('play', 'Собрать обработку, которая выполнит запрос в базе и покажет время', attempt(async () => { say('1С собирает обработку'); say(`Готово: ${await call('console', { text: text() })}. Откройте её в базе в режиме предприятия`); }), empty || !c1));
+      t('doc', 'Собрать обработку, которая выполнит запрос в базе и покажет время', attempt(async () => { say('1С собирает обработку'); say(`Готово: ${await call('console', { text: text() })}. Откройте её в базе в режиме предприятия`); }), empty || !c1));
     $('qcode').disabled = empty; $('qput').disabled = empty;
     $('qput').title = from ? 'Заменит запрос там, откуда он взят' : 'Вставит текст запроса строкой у каретки редактора кода';
     $('qsend').replaceChildren(icon(busy ? 'stop' : 'up', 16));
     $('qinput').disabled = busy;
-    const tabs = [['advice', `Замечания ${info?.advice.length || ''}`], ['tree', 'Строение'], ['params', `Параметры ${info?.params.length || ''}`]];
-    $('qhead').replaceChildren(el('div.seg', { role: 'tablist' }, ...tabs.map(([id, n]) => el('button', { role: 'tab', 'aria-selected': String(part === id), text: n, onclick: () => { part = id; refresh(); } }))));
+    const tabs = [['advice', `Замечания ${info?.advice.length || ''}`], ['map', 'Схема'], ['tree', 'Строение'], ['params', `Параметры ${info?.params.length || ''}`], ['result', 'Результат']];
+    $('qhead').replaceChildren(el('div.seg', { role: 'tablist' }, ...tabs.map(([id, n]) => el('button', { role: 'tab', 'aria-selected': String(part === id), text: n, onclick: () => { part = id; if (id === 'params') learn(); refresh(); } }))), ...(part === 'result' || part === 'params' ? [Base.chip()] : []), ...(part === 'result' ? [Base.lim(refresh), Base.past('query', t => { set(t); look(); }), before !== null && before !== text() && c1 && el('button.small', { title: 'Выполнить прежний и новый текст, сравнить строки и время', disabled: Boolean(running), onclick: e => versus(e.currentTarget) }, icon('split', 14), 'Сравнить с прежним') || ''] : []), el('span.grow'), ...Base.files('query', text, t => { set(t); look(); }, say), el('button.tool', { title: tall ? 'Уменьшить' : 'Увеличить', 'aria-label': tall ? 'Уменьшить' : 'Увеличить', onclick: () => { tall = !tall; unlift(); refresh(); } }, icon(tall ? 'down' : 'up', 16)));
+    $('qhead').parentElement.classList.toggle('tall', tall);
     const note = t => [el('p', { text: t })], icons = ['', 'error', 'warn', 'info'];
+    if (part === 'result') return drawResult();
+    $('qrows').dataset.of = part;
+    if (part === 'params' && info?.params.length) return drawParams();
+    if (part === 'map') return Scheme.query($('qrows'), empty ? [] : info?.tree, 'Схема запроса', goto, say);
     $('qrows').replaceChildren(...(empty || !info ? note('Вставьте запрос, возьмите его из кода или опишите словами внизу.') : part === 'tree' ? info.tree.flatMap(tree)
       : part === 'params' ? (info.params.length ? info.params.map(p => el('div.row', {}, icon('code', 14), el('span.what', { text: p }))) : note('Параметров нет.'))
       : info.advice.length ? info.advice.map(a => el('details.adv', {}, el('summary', {}, el('span.lv' + a.level, {}, icon(icons[a.level], 15)), el('span.ln', { text: a.line + 1 }), el('span', { text: a.title })), el('p', { text: a.why }), el('p', { text: a.how }), a.sample && el('pre', { text: a.sample }), el('div.row', {}, el('button.small', { onclick: () => goto(a.line) }, 'Показать строку')))) : note('Замечаний нет.')));
+  }
+  // ---------- выполнение ----------
+  const values = () => JSON.parse(localStorage.getItem('qparams') || '{}');
+  const value = p => values()[p.toLowerCase()] ?? guess(p);
+  const guess = p => { const l = p.toLowerCase(); return /^начал/.test(l) ? 'НачалоМесяца(ТекущаяДатаСеанса())' : /^кон(ец|ч)/.test(l) ? 'КонецДня(ТекущаяДатаСеанса())' : /дата|^период$|^момент/.test(l) ? 'ТекущаяДатаСеанса()' : ''; };
+  function setValue(p, v) { const all = values(); all[p.toLowerCase()] = v; localStorage.setItem('qparams', JSON.stringify(all)); }
+  // Типы параметров знает сама 1С.
+  async function learn() {
+    if (!Base.on() || !text().trim()) return;
+    const r = await call('con.types', { text: text() }).catch(() => null);
+    if (!r?.params) return;
+    typed = Object.fromEntries(r.params.map(p => [p.name.toLowerCase(), p]));
+    if (part === 'params') drawParams();
+  }
+  function drawParams() {
+    if ($('qrows').contains(document.activeElement)) return;
+    $('qrows').replaceChildren(el('div.args', {}, ...info.params.map(p => {
+      const t = typed[p.toLowerCase()], input = el('input', { value: value(p), spellcheck: 'false', placeholder: 'Выражение 1С: 10, "текст", Неопределено', oninput: e => setValue(p, e.target.value) });
+      return el('label', {}, el('span', { text: p, title: t?.types.join(', ') || '' }, t?.types.length ? el('small', { text: t.types.slice(0, 2).join(', ') }) : ''), input, t?.objects.length ? el('button.small', { type: 'button', title: 'Выбрать значение из базы', onclick: e => find(e.currentTarget, t.objects, input, p) }, icon('search', 14), 'Выбрать') : '');
+    })), el('p', { text: Base.on() ? 'Пустое поле передаётся как Неопределено.' : 'Пустое поле передаётся как Неопределено. С подключённой базой здесь видны типы, а ссылки можно выбрать из списка.' }));
+  }
+  async function find(btn, objects, input, p) {
+    const word = /[("]/.test(input.value) ? '' : input.value.trim();
+    try {
+      const all = (await Promise.all(objects.slice(0, 3).map(name => call('con.find', { name, text: word })))).flatMap(r => { if (r.error) throw new Error(r.error); return r.list; });
+      openMenu(btn, [word ? `Найдено по «${word}»` : 'Первые значения. Для поиска впишите часть названия в поле', ...all.map(v => ['data', v.text, '', () => { input.value = v.value; setValue(p, v.value); }])]);
+    } catch (e) { say(e.message, true); }
+  }
+  async function start(btn) {
+    if (running) return call('con.stop');
+    if (!text().trim() || now() !== '1c') return;
+    const s = editor.getSelection(), some = !s.isEmpty(), t = some ? model.getValueInRange(s, 1) : text();
+    part = 'result';
+    result = null;
+    Base.need(btn, () => go(async () => { result = await one(t, some ? s.startLineNumber - 1 : 0); Base.remember('query', t); }));
+    refresh();
+  }
+  const one = async (t, from) => { const r = await call('con.query', { text: t, params: await inputs(t), limit: Base.limit() }); if (r.error) throw new Error(typeof r.error === 'string' ? r.error : r.error.text); r.from = from; return r; };
+  async function inputs(t) { const v = await call('query.look', { text: t, dialect: '1c' }); return v.params.map(p => ({ name: p, value: value(p) })); }
+  async function go(f) {
+    running = Date.now();
+    clearInterval(tick);
+    tick = setInterval(drawResult, 500);
+    refresh();
+    try { await f(); } catch (e) { result = { fail: e.message }; }
+    clearInterval(tick);
+    running = 0;
+    const bad = result?.parts?.find(p => p.error), place = bad?.error.match(/\((\d+),\s*(\d+)\)/), l = bad && bad.line + result.from + (place ? Number(place[1]) - 1 : 0);
+    monaco.editor.setModelMarkers(model, 'run', bad ? [{ severity: monaco.MarkerSeverity.Error, message: bad.error, source: '1С', startLineNumber: l + 1, endLineNumber: l + 1, startColumn: place ? Number(place[2]) : 1, endColumn: 1000 }] : []);
+    drawResult.done = null;
+    refresh();
+  }
+  // Прежний и новый запрос на одних данных: строки и время.
+  function versus(btn) {
+    const a = before, b = text();
+    Base.need(btn, () => go(async () => {
+      // Первый запуск греет данные для обоих, в сравнение он не идёт.
+      await one(a, 0);
+      const x = await one(a, 0), y = await one(b, 0), last = r => r.parts.findLast(p => p.columns && !p.temp), sum = r => r.parts.reduce((s, p) => s + (p.ms || 0), 0);
+      const bad = [...x.parts, ...y.parts].find(p => p.error);
+      if (bad) throw new Error(bad.error);
+      const p = last(x), q = last(y), bag = t => { const m = new Map(); for (const r of t?.rows || []) { const k = JSON.stringify(r); m.set(k, (m.get(k) || 0) + 1); } return m; };
+      const m = bag(p), n = bag(q), extra = (s, o) => [...s].reduce((c, [k, v]) => c + Math.max(0, v - (o.get(k) || 0)), 0);
+      result = { ...y, versus: { was: sum(x), now: sum(y), a: p?.total ?? 0, b: q?.total ?? 0, gone: extra(m, n), added: extra(n, m), cut: (p?.total ?? 0) > (p?.rows.length ?? 0) } };
+    }));
+  }
+  function drawResult() {
+    if (part !== 'result') return;
+    const key = result && !running ? result : null;
+    // Готовую таблицу не перерисовываем: в ней ищут и листают.
+    if (key && drawResult.done === key && $('qrows').dataset.of === 'result') return;
+    drawResult.done = key;
+    $('qrows').dataset.of = 'result';
+    if (running) return $('qrows').replaceChildren(el('div.running', {}, el('i.pulse', {}), el('span', { text: `Запрос выполняется ${Math.floor((Date.now() - running) / 1000)} с` }), el('button.small', { onclick: () => call('con.stop') }, 'Не ждать')));
+    const fail = t => el('div.fail', {}, icon('error', 16), el('pre', { text: t }));
+    if (!result) return $('qrows').replaceChildren(Base.error() ? fail(Base.error()) : el('p', { text: 'Ctrl+Enter выполняет запрос или его выделенную часть в подключённой базе. Для каждого запроса пакета видны строки, время и содержимое временных таблиц.' }));
+    if (result.fail) return $('qrows').replaceChildren(fail(result.fail));
+    const v = result.versus, same = v && !v.gone && !v.added && v.a === v.b, list = result.parts, main = list.findLastIndex(p => p.columns && !p.temp);
+    $('qrows').replaceChildren(...[
+      v && el('div.versus' + (same ? '.same' : ''), {}, icon(same ? 'check' : 'warn', 16), el('span', { text: `${same ? (v.cut ? 'Показанные строки совпали' : 'Результаты совпали') : `Результаты различаются: пропало ${rowsOf(v.gone)}, добавилось ${rowsOf(v.added)}`}. Было ${spent(v.was)}, стало ${spent(v.now)}` })),
+      list.length > 1 && el('p.fact', { text: `Запросов: ${list.length}, всего ${spent(list.reduce((s, p) => s + (p.ms || 0), 0))}` }),
+      ...list.map((p, i) => p.error ? fail(p.error) : el('details.var', { open: i === main }, el('summary', {}, el('b', { text: p.temp || (p.columns ? 'Выборка' : 'Без результата') }), el('small', { text: `строка ${p.line + result.from + 1}` }), el('span.val', { text: [p.total !== undefined && rowsOf(p.total), spent(p.ms)].filter(Boolean).join(', ') })), p.columns ? (p.rows.length ? grid(p, p.temp || 'Результат') : el('p', { text: 'Строк нет.' })) : '')),
+      ...(result.messages || []).map(m => el('p', { text: m }))].filter(Boolean));
   }
   function open(t, place = null) {
     showTab('query');
@@ -152,5 +243,6 @@ const Query = (() => {
       if (f.joined) setTimeout(() => say('Запрос собирают из частей, здесь одна из них. Обратно он вставится у каретки'), 0);
     } catch (e) { tab === 'query' ? say(e.message, true) : Code.say(e.message, true); }
   }
+  Base.heard(() => { if (built && part === 'params') learn(); refresh(); });
   return { shown() { if (!built) build(); else refresh(); }, refresh, open, fromCode, pending: null };
 })();

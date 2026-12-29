@@ -44,16 +44,36 @@ pub fn home() -> PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)).unwrap_or_else(|| ".".into())
 }
 
-/// Имена файлов моделей в папке models.
+/// Можно ли писать в папку. Общую установку на сервере меняет только администратор.
+pub fn writable(dir: &std::path::Path) -> bool {
+    let _ = std::fs::create_dir_all(dir);
+    let probe = dir.join(format!(".ai1c-{}", std::process::id()));
+    let ok = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(probe);
+    ok
+}
+
+/// Папки с моделями: рядом с программой и своя у пользователя.
+fn folders() -> [PathBuf; 2] {
+    [home().join("models"), crate::update::local().join("models")]
+}
+
+fn model_path(name: &str) -> PathBuf {
+    let all = folders().map(|d| d.join(name));
+    all.iter().find(|p| p.is_file()).unwrap_or(&all[0]).clone()
+}
+
+/// Имена файлов моделей.
 pub fn models() -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(home().join("models"))
-        .into_iter()
-        .flatten()
+    let mut v: Vec<String> = folders()
+        .iter()
+        .flat_map(|d| std::fs::read_dir(d).into_iter().flatten())
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.to_lowercase().ends_with(".gguf"))
         .collect();
     v.sort();
+    v.dedup();
     v
 }
 
@@ -136,9 +156,9 @@ impl Engine {
             return Ok(s.link.clone());
         }
         *slot = None;
-        let file = home().join("models").join(model);
+        let file = model_path(model);
         let size = std::fs::metadata(&file)
-            .map_err(|_| format!("Не найден файл модели:\n{}\nПоложите его туда или выберите другую модель в настройках.", file.display()))?
+            .map_err(|_| format!("Не найден файл модели:\n{}\nСкачайте модель в настройках, раздел «Модели», или выберите другую.", file.display()))?
             .len();
         let gb = |b: u64| b as f64 / 1e9;
         let free = free_memory();
@@ -185,7 +205,7 @@ impl Engine {
         cmd.current_dir(&dir)
             .env("LLAMA_API_KEY", &key)
             .arg("-m")
-            .arg(home().join("models").join(model))
+            .arg(model_path(model))
             .args(["--host", "127.0.0.1", "--port", &port.to_string(), "-c", &role.ctx().to_string()])
             .args(["-np", "1", "-cram", "0", "--fit", "off", "--offline", "--no-ui", "--no-slots", "--cors-origins", "localhost"])
             .args(["--sleep-idle-seconds", &role.idle().to_string()])

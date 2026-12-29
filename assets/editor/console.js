@@ -1,0 +1,164 @@
+// Консоль: подключение к базе, выполнение кода и запросов, таблица результата.
+'use strict';
+const Base = (() => {
+  let now = { state: 'none' }, timer = null, then = null, limit = Number(localStorage.getItem('limit')) || 1000, keep = false, asking = false;
+  const heard = [];
+  const tell = () => heard.forEach(f => f());
+  async function poll() {
+    clearTimeout(timer);
+    const was = now.state;
+    now = await call('con.state').catch(() => ({ state: 'none' }));
+    if (now.lost) keep = false;
+    if (now.state !== was || now.state === 'wait') tell();
+    if (now.state === 'on' && then) { const f = then; then = null; f(); }
+    if (now.state !== 'none') timer = setTimeout(poll, now.state === 'wait' ? 700 : 2500);
+  }
+  async function open(name, after) {
+    keep = asking = false;
+    then = after || null;
+    now = { state: 'wait', base: name, seconds: 0 };
+    tell();
+    try { await call('con.open', { name }); poll(); } catch (e) { now = { state: 'none', error: e.message }; then = null; tell(); }
+  }
+  const choose = (btn, after) => pickBase(btn, 'Подключить базу. Входите в неё сами, пароль помощник не видит', name => open(name, after));
+  const short = n => String(n || '').split('\\').filter(Boolean).at(-1) || '';
+  function chip() {
+    const on = now.state === 'on', wait = now.state === 'wait';
+    const b = el('button.chip.base', { title: on ? `${now.about.config} ${now.about.release}\nПользователь: ${now.about.user || 'без имени'}\nПлатформа ${now.about.platform}\n${now.about.base}` : wait ? 'В первый раз это занимает до минуты. Войдите в базу, когда откроется окно 1С. Если 1С спросит про внешнюю обработку помощника, разрешите её' : 'Код и запросы выполняются в открытой базе 1С' }, icon('plug', 14), el('span', { text: on ? short(now.base) : wait ? `Открываю ${short(now.base)}` : 'Подключить базу' }));
+    b.dataset.state = now.state;
+    b.onclick = () => now.state === 'none' ? choose(b) : openMenu(b, [on ? `${now.about.config}, ${now.about.user || 'без имени'}` : 'Жду входа в базу', ['swap', 'Другая база', 'Эта отключится', () => setTimeout(() => choose(b), 150)], ['close', 'Отключить', 'Сама 1С останется открытой', async () => { await call('con.close'); poll(); }]]);
+    return b;
+  }
+  // Откат включён всегда, пока его не выключили для этой базы.
+  function guard() {
+    return el('button.chip.guard' + (keep ? '.off' : ''), { 'aria-pressed': String(!keep), title: keep ? 'Всё, что код запишет, останется в базе. Нажмите, чтобы снова откатывать' : 'После запуска изменения в базе отменяются. Файлы, письма и фоновые задания откатить нельзя', onclick: () => { if (keep) keep = false; else asking = true; tell(); } }, icon(keep ? 'unlock' : 'lock', 14), el('span', { text: keep ? 'Изменения сохраняются' : 'Изменения откатываются' }));
+  }
+  const question = () => asking && el('div.warnbox', {}, icon('warn', 17), el('span', { text: `Код сможет менять данные базы «${short(now.base) || 'не выбрана'}» насовсем. Для рабочей базы сначала сделайте копию.` }), el('button.small', { onclick: () => { asking = false; tell(); } }, 'Оставить откат'), el('button.small.danger', { onclick: () => { asking = false; keep = true; tell(); } }, 'Сохранять изменения'));
+  const lim = f => el('button.chip', { title: 'Сколько строк результата показывать', onclick: e => openMenu(e.currentTarget, ['Строк в результате', ...[100, 1000, 5000, 20000].map(n => ['table', n.toLocaleString('ru'), '', () => { limit = n; localStorage.setItem('limit', n); f(); }, n === limit])]) }, `До ${limit.toLocaleString('ru')} строк`);
+  const history = kind => JSON.parse(localStorage.getItem('runs-' + kind) || '[]');
+  function remember(kind, text) {
+    const list = [{ text, when: Date.now() }, ...history(kind).filter(r => r.text !== text)].slice(0, 40);
+    // Очень длинный код в историю не помещаем: место на странице ограничено.
+    if (text.length < 60000) try { localStorage.setItem('runs-' + kind, JSON.stringify(list)); } catch { localStorage.removeItem('runs-' + kind); }
+  }
+  const past = (kind, put) => el('button.tool', { title: 'Прошлые запуски', 'aria-label': 'Прошлые запуски', onclick: e => { const l = history(kind); openMenu(e.currentTarget, l.length ? ['Прошлые запуски', ...l.slice(0, 15).map(r => ['clock', r.text.trim().split('\n').find(x => x.trim() && !x.trim().startsWith('//'))?.trim().slice(0, 60) || 'Код', new Date(r.when).toLocaleString('ru', { dateStyle: 'short', timeStyle: 'short' }), () => put(r.text)])] : ['Запусков ещё не было']); } }, icon('clock', 17));
+  const files = (kind, get, put, say) => [
+    el('button.tool', { title: 'Открыть файл', 'aria-label': 'Открыть файл', onclick: () => call('load').then(t => { if (t !== null) put(t); }).catch(e => say(e.message, true)) }, icon('folder', 17)),
+    el('button.tool', { title: 'Сохранить в файл', 'aria-label': 'Сохранить в файл', onclick: () => call('save', { text: get(), name: kind === 'code' ? 'Код.bsl' : 'Запрос.sdbl' }).then(n => { if (n) say('Сохранено: ' + n); }).catch(e => say(e.message, true)) }, icon('save', 17))];
+  return {
+    chip, guard, question, lim, past, files, remember, choose, on: () => now.state === 'on', name: () => short(now.base), error: () => now.error, keep: () => keep, limit: () => limit,
+    heard: f => heard.push(f),
+    // Выполнить, когда база подключена. Если нет, сначала предложить её выбрать.
+    need(btn, f) { if (now.state === 'on') f(); else if (now.state === 'wait') then = f; else choose(btn, f); },
+  };
+})();
+
+// Время запуска словами.
+const spent = ms => ms === undefined ? '' : ms < 1000 ? `${ms} мс` : `${(ms / 1000).toLocaleString('ru', { maximumFractionDigits: 2 })} с`;
+const rowsOf = n => { const d = n % 10, h = n % 100; return `${n.toLocaleString('ru')} ${d === 1 && h !== 11 ? 'строка' : d > 1 && d < 5 && (h < 12 || h > 14) ? 'строки' : 'строк'}`; };
+
+// Таблица результата: порядок, отбор, итоги чисел, выгрузка.
+function grid(t, name = 'Результат') {
+  const PAGE = 200;
+  let sort = -1, down = false, find = '', shown = PAGE;
+  const plain = v => v === null || v === undefined ? '' : v.d !== undefined ? v.d.replace(/^(\d+)-(\d+)-(\d+) (.*)$/, (_, y, m, d, h) => `${d}.${m}.${y}${h === '00:00:00' ? '' : ' ' + h}`) : v.z ? v.z : v === true ? 'Да' : v === false ? 'Нет' : typeof v === 'number' ? v.toLocaleString('ru', { maximumFractionDigits: 10 }) : String(v);
+  const key = v => v === null || v === undefined || v.z ? null : v.d ?? v;
+  const number = t.columns.map((_, i) => t.rows.some(r => typeof r[i] === 'number') && t.rows.every(r => r[i] === null || r[i]?.z || typeof r[i] === 'number'));
+  // Итоговые записи в сумму не берём: иначе числа посчитаются дважды.
+  const list = () => {
+    let l = t.rows.map((r, i) => [r, t.levels?.[i]]);
+    if (find) l = l.filter(([r]) => r.some(v => plain(v).toLowerCase().includes(find)));
+    if (sort >= 0) l.sort(([a], [b]) => { const x = key(a[sort]), y = key(b[sort]), k = x === y ? 0 : x === null ? 1 : y === null ? -1 : typeof x === 'string' ? x.localeCompare(y, 'ru', { numeric: true }) : x - y; return down ? -k : k; });
+    return l;
+  };
+  const table = el('table.grid', {}), foot = el('div.gridfoot', {}), box = el('div.gridbox', {}, table);
+  function draw() {
+    const l = list();
+    table.replaceChildren(el('thead', {}, el('tr', {}, el('th.n', { text: '#' }), ...t.columns.map((c, i) => el('th', { 'aria-sort': sort === i ? (down ? 'descending' : 'ascending') : 'none' }, el('button', { title: c.type ? `Тип: ${c.type}` : '', onclick: () => { if (sort === i && down) { sort = -1; down = false; } else { down = sort === i; sort = i; } draw(); } }, c.name, sort === i ? (down ? ' ↓' : ' ↑') : ''))))),
+      el('tbody', {}, ...l.slice(0, shown).map(([r, level], k) => el('tr' + (level > 0 ? '.sum' : ''), {}, el('td.n', { text: k + 1 }), ...r.map((v, i) => el('td' + (typeof v === 'number' ? '.num' : v === null || v?.z ? '.nil' : ''), { text: plain(v), title: plain(v).length > 40 ? plain(v) : '', style: i === 0 && level ? `padding-left:${8 + (Math.abs(level) - 1) * 16}px` : '' }))))),
+      number.some(Boolean) && l.length > 1 ? el('tfoot', {}, el('tr', {}, el('td.n', { text: 'Σ' }), ...t.columns.map((_, i) => el('td.num', { text: number[i] ? Math.round(l.reduce((s, [r, lv]) => s + (lv > 0 ? 0 : key(r[i]) || 0), 0) * 1e6) / 1e6 : '' })))) : '');
+    table.querySelectorAll('tfoot .num').forEach(c => { if (c.textContent) c.textContent = Number(c.textContent).toLocaleString('ru', { maximumFractionDigits: 6 }); });
+    const all = t.total ?? t.rows.length;
+    foot.replaceChildren(el('span', { text: `${rowsOf(find ? l.length : all)}${all > t.rows.length ? `, показаны первые ${t.rows.length.toLocaleString('ru')}` : ''}` }), l.length > shown && el('button.small', { onclick: () => { shown += 1000; draw(); } }, 'Показать ещё') || '');
+  }
+  // Текст, похожий на формулу, Excel не должен выполнить.
+  const safe = v => typeof v === 'string' && /^[=+\-@\t\r]/.test(v) ? "'" + v : typeof v === 'number' ? String(v).replace('.', ',') : plain(v);
+  const lines = (sep, wrap) => [t.columns.map(c => wrap(c.name)), ...list().map(([r]) => r.map(v => wrap(safe(v))))].map(r => r.join(sep)).join('\r\n');
+  const save = (text, ext) => call('save', { text, name: `${name}.${ext}` }).catch(e => alarm(e.message));
+  const tools = el('button.small', { onclick: e => openMenu(e.currentTarget, [['copy', 'Копировать для Excel', 'Вставьте в лист через Ctrl+V', () => send({ type: 'copy', text: lines('\t', v => v.replace(/[\t\r\n]+/g, ' ')) })], ['save', 'Сохранить CSV', 'Разделитель: точка с запятой', () => save('\ufeff' + lines(';', v => /[;"\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v), 'csv')],
+    ['save', 'Сохранить JSON', '', () => save(JSON.stringify(t.rows.map(r => Object.fromEntries(t.columns.map((c, i) => [c.name, r[i]?.d ?? (r[i]?.z ? null : r[i])]))), null, 2), 'json')]]) }, icon('get', 14), 'Выгрузить');
+  const input = el('input.find', { type: 'search', placeholder: 'Найти в результате', 'aria-label': 'Найти в результате', spellcheck: 'false', oninput: e => { find = e.target.value.trim().toLowerCase(); draw(); } });
+  draw();
+  return el('div.gridwrap', {}, el('div.gridhead', {}, input, tools), box, foot);
+}
+
+// Значение переменной: простое строкой, составное раскрывается.
+function valueView(v, open) {
+  const sub = v.columns ? rowsOf(v.total ?? v.rows.length) : v.text;
+  const head = [el('b', { text: v.name }), el('small', { text: v.type }), el('span.val', { text: sub, title: sub })];
+  if (v.columns) return el('details.var', { open }, el('summary', {}, ...head), v.rows.length ? grid(v, v.name) : el('p', { text: 'Строк нет.' }));
+  if (v.items?.length) return el('details.var', { open }, el('summary', {}, ...head), el('div.nest', {}, ...v.items.map(i => valueView(i, false))));
+  return el('div.var', {}, ...head);
+}
+
+// ---------- запуск кода ----------
+const Runner = (() => {
+  let state = 'idle', began = 0, result = null, form = null, risk = null, ran = null, tick;
+  const show = () => Code.panel('run');
+  const cell = v => el('span', { text: v });
+  async function start(btn) {
+    if (state === 'run') return call('con.stop');
+    const c = Code.piece1();
+    if (!c.text.trim()) return Code.say('Выполнять нечего: напишите код', true);
+    Base.need(btn, () => prepare(c));
+    show();
+  }
+  async function prepare(c) {
+    risk = form = null;
+    try {
+      const plan = await call('con.plan', { text: c.text, line: c.at });
+      if (plan.params.length) { const saved = JSON.parse(localStorage.getItem('args') || '{}'); form = { c, plan, values: plan.params.map(p => saved[p.name.toLowerCase()] ?? p.value) }; result = null; return show(); }
+      check(c, plan, []);
+    } catch (e) { result = { error: { text: e.message, line: null } }; show(); }
+  }
+  // Без отката каждый запуск кода, который пишет данные, подтверждаем отдельно.
+  function check(c, plan, args) {
+    if (Base.keep() && plan.writes.length) { risk = { c, plan, args }; return show(); }
+    go(c, plan, args);
+  }
+  async function go(c, plan, args) {
+    form = risk = null;
+    state = 'run'; began = Date.now(); result = null; ran = c;
+    Code.fault(null);
+    Base.remember('code', c.text);
+    clearInterval(tick);
+    tick = setInterval(() => Code.rerun(), 500);
+    show();
+    const kept = Base.keep();
+    try { result = await call('con.code', { text: c.text, line: c.at, args, rollback: !kept, limit: Base.limit() }); result.saved = kept; }
+    catch (e) { result = { error: { text: e.message, line: null } }; }
+    clearInterval(tick);
+    state = 'idle';
+    if (result.error && result.error.line !== null) Code.fault({ line: result.error.line + c.from, col: result.error.col, text: result.error.text });
+    show();
+  }
+  function body() {
+    const out = [Base.question()];
+    if (risk) out.push(el('div.warnbox', {}, icon('warn', 17), el('span', { text: `Код изменит базу «${Base.name()}» без отката. В нём есть: ${risk.plan.writes.join(', ')}.` }), el('button.small', { onclick: () => { risk = null; show(); } }, 'Отмена'), el('button.small.danger', { onclick: () => go(risk.c, risk.plan, risk.args) }, 'Выполнить и сохранить')));
+    if (form) {
+      const f = form, submit = () => { const saved = JSON.parse(localStorage.getItem('args') || '{}'); f.plan.params.forEach((p, i) => { saved[p.name.toLowerCase()] = f.values[i]; }); localStorage.setItem('args', JSON.stringify(saved)); form = null; check(f.c, f.plan, f.values); };
+      out.push(el('form.args', { onsubmit: e => { e.preventDefault(); submit(); } }, el('h4', { text: `Параметры метода ${f.plan.name}` }), ...f.plan.params.map((p, i) => el('label', {}, el('span', { text: p.name + (p.optional ? ', не обязательно' : '') }), el('input', { value: f.values[i], spellcheck: 'false', placeholder: 'Выражение 1С: 10, "текст", ТекущаяДата()', oninput: e => { f.values[i] = e.target.value; } }))), el('div.row', {}, el('button.small.primary', { type: 'submit' }, icon('play', 14), 'Выполнить'), el('button.small', { type: 'button', onclick: () => { form = null; show(); } }, 'Отмена'))));
+    }
+    if (state === 'run') out.push(el('div.running', {}, el('i.pulse', {}), cell(`Выполняется ${Math.floor((Date.now() - began) / 1000)} с`), el('button.small', { onclick: () => call('con.stop') }, 'Не ждать')));
+    else if (result) {
+      const r = result, line = r.error?.line;
+      if (r.error) out.push(el('div.fail', {}, icon('error', 16), el('pre', { text: r.error.text }), line !== null && line !== undefined && el('button.small', { onclick: () => Code.goto(line + (ran?.from || 0) + 1, (r.error.col || 0) + 1) }, `Строка ${line + (ran?.from || 0) + 1}`)));
+      if (r.ms !== undefined) out.push(el('p.fact', { text: `${r.error ? 'Остановлено' : 'Выполнено'} за ${spent(r.ms)}. ${r.kept ? 'Код сам завершил транзакцию, поэтому его изменения остались в базе.' : r.saved ? (r.open ? 'Код не закрыл свою транзакцию, её изменения отменены.' : 'Изменения сохранены в базе.') : 'Изменения в базе отменены.'}` }));
+      if (r.messages?.length) out.push(el('h4', { text: 'Сообщения' }), el('pre.says', { text: r.messages.join('\n') }));
+      if (r.vars?.length) out.push(el('h4', { text: 'Переменные' }), ...r.vars.map((v, i) => valueView(v, i === 0 && Boolean(v.columns || v.items))));
+    } else if (!form && !risk) out.push(Base.error() ? el('div.fail', {}, icon('error', 16), el('pre', { text: Base.error() })) : el('p', { text: 'Ctrl+Enter выполняет выделенные строки, весь код или процедуру под курсором на сервере 1С. Здесь появятся сообщения, значения переменных и ошибки.' }));
+    return out.filter(Boolean);
+  }
+  Base.heard(() => Code.rerun());
+  return { start, body, busy: () => state === 'run', head: () => [Base.chip(), Base.guard(), Base.lim(() => Code.refresh()), Base.past('code', t => Code.put(t))] };
+})();

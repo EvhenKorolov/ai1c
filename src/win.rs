@@ -96,6 +96,32 @@ pub fn find_configurators() -> Vec<Win> {
     v
 }
 
+/// Окно помощника, открытое другой его копией.
+pub fn panel_window(title: &str) -> Option<Win> {
+    windows_where(|w| w.title() == title && w.thread_pid().1 != std::process::id()).into_iter().find(|w| exe(*w).and_then(|p| Some(p.file_name()?.to_ascii_lowercase() == "ai1c.exe")).unwrap_or(false))
+}
+
+/// Показать окно, даже если оно свёрнуто.
+pub fn bring(w: Win) {
+    unsafe {
+        if IsIconic(w.h()).as_bool() {
+            let _ = ShowWindow(w.h(), SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(w.h());
+    }
+}
+
+fn windows_where(f: impl Fn(Win) -> bool) -> Vec<Win> {
+    unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
+        unsafe { &mut *(l.0 as *mut Vec<Win>) }.push(Win::of(h));
+        true.into()
+    }
+    let mut v: Vec<Win> = Vec::new();
+    let _ = unsafe { EnumWindows(Some(cb), LPARAM(&mut v as *mut _ as isize)) };
+    v.retain(|w| f(*w));
+    v
+}
+
 /// Окно нашего процесса с заданным заголовком.
 pub fn own_window(title: &str) -> Option<Win> {
     unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
@@ -242,6 +268,50 @@ pub fn panel_rect(host: RECT, work: RECT, width: i32, mode: DockMode, scale: f32
     }
 }
 
+/// Место окна при первом показе без конфигуратора: по центру, с полями сверху и снизу.
+pub fn centered(work: RECT, width: i32, scale: f32) -> RECT {
+    let (w, h) = (work.right - work.left, work.bottom - work.top);
+    let width = width.min(w);
+    let height = ((900.0 * scale) as i32).min(h * 92 / 100);
+    let (left, top) = (work.left + (w - width) / 2, work.top + (h - height) / 2);
+    RECT { left, top, right: left + width, bottom: top + height }
+}
+
+/// Новая ширина свободного окна. У правого края экрана оно растёт влево.
+fn widened(now: RECT, work: RECT, width: i32) -> RECT {
+    let left = if now.right >= work.right - 2 { work.right - width } else { now.left.min(work.right - width) }.max(work.left);
+    RECT { left, right: left + width, ..now }
+}
+
+pub fn dpi(w: Win) -> f32 {
+    (unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(w.h()) }.max(96)) as f32 / 96.0
+}
+
+/// Кнопка на панели задач: нужна, пока окно стоит само по себе.
+fn taskbar(w: Win, on: bool) {
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if let Ok(t) = CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_ALL)
+            && t.HrInit().is_ok()
+        {
+            let _ = if on { t.AddTab(w.h()) } else { t.DeleteTab(w.h()) };
+        }
+    }
+}
+
+pub fn minimize(w: Win) {
+    let _ = unsafe { ShowWindow(w.h(), SW_MINIMIZE) };
+}
+
+/// Тёмный заголовок у окна Windows.
+pub fn dark_title(w: Win, dark: bool) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    let v = dark as i32;
+    let _ = unsafe { DwmSetWindowAttribute(w.h(), DWMWA_USE_IMMERSIVE_DARK_MODE, &v as *const _ as *const _, 4) };
+}
+
 fn is_above(panel: Win, host: Win) -> bool {
     let mut w = host.h();
     for _ in 0..1000 {
@@ -297,6 +367,21 @@ impl Dock {
         self.mode.store(n, SeqCst);
     }
 
+    /// Окно двигает человек: отдельный режим или конфигуратора ещё нет.
+    pub fn loose(&self) -> bool {
+        self.mode() == DockMode::Free || self.host().is_none()
+    }
+
+    /// Поставить свободное окно. `width`: прошлая ширина, None при первом показе.
+    fn place_alone(&self, panel: Win, before: Option<i32>, width: i32) {
+        if before == Some(width) {
+            return;
+        }
+        let work = work_area(panel);
+        let r = if before.is_none() { centered(work, width, dpi(panel)) } else { widened(panel.rect(), work, width) };
+        let _ = unsafe { SetWindowPos(panel.h(), None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
+
     /// Вернуть конфигуратору размеры, которые были до стыковки.
     fn restore_host(&self) {
         if let Some((w, p)) = self.saved.lock().unwrap().take()
@@ -342,6 +427,8 @@ impl Dock {
         let mut last: Option<(RECT, RECT)> = None;
         let mut room_for: Option<(Win, i32, DockMode)> = None;
         let mut free_width = None;
+        let mut alone: Option<i32> = None;
+        let mut on_taskbar = None;
         let mut tick = 0u32;
         while !self.stop.load(SeqCst) {
             std::thread::sleep(Duration::from_millis(15));
@@ -358,7 +445,7 @@ impl Dock {
                 wanted
             } else if fg != last_fg && is_configurator(fg) {
                 Some(fg)
-            } else if host.is_none() && tick % 20 == 0 {
+            } else if host.is_none() && tick % 20 == 1 {
                 find_configurators().first().copied()
             } else {
                 None
@@ -377,9 +464,25 @@ impl Dock {
                 if self.host.swap(0, SeqCst) != 0 {
                     changed(None);
                 }
+                // Конфигуратор закрыли свёрнутым: панель была спрятана вместе с ним.
+                if !unsafe { IsWindowVisible(panel.h()) }.as_bool() {
+                    let _ = unsafe { ShowWindow(panel.h(), SW_SHOWNOACTIVATE) };
+                }
+                let minimized = unsafe { IsIconic(panel.h()) }.as_bool();
+                if tick > 1 && !minimized {
+                    let width = self.width.load(SeqCst).min(work_area(panel).right - work_area(panel).left);
+                    self.place_alone(panel, alone, width);
+                    alone = Some(width);
+                    free_width = Some(width);
+                }
+                if on_taskbar != Some(true) {
+                    taskbar(panel, true);
+                    on_taskbar = Some(true);
+                }
                 last_fg = fg;
                 continue;
             };
+            alone = Some(self.width.load(SeqCst));
             unsafe {
                 if IsIconic(h.h()).as_bool() {
                     if IsWindowVisible(panel.h()).as_bool() {
@@ -390,6 +493,18 @@ impl Dock {
                     continue;
                 }
                 let mode = self.mode();
+                if on_taskbar != Some(mode == DockMode::Free) {
+                    on_taskbar = Some(mode == DockMode::Free);
+                    taskbar(panel, mode == DockMode::Free);
+                }
+                // Свёрнутое свободное окно ждёт человека, прижатое возвращаем к конфигуратору.
+                if IsIconic(panel.h()).as_bool() {
+                    if mode == DockMode::Free {
+                        last_fg = fg;
+                        continue;
+                    }
+                    let _ = ShowWindow(panel.h(), SW_SHOWNOACTIVATE);
+                }
                 let width = fit_width(work_area(h), self.width.load(SeqCst), mode);
                 let zoomed = IsZoomed(h.h()).as_bool();
                 let key = (h, width, mode);
@@ -419,11 +534,7 @@ impl Dock {
                             hold = SWP_NOMOVE | SWP_NOSIZE;
                             now
                         }
-                        Some(_) => {
-                            let work = work_area(panel);
-                            let left = now.left.min(work.right - width).max(work.left);
-                            RECT { left, right: left + width, ..now }
-                        }
+                        Some(_) => widened(now, work_area(panel), width),
                     };
                     free_width = Some(width);
                 } else {
@@ -493,6 +604,14 @@ mod tests {
         assert_eq!(fit_width(work, 1500, DockMode::Beside), 1280);
         assert_eq!(fit_width(work, 1500, DockMode::Free), 1500);
         assert_eq!(fit_width(r(0, 0, 800, 600), 440, DockMode::Beside), 300);
+    }
+    #[test]
+    fn stands_alone() {
+        let work = r(0, 0, 1920, 1040);
+        assert_eq!(centered(work, 1100, 1.0), r(410, 70, 1510, 970));
+        assert_eq!(centered(r(0, 0, 1024, 700), 1100, 1.0), r(0, 28, 1024, 672));
+        assert_eq!(widened(r(1480, 0, 1920, 1040), work, 1100), r(820, 0, 1920, 1040));
+        assert_eq!(widened(r(100, 50, 600, 900), work, 1100), r(100, 50, 1200, 900));
     }
     #[test]
     fn titles() {

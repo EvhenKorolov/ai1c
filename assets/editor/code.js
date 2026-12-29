@@ -24,7 +24,7 @@ function showTab(t) {
 const Code = (() => {
   let monaco, editor, differ, model, original, names = {}, waiting = null;
   let open = false, writable = true, title = '', base = '', hunks = [], busy = false, saving = false, linted = 0, timer, quiet = false, mode = 'edit';
-  let draft = false, put = null, lints = [], slips = [], perf = null, before = null, looked = 0, ptab = 'notes', asked = false, looking;
+  let draft = false, put = null, lints = [], slips = [], perf = null, before = null, looked = 0, ptab = 'notes', asked = false, looking, tall = false;
   const unfolded = new Set();
   let notes = [], shown = [], note = -1, state = 'wait', panel = localStorage.getItem('problems') !== 'no', levels = JSON.parse(localStorage.getItem('levels') || '[1,2]');
 
@@ -109,6 +109,25 @@ const Code = (() => {
     refresh();
   }
 
+  // ---------- где работает AI ----------
+  const badge = (id, label, cls = '') => {
+    const node = el('div.aibadge' + cls, { 'aria-hidden': 'true' }, icon('spark', 13), label && el('span', { text: label }));
+    let at = null;
+    const w = { getId: () => id, getDomNode: () => node, getPosition: () => at && { position: at, preference: [0] } };
+    return { move(line, col) { const was = at; at = { lineNumber: line, column: col }; was ? editor.layoutContentWidget(w) : editor.addContentWidget(w); }, hide() { if (at) editor.removeContentWidget(w); at = null; } , get on() { return Boolean(at); } };
+  };
+  let spot, marks, dot, think1, spotLine = 0;
+  function locate(from, to) {
+    if (!busy || !open || !editor) return;
+    const total = model.getLineCount(), a = Math.min(from + 1, total), b = Math.min(Math.max(to, from + 1), total);
+    marks ||= editor.createDecorationsCollection();
+    marks.set([{ range: new monaco.Range(a, 1, b, 1), options: { isWholeLine: true, className: 'ailine', overviewRuler: { color: '#ffbe1a', position: 4 } } }, { range: new monaco.Range(a, 1, a, 1), options: { linesDecorationsClassName: 'aimark' } }]);
+    (spot ||= badge('ai1c.spot', 'AI правит')).move(a, model.getLineMaxColumn(a));
+    if (a !== spotLine) editor.revealLineInCenterIfOutsideViewport(a);
+    spotLine = a;
+  }
+  function unplace() { marks?.clear(); spot?.hide(); spotLine = 0; }
+
   // ---------- вид ----------
   function setMode(m) {
     if (m === mode) return;
@@ -169,8 +188,9 @@ const Code = (() => {
     const what = n || mode === 'diff' ? 'правка' : 'замечание';
     const t = (i, label, f, off) => el('button.tool', { title: label, 'aria-label': label, disabled: off, onclick: f }, icon(i, 17));
     const none = !n && mode !== 'diff' && !shown.length;
-    $('codetools').replaceChildren(t('prev', `Назад: ${what}`, () => step(-1), none), t('down', `Дальше: ${what}`, () => step(1), none), el('i.sep'),
-      t('shield', 'Исправить замечания', () => job('fix'), locked() || n > 0 || !notes.length || state === 'none'), t('format', 'Форматировать код', () => job('format'), locked() || n > 0 || state === 'none'), ghostButton(), t('dots', 'Другие действия', more), el('i.sep'),
+    const runs = Runner.busy();
+    $('codetools').replaceChildren(el('button.tool.run' + (runs ? '.on' : ''), { title: runs ? 'Не ждать окончания' : 'Выполнить в базе 1С, Ctrl+Enter', 'aria-label': runs ? 'Не ждать окончания' : 'Выполнить код', disabled: !text().trim() || n > 0 || busy, onclick: e => Runner.start(e.currentTarget) }, icon(runs ? 'stop' : 'play', 17)), el('i.sep'), t('prev', `Назад: ${what}`, () => step(-1), none), t('down', `Дальше: ${what}`, () => step(1), none), el('i.sep'),
+      t('shield', 'Исправить замечания', () => job('fix'), locked() || n > 0 || !notes.length || state === 'none'), t('format', 'Форматировать код', () => job('format'), locked() || n > 0 || state === 'none'), ghostButton(), t('graph', 'Схема: кто кого вызывает', () => toggle('map')), t('dots', 'Другие действия', more), el('i.sep'),
       t('close', draft ? 'Закрыть. Черновик сохранится' : 'Закрыть код', close, busy || saving));
     const s = $('save');
     s.replaceChildren(icon(writable ? 'insert' : 'copy', 16), saving ? 'Записываю' : draft ? 'В модуль' : writable ? 'Вставить в модуль' : 'Копировать код');
@@ -209,6 +229,7 @@ const Code = (() => {
     openMenu(e.currentTarget, [
       ['chat', 'Список методов', 'Ctrl+Alt+P', () => run('editor.action.quickOutline')], ['data', 'Запрос под курсором', 'Открыть на вкладке «Запрос»', () => Query.fromCode()], ['help', 'Справка по слову', 'Ctrl+F1', () => Syntax.word(word())],
       free && ['doc', 'Добавить описания', 'Комментарии к процедурам и функциям', () => job('describe')], free && ['bolt', 'Ускорить весь код', 'AI перепишет медленные места', () => faster(null)], ['spark', 'Дополнить код', 'Alt+\\', () => run('editor.action.inlineSuggest.trigger')],
+      ['folder', 'Открыть файл', 'Код .bsl попадёт к каретке', () => call('load').then(t => { if (t !== null) add(t); }).catch(e => say(e.message, true))], ['save', 'Сохранить в файл', '', () => call('save', { text: text(), name: 'Код.bsl' }).then(n => { if (n) say('Сохранено: ' + n); }).catch(e => say(e.message, true))],
       !draft && ['plus', 'Новый код', 'Чистый лист, модуль закроется', () => send({ type: 'draft' })], draft && ctx && ['close', 'Сбросить контекст', ctx, () => { localStorage.removeItem('draftctx'); check(); refresh(); }],
       draft && free && ['trash', 'Очистить черновик', 'Вернуть можно через Ctrl+Z', () => { editor.pushUndoStop(); editor.executeEdits('ai1c', [{ range: model.getFullModelRange(), text: '' }]); editor.pushUndoStop(); }]].filter(Boolean));
   }
@@ -232,16 +253,23 @@ const Code = (() => {
 
   // ---------- замечания ----------
   const LEVEL = l => l < 3 ? l : 3;
+  function fault(e) {
+    monaco.editor.setModelMarkers(model, 'run', e ? [{ severity: monaco.MarkerSeverity.Error, message: e.text, source: 'запуск', startLineNumber: Math.min(e.line + 1, model.getLineCount()), endLineNumber: Math.min(e.line + 1, model.getLineCount()), startColumn: (e.col || 0) + 1, endColumn: 1000 }] : []);
+    if (e) editor.revealLineInCenterIfOutsideViewport(Math.min(e.line + 1, model.getLineCount()));
+  }
   function problems() {
     $('problems').hidden = !panel || !asked && !notes.length && !perf?.list.length || mode === 'diff';
+    $('problems').classList.toggle('tall', (ptab === 'run' || ptab === 'map') && tall);
+    $('problems').classList.toggle('runs', ptab === 'run' || ptab === 'map');
     if ($('problems').hidden) return;
     // Пока вкладку не выбрали сами, показываем ту, где что-то есть.
     if (!asked) ptab = !notes.length && perf?.list.length ? 'speed' : 'notes';
     const f = (l, i, t) => el('button.lv' + l, { 'aria-pressed': String(levels.includes(l)), title: t, onclick: () => { levels = levels.includes(l) ? levels.filter(x => x !== l) : [...levels, l]; localStorage.setItem('levels', JSON.stringify(levels)); filter(); refresh(); } }, icon(i, 14), `${t}: ${count(l)}`);
     const t = (id, name) => el('button', { role: 'tab', 'aria-selected': String(ptab === id), text: name, onclick: () => { ptab = id; asked = true; refresh(); } });
-    $('problems').querySelector('.head').replaceChildren(el('div.seg', { role: 'tablist' }, t('notes', `Замечания ${notes.length || ''}`), t('speed', `Скорость ${perf?.list.length || ''}`)),
-      ...(ptab === 'notes' ? [f(1, 'error', 'Ошибки'), f(2, 'warn', 'Предупреждения'), f(3, 'info', 'Советы')] : [el('small', { text: 'Оценка по коду, без замера времени' })]), el('span.grow'),
+    $('problems').querySelector('.head').replaceChildren(el('div.seg', { role: 'tablist' }, t('notes', `Замечания ${notes.length || ''}`), t('speed', `Скорость ${perf?.list.length || ''}`), t('run', 'Запуск'), t('map', 'Схема')),
+      ...(ptab === 'map' ? Scheme.head(refresh) : ptab === 'run' ? Runner.head() : ptab === 'notes' ? [f(1, 'error', 'Ошибки'), f(2, 'warn', 'Предупреждения'), f(3, 'info', 'Советы')] : [el('small', { text: 'Оценка по коду, без замера времени' })]), el('span.grow'),
       ptab === 'speed' && perf?.list.length > 0 && el('button.small.primary', { disabled: locked() || hunks.length > 0 || S.running, onclick: () => faster(null) }, icon('bolt', 14), 'Ускорить с AI') || '',
+      (ptab === 'run' || ptab === 'map') && el('button.tool', { title: tall ? 'Уменьшить' : 'Увеличить', 'aria-label': tall ? 'Уменьшить' : 'Увеличить', onclick: () => { tall = !tall; unlift(); refresh(); } }, icon(tall ? 'down' : 'up', 16)) || '',
       el('button.tool', { title: 'Скрыть список', 'aria-label': 'Скрыть список', onclick: () => toggle(ptab) }, icon('down', 16)));
     rows();
   }
@@ -258,11 +286,28 @@ const Code = (() => {
     });
   }
   function rows() {
-    if (ptab === 'speed') return $('problems').querySelector('.rows').replaceChildren(...slow());
+    if (ptab === 'run') return drawRun();
+    if (ptab === 'map') return drawMap();
+    if (ptab === 'speed') { $('problems').querySelector('.rows').dataset.of = 'speed'; return $('problems').querySelector('.rows').replaceChildren(...slow()); }
     const icons = ['', 'error', 'warn', 'info'];
+    $('problems').querySelector('.rows').dataset.of = 'notes';
     $('problems').querySelector('.rows').replaceChildren(...(shown.length ? shown.slice(0, 300).map((n, i) => el('button.row' + (i === note ? '.on' : ''), { role: 'listitem', onclick: () => { note = i; go(n.line, n.col); rows(); } },
       el('span.lv' + LEVEL(n.level), {}, icon(icons[LEVEL(n.level)], 15)), el('span.ln', { text: n.line }), el('span.what', { text: n.text, title: n.text }), el('small', { text: n.code }))) : [el('p', { text: 'Для выбранных видов замечаний нет.' })]));
     $('problems').querySelector('.row.on')?.scrollIntoView({ block: 'nearest' });
+  }
+  // Пока вводят параметры или листают таблицу, готовое не перерисовываем.
+  let drawn = '';
+  function drawRun(force) {
+    const box = $('problems').querySelector('.rows');
+    if (!force && drawn === 'run' && box.dataset.of === 'run') return;
+    drawn = 'run';
+    box.dataset.of = 'run';
+    box.replaceChildren(...Runner.body());
+  }
+  function drawMap() {
+    const box = $('problems').querySelector('.rows');
+    box.dataset.of = 'map';
+    Scheme.code(box, text(), editor.getPosition().lineNumber - 1, 'Схема кода', l => go(l + 1, 1), say);
   }
   function toggle(t) { panel = !(panel && ptab === t && !$('problems').hidden); asked = panel; ptab = t; localStorage.setItem('problems', panel ? 'yes' : 'no'); refresh(); }
   function merge() { const told = s => s.text.startsWith('Параметру') && lints.some(l => l.line === s.line && l.text.includes('не установлен')); notes = [...lints, ...slips.filter(s => !told(s))].sort((a, b) => a.line - b.line || a.col - b.col); filter(); }
@@ -319,10 +364,11 @@ const Code = (() => {
       editor = m.editor.create($('editor'), { ...options(), model, detectIndentation: false });
       editor.onDidChangeModelContent(() => { if (!quiet) { check(); refresh(); drawContext(); } });
       let sel;
-      editor.onDidChangeCursorSelection(() => { clearTimeout(sel); sel = setTimeout(drawContext, 120); });
+      editor.onDidChangeCursorSelection(() => { clearTimeout(sel); sel = setTimeout(() => { drawContext(); if (ptab === 'map' && !$('problems').hidden) drawMap(); }, 120); });
       editor.addAction({ id: 'ai1c.ask', label: 'Изменить с помощником', keybindings: [m.KeyMod.CtrlCmd | m.KeyCode.KeyI], contextMenuGroupId: '1_ai', contextMenuOrder: 1, run: () => (S.view === 'code' ? $('ask') : $('input')).focus() });
       S.actions.forEach(([name], i) => editor.addAction({ id: 'ai1c.' + i, label: name, contextMenuGroupId: '1_ai', contextMenuOrder: 2 + i, run: () => act(i) }));
       const K = m.KeyMod, C = m.KeyCode;
+      editor.addAction({ id: 'ai1c.run', label: 'Выполнить в базе 1С', keybindings: [K.CtrlCmd | C.Enter], contextMenuGroupId: 'navigation', run: () => { if (!busy && !hunks.length) Runner.start($('codetools').firstChild); } });
       editor.addAction({ id: 'ai1c.methods', label: 'Список методов', keybindings: [K.CtrlCmd | K.Alt | C.KeyP], run: () => run('editor.action.quickOutline') });
       editor.addAction({ id: 'ai1c.syntax', label: 'Справка по слову', keybindings: [K.CtrlCmd | C.F1], contextMenuGroupId: 'navigation', run: () => Syntax.word(word()) });
       editor.addAction({ id: 'ai1c.query', label: 'Открыть запрос в редакторе запросов', contextMenuGroupId: 'navigation', run: () => Query.fromCode() });
@@ -372,8 +418,11 @@ const Code = (() => {
   const place = $('empty');
   place.append(el('div.ghost', { 'aria-hidden': 'true' }, ...[62, 84, 46, 71, 58, 33].map((w, i) => el('i', { style: `width:${w}%;margin-left:${[0, 6, 12, 12, 6, 0][i]}%` }))),
     el('h2', { text: 'Редактор кода' }), el('p', { text: 'Пишите новый код с подсказками и AI или откройте код из конфигуратора' }),
-    el('div.row', {}, el('button.primary', { onclick: () => send({ type: 'draft' }) }, icon('plus', 16), 'Новый код')), el('div.row', {}, el('button', { onclick: () => take('module') }, icon('get', 16), 'Модуль целиком'), el('button', { onclick: () => take('auto') }, icon('code', 16), 'Метод под кареткой')),
+    el('div.row', {}, el('button.primary', { onclick: () => send({ type: 'draft' }) }, icon('plus', 16), 'Новый код')),
+    el('div.row', { id: 'start2', hidden: true }, el('button', { id: 'launch2', onclick: () => start1c($('launch2')) }, icon('play', 16), 'Запустить конфигуратор 1С')),
+    el('div.row', { id: 'take2' }, el('button', { onclick: () => take('module') }, icon('get', 16), 'Модуль целиком'), el('button', { onclick: () => take('auto') }, icon('code', 16), 'Метод под кареткой')),
     el('small', { text: 'В самом конфигураторе: Ctrl и правая кнопка мыши' }));
+  const unlift = lift($('problems'), 'lift-code');
   $('counts').onclick = () => toggle('notes');
   $('speed').onclick = () => toggle('speed');
   $('reset').onclick = () => { setText(base); check(); refresh(); };
@@ -395,6 +444,17 @@ const Code = (() => {
   });
 
   return {
+    fault, goto: (l, c) => go(l, c),
+    // Показать вкладку панели и перерисовать её.
+    panel(t) { if (!open) return; panel = asked = true; ptab = t; drawn = ''; refresh(); },
+    rerun() { if (ptab === 'run') drawn = ''; refresh(); },
+    // Код для запуска: выделение целыми строками или всё.
+    piece1() {
+      const s = editor.getSelection(), part = !s.isEmpty() && s.endLineNumber > s.startLineNumber;
+      if (!part) return { text: text(), from: 0, at: editor.getPosition().lineNumber - 1 };
+      const to = s.endColumn === 1 ? s.endLineNumber - 1 : s.endLineNumber;
+      return { text: model.getValueInRange(new monaco.Range(s.startLineNumber, 1, to, model.getLineMaxColumn(to)), 1), from: s.startLineNumber - 1, at: 0 };
+    },
     theme, refresh, say, ghost, options, title: () => title, context: () => draft ? localStorage.getItem('draftctx') || '' : title, costs: () => open && perf ? perf.methods : [], repaint: () => { if (open && editor) { check(); refresh(); } },
     // Вызвать, когда Monaco загрузится.
     ready(f) { if (monaco) f(monaco); else { ready.push(f); load(); } },
@@ -435,8 +495,17 @@ const Code = (() => {
       refresh();
     },
     lock() { busy = true; before = perf?.score ?? null; editor?.updateOptions({ readOnly: true }); refresh(); },
+    place: m => locate(m.from, m.to),
+    // Маленький значок у каретки, пока готовится подсказка. Возвращает, как его убрать.
+    think(pos) {
+      dot ||= badge('ai1c.dot', '', '.tiny');
+      dot.move(pos.lineNumber, pos.column);
+      const mine = think1 = {};
+      return () => { if (think1 === mine) dot.hide(); };
+    },
     answer(m) {
       busy = false;
+      unplace();
       editor?.updateOptions({ readOnly: !writable });
       if (m.hunks.length && open) propose(m.hunks);
       say('');

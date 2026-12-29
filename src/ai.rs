@@ -17,6 +17,8 @@ pub enum Progress {
     Tool(String),
     /// Что происходит, пока текста ещё нет.
     Status(String),
+    /// Строки редактора [от, до), над которыми идёт работа.
+    Place(usize, usize),
     /// Заменить код в последнем ответе: было, стало.
     Replace(String, String),
     /// Итог проверки: всё ли хорошо и что найдено.
@@ -189,18 +191,18 @@ pub async fn chat(
 }
 
 /// Отдельное поручение без истории и инструментов. Формат ответа описываем словами, разбор проверяет вызывающий.
-pub async fn once(client: Client, model: String, q: crate::make::Query, on: impl Fn(usize)) -> Result<String, String> {
+pub async fn once(client: Client, model: String, q: crate::make::Query, on: impl Fn(&str)) -> Result<String, String> {
     let mut system = q.system;
     if let Some(s) = q.schema {
         system.push_str(&format!("\n\nОтветь только одним объектом JSON по этой схеме, без пояснений и ограждения:\n{s}"));
     }
     let params = base(&model, vec![BetaMessageParam::user(q.prompt)], 32000, BetaEffortLevel::Medium).system(system);
     let mut stream = client.beta().messages().create_stream(params).accumulate().await.map_err(explain)?;
-    let mut n = 0;
+    let mut said = String::new();
     while let Some(event) = stream.try_next().await.map_err(|e| format!("Ответ прервался: {e}"))? {
         if let Some(t) = event.text_delta() {
-            n += t.chars().count();
-            on(n);
+            said.push_str(t);
+            on(&said);
         }
     }
     let reply = stream.final_message().await.map_err(|e| format!("Ответ прервался: {e}"))?;

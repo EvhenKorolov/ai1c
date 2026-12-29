@@ -47,6 +47,12 @@ struct Release {
 
 /// Обновлять можно только то, что поставил установщик.
 pub fn installed() -> bool {
+    static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CAN.get_or_init(|| home().join("unins000.exe").is_file() && crate::engine::writable(&home()))
+}
+
+/// Установлен для всех пользователей: обновить может только администратор.
+pub fn shared() -> bool {
     home().join("unins000.exe").is_file()
 }
 

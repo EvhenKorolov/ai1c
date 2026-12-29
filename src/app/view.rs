@@ -86,24 +86,35 @@ impl App {
     pub(super) fn lay_out(&self) {
         let c = self.sh.cfg.lock().unwrap().clone();
         let dock = &self.sh.dock;
+        let k = self.sh.ctx.pixels_per_point();
+        let wide = self.page.is_some() && c.view != View::Chat;
+        // Ширина хранится в точках экрана: на крупном масштабе прежней может не хватать.
+        let least = |v: f32| (v * k) as i32;
         let width = if self.compact {
-            (RAIL * self.sh.ctx.pixels_per_point()) as i32
-        } else if self.page.is_some() && c.view != View::Chat {
-            c.wide_width
+            least(RAIL)
+        } else if self.host_title.is_none() && c.dock != DockMode::Free {
+            self.solo[wide as usize].unwrap_or(if wide { c.wide_width.max(least(1100.0)) } else { c.panel_width.max(least(560.0)) })
+        } else if wide {
+            c.wide_width.max(least(700.0))
         } else {
-            c.panel_width
+            c.panel_width.max(least(360.0))
         };
         dock.width.store(width, SeqCst);
         dock.set_mode(c.dock);
-        win::round_corners(dock.panel(), c.dock == DockMode::Free);
+        win::round_corners(dock.panel(), c.dock == DockMode::Free || self.host_title.is_none());
     }
 
     /// Запомнить ширину, которую выбрали мышью.
-    pub(super) fn keep_width(&self) {
+    pub(super) fn keep_width(&mut self) {
         if self.compact {
             return;
         }
         let (wide, w) = (self.wide(), self.sh.dock.width.load(SeqCst));
+        // Размер без конфигуратора живёт до закрытия и ширину панели не меняет.
+        if self.host_title.is_none() && self.sh.dock.mode() != DockMode::Free {
+            self.solo[wide as usize] = Some(w);
+            return;
+        }
         let mut c = self.sh.cfg.lock().unwrap();
         if wide { c.wide_width = w.clamp(640, 3000) } else { c.panel_width = w.clamp(340, 1200) }
         let _ = c.save();
@@ -144,7 +155,7 @@ impl App {
 
     /// Поставить страницу в окно.
     pub(super) fn place_page(&mut self, r: egui::Rect, ctx: &egui::Context) {
-        let free = self.sh.dock.mode() == DockMode::Free;
+        let free = self.sh.dock.loose();
         let e = if self.compact { 1.0 } else { EDGE };
         let r = if free && !self.compact { r.shrink(e) } else { egui::Rect::from_min_max(egui::pos2(r.min.x + e, r.min.y), r.max) };
         let k = ctx.pixels_per_point();
@@ -226,13 +237,15 @@ impl App {
         json!({
             "type": "state",
             "dark": ctx.global_style().visuals.dark_mode,
-            "view": c.view, "compact": self.compact, "free": c.dock == DockMode::Free,
+            "view": c.view, "compact": self.compact, "free": c.dock == DockMode::Free, "loose": c.dock == DockMode::Free || self.host_title.is_none(), "launch": c.launch,
             "bsl": bsl, "local": local, "model": look::model_name(id), "modelId": id,
             "models": if local { self.models.iter().map(|m| json!([m, look::model_name(m)])).collect::<Vec<_>>() } else { vec![] },
             "host": self.host_title.as_deref().map(short), "hostId": self.sh.dock.host().map(|h| h.0), "platform": self.version,
             "hosts": self.hosts.iter().map(|h| json!([h.0, short(&h.title())])).collect::<Vec<_>>(),
             "running": self.running.is_some(), "status": self.status, "applying": self.applying, "loading": self.loading,
             "notice": self.notice, "update": if let State::Ready(s) = &self.update { Some(&s.version) } else { None },
+            "offer": self.offer().map(|(id, text, yes)| json!({"id": id, "text": text, "yes": yes})),
+            "load": self.load.as_ref().map(|(m, _, s)| json!({"name": m.name, "text": crate::settings::step(s)})),
             "intent": intent, "version": env!("CARGO_PKG_VERSION"),
             "attached": self.attached.iter().map(|a| json!({"title": a.title, "lines": a.text.lines().count(), "chars": a.text.chars().count()})).collect::<Vec<_>>(),
             "actions": ACTIONS.iter().map(|a| json!([a.name, a.about])).collect::<Vec<_>>(),
@@ -288,7 +301,7 @@ impl App {
         self.answered = false;
         self.next_id += 1;
         self.tell(json!({"type": "lock"}));
-        Some((self.next_id, Asker { sh: self.sh.clone(), cfg, client, id: self.next_id, status: Default::default() }))
+        Some((self.next_id, Asker { sh: self.sh.clone(), cfg, client, id: self.next_id, status: Default::default(), code: Default::default() }))
     }
 
     pub(super) fn desk_title(&self) -> String {
@@ -305,6 +318,10 @@ impl App {
         let task = self.sh.rt.spawn(async move {
             let Code { text, from, to, .. } = code;
             let part = if whole { text.clone() } else { patch::lines_of(&text, from, to) };
+            if !whole {
+                asker.show(Progress::Place(from, to));
+            }
+            *asker.code.lock().unwrap() = (part.clone(), if whole { 0 } else { from });
             let r = asker.edit(&part, &request).await.map(|(new, note)| {
                 let new = if whole {
                     new
@@ -559,8 +576,26 @@ impl App {
                 }
             }
             From::Update if self.running.is_none() => self.install_update(&ctx),
+            From::Offer { id, yes } => {
+                let best = self.machine.as_ref().map(|m| m.best().0);
+                {
+                    let mut c = self.sh.cfg.lock().unwrap();
+                    match id.as_str() {
+                        "auto" => (c.auto_asked, c.auto) = (true, yes),
+                        _ if !yes => c.skipped = best.map_or(String::new(), |b| b.file.into()),
+                        _ => {}
+                    }
+                    let _ = c.save();
+                }
+                match (id.as_str(), yes, best) {
+                    ("auto", true, _) => self.notice = crate::start::set_auto(true).err(),
+                    ("model", true, Some(b)) => self.download(b, true),
+                    _ => {}
+                }
+            }
             From::Hide => self.notice = None,
-            From::Drag if self.sh.dock.mode() == DockMode::Free => win::follow_mouse(self.sh.dock.panel(), [false; 4], |_| ()),
+            From::Minimize => win::minimize(self.sh.dock.panel()),
+            From::Drag if self.sh.dock.loose() => win::follow_mouse(self.sh.dock.panel(), [false; 4], |_| ()),
             From::Bsl => {
                 if self.sh.checker.state() == bsl::State::Off {
                     sh.wake_checker();

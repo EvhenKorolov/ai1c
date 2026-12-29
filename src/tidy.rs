@@ -10,13 +10,13 @@ use serde_json::{Value, json};
 /// Столько методов правит модель за один раз: дальше ждать слишком долго.
 const FIX_METHODS: usize = 12;
 
-struct Param {
-    name: String,
+pub struct Param {
+    pub name: String,
     /// Значение по умолчанию: параметр необязательный.
-    optional: bool,
+    pub optional: bool,
 }
 
-fn params(head: &str) -> Vec<Param> {
+pub fn params(head: &str) -> Vec<Param> {
     let Some(open) = head.find('(') else { return vec![] };
     let (mut depth, mut quoted, mut part, mut out) = (0, false, String::new(), vec![]);
     for c in head[open..].chars() {
@@ -122,6 +122,7 @@ where
     let mut bare = 0;
     for (i, m) in todo.iter().enumerate() {
         progress(Progress::Status(format!("Описание {} из {}: {}", i + 1, todo.len(), m.name)));
+        progress(Progress::Place(m.from, m.to));
         let code: String = patch::lines_of(text, m.from, m.to).chars().take(limit).collect();
         let q = Query {
             system: "Ты описываешь процедуры и функции 1С:Предприятие 8.3 по-русски. Назначение: одно короткое предложение о том, что метод делает, с глагола в третьем лице, без слов «процедура» и «функция». \
@@ -178,6 +179,10 @@ where
             continue;
         }
         progress(Progress::Status(format!("Метод {} из {}: {name}, замечаний: {}", i + 1, names.len().min(FIX_METHODS), mine.len())));
+        // В редакторе пока прежний текст, поэтому место ищем в нём.
+        if let Some(m) = patch::methods(text).into_iter().find(|m| m.name == *name) {
+            progress(Progress::Place(m.from, m.to));
+        }
         let part = patch::lines_of(&now, m.from, m.to);
         let list: String = mine.iter().take(8).map(|n| format!("- строка «{}»: {}\n", now.lines().nth(n.line - 1).unwrap_or("").trim(), n.text)).collect();
         let request = format!("исправь замечания проверки, поведение не меняй:\n{list}");

@@ -951,6 +951,7 @@ impl<'a> Scope<'a> {
         if let Some(index) = self.root.and_then(crate::project::ready) {
             items.extend(index.objects.iter().filter(|o| o.kind == "ОбщийМодуль").map(|o| json!({"label": o.name, "kind": "module", "type": "Общий модуль", "about": o.title})));
         }
+        once(&mut items);
         json!({"items": items})
     }
 
@@ -964,8 +965,7 @@ impl<'a> Scope<'a> {
             }
         }
         // Один и тот же метод у нескольких возможных типов показываем один раз.
-        let mut seen = std::collections::HashSet::new();
-        items.retain(|v| seen.insert(v["label"].as_str().unwrap_or("").to_lowercase()));
+        once(items);
     }
 
     /// Подсказки в тексте запроса. `before`: текст до курсора.
@@ -1215,6 +1215,12 @@ impl<'a> Scope<'a> {
     fn common(&self, low: &str) -> bool {
         self.root.and_then(crate::project::ready).is_some_and(|i| i.objects.iter().any(|o| o.kind == "ОбщийРеквизит" && o.name.to_lowercase() == low))
     }
+}
+
+/// Оставить первую подсказку с каждым именем.
+fn once(items: &mut Vec<Value>) {
+    let mut seen = std::collections::HashSet::new();
+    items.retain(|v| seen.insert(v["label"].as_str().unwrap_or("").to_lowercase()));
 }
 
 fn member_item(m: &Member, owner: &str) -> Value {

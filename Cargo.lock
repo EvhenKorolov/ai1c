@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "ai1c"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anthropic",
  "arboard",
@@ -1171,6 +1171,7 @@ dependencies = [
  "egui-winit",
  "egui_glow",
  "egui_system_font_provider",
+ "glow",
  "glutin",
  "glutin-winit",
  "image",

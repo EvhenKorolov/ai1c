@@ -84,13 +84,79 @@ impl Shared {
                     reply(r.map(|_| if there.get() { json!("Этот код уже стоит в конце модуля") } else { Value::Null }));
                 });
             }
+            "bases" => drop(self.rt.spawn_blocking(move || reply(Ok(crate::start::list())))),
+            "con.open" => {
+                let base = text("name");
+                self.rt.spawn_blocking(move || {
+                    let exe = crate::onec::platform(me.dock.host().and_then(win::exe)).ok_or("Платформа 1С не найдена".to_owned());
+                    reply(exe.and_then(|e| me.console.open(&e, &base)).map(|_| Value::Null));
+                });
+            }
+            "con.state" => {
+                let v = self.console.state();
+                // База открылась поверх панели и кода. Она нужна открытой, но не на виду.
+                if v["fresh"] == true {
+                    let front = win::foreground();
+                    let ours = win::exe(front).and_then(|p| Some(p.file_stem()?.to_string_lossy().to_lowercase())).is_some_and(|n| n.starts_with("1cv8"));
+                    if ours && Some(front) != self.dock.host() {
+                        win::minimize(front);
+                        win::bring(self.dock.panel());
+                    }
+                }
+                reply(Ok(v));
+            }
+            "con.close" => {
+                self.console.close();
+                reply(Ok(Value::Null));
+            }
+            "con.stop" => {
+                self.console.stop_waiting();
+                reply(Ok(Value::Null));
+            }
+            "con.plan" => reply(crate::console::describe(&text("text"), arg["line"].as_u64().unwrap_or(0) as usize)),
+            "con.code" | "con.query" | "con.types" | "con.find" => {
+                let limit = arg["limit"].as_u64().unwrap_or(1000).clamp(1, 100_000);
+                self.rt.spawn(async move {
+                    let t = arg["text"].as_str().unwrap_or("").to_owned();
+                    reply(match what.as_str() {
+                        "con.query" => me.console.query(&t, arg["params"].clone(), limit).await,
+                        "con.code" => {
+                            let args = arg["args"].as_array().into_iter().flatten().map(|a| a.as_str().unwrap_or("").to_owned()).collect();
+                            // Без явного выключения изменения всегда откатываются.
+                            let run = crate::console::Run { text: t, at: arg["line"].as_u64().unwrap_or(0) as usize, args, rollback: arg["rollback"].as_bool().unwrap_or(true), limit };
+                            me.console.code(crate::onec::platform(me.dock.host().and_then(win::exe)), run).await
+                        }
+                        w => me.console.run(&json!({"what": &w[4..], "text": t, "name": arg["name"]}), None).await,
+                    });
+                });
+            }
+            "save" => {
+                let (t, name) = (text("text"), text("name"));
+                drop(std::thread::spawn(move || {
+                    let ext = name.rsplit('.').next().unwrap_or("txt").to_owned();
+                    let to = rfd::FileDialog::new().set_title("Сохранить").set_file_name(&name).add_filter(ext.to_uppercase(), &[ext.as_str()]).save_file();
+                    reply(match to {
+                        Some(p) => std::fs::write(&p, t).map(|_| json!(p.file_name().map(|n| n.to_string_lossy()))).map_err(|e| format!("Файл не записан: {e}")),
+                        None => Ok(Value::Null),
+                    });
+                }));
+            }
+            "load" => drop(std::thread::spawn(move || {
+                let p = rfd::FileDialog::new().set_title("Открыть код или запрос").add_filter("Код и запросы", &["bsl", "os", "txt", "sdbl", "sql"]).pick_file();
+                reply(match p {
+                    Some(p) => std::fs::read(&p).map(|b| json!(crate::onec::decode(&b).replace('\r', ""))).map_err(|e| format!("Файл не прочитан: {e}")),
+                    None => Ok(Value::Null),
+                });
+            })),
+            "launch" => reply(if text("name").is_empty() { crate::start::launcher() } else { crate::start::launch("DESIGNER", &text("name"), "") }.map(|_| Value::Null)),
+            "folder" => drop(std::thread::spawn(move || reply(Ok(rfd::FileDialog::new().set_title("Папка файловой базы 1С").pick_folder().map_or(Value::Null, |p| json!(p)))))),
             "console" => {
                 let q = text("text");
                 self.rt.spawn_blocking(move || {
                     let run = || {
                         let exe = crate::onec::platform(me.dock.host().and_then(win::exe)).ok_or("Платформа 1С не найдена")?;
                         let (spec, code) = tools::console(&q);
-                        let dir = win::documents().join("AI-помощник 1С");
+                        let dir = win::documents().join(TITLE);
                         let out = (1..).map(|i| dir.join(if i == 1 { "ПроверкаЗапроса.epf".to_owned() } else { format!("ПроверкаЗапроса{i}.epf") })).find(|p| !p.exists()).unwrap();
                         crate::onec::build(&exe, &update::local().join("build"), &spec, &code, &out)?;
                         win::reveal(&out);
@@ -151,6 +217,7 @@ impl App {
         let Some((id, asker)) = self.begin(request.clone(), DRAFT.into()) else { return };
         let (sh, version) = (self.sh.clone(), self.version.clone());
         let task = self.sh.rt.spawn(async move {
+            asker.show(Progress::Place(code.at, code.at + 1));
             let r = asker.write(&request, &code, version).await.map(|(new, note)| (code.text.clone(), insert_after(&code.text, code.at, &new), note));
             sh.send(Ev::Desk(id, r));
         });
@@ -404,7 +471,7 @@ mod tests {
         let (tx, _rx) = channel();
         let (pop, _cmds) = channel();
         let sh = Arc::new(Shared::new(Default::default(), tx, Default::default(), cfg.clone(), pop));
-        let a = Asker { sh: sh.clone(), cfg, client: None, id: 1, status: Default::default() };
+        let a = Asker { sh: sh.clone(), cfg, client: None, id: 1, status: Default::default(), code: Default::default() };
         let job = std::env::var("AI1C_JOB").unwrap_or_default();
         let t = std::time::Instant::now();
         sh.rt.block_on(async {

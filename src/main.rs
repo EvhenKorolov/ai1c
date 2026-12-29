@@ -3,10 +3,13 @@ mod ai;
 mod app;
 mod bsl;
 mod config;
+mod console;
 mod edit;
 mod editor;
 mod engine;
+mod fetch;
 mod help;
+mod hw;
 mod lint;
 mod local;
 mod look;
@@ -28,6 +31,7 @@ mod samples;
 mod settings;
 mod skd;
 mod spec;
+mod start;
 mod tidy;
 mod tools;
 mod translate;
@@ -54,6 +58,9 @@ fn probe(args: &[String]) -> Result<String, String> {
     })
 }
 
+/// Переменная среды второй попытки запуска.
+const OLD_GRAPHICS: &str = "AI1C_OLD_GRAPHICS";
+
 fn main() -> eframe::Result {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(i) = args.iter().position(|a| a == "--pid") {
@@ -74,6 +81,27 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    if let [a, out, dir] = args.as_slice()
+        && a == "--assess"
+    {
+        let ok = hw::assess_to(out, dir).is_ok();
+        std::process::exit(!ok as i32);
+    }
+    if args.first().is_some_and(|a| a == "--watch") {
+        start::watch();
+        return Ok(());
+    }
+    // Вторая копия панели только показывает первую. Проверочные запуски с --pid живут отдельно.
+    let _lock = if win::ONLY_PID.get().is_none() {
+        let Some(l) = start::panel() else { return Ok(()) };
+        Some(l)
+    } else {
+        None
+    };
+    // Место уточнит поток стыковки, а размер сразу близок к нужному.
+    let (c, _) = config::Config::load();
+    let wide = c.view != config::View::Chat;
+    let old = std::env::var_os(OLD_GRAPHICS).is_some();
     let demo = args.iter().any(|a| a == "--demo");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -82,10 +110,11 @@ fn main() -> eframe::Result {
             .with_decorations(false)
             .with_taskbar(false)
             .with_resizable(false)
-            .with_inner_size([440.0, 700.0]),
+            .with_inner_size(if wide { [1100.0, 760.0] } else { [560.0, 760.0] }),
+        renderer: if old { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu },
         ..Default::default()
     };
-    eframe::run_native(app::TITLE, options, Box::new(move |cc| {
+    let r = eframe::run_native(app::TITLE, options, Box::new(move |cc| {
         #[allow(unused_mut)]
         let mut app = app::App::new(cc);
         #[cfg(debug_assertions)]
@@ -94,5 +123,15 @@ fn main() -> eframe::Result {
         }
         let _ = demo;
         Ok(Box::new(app))
-    }))
+    }));
+    // На сервере без видеокарты Direct3D может не запуститься: пробуем OpenGL в новой копии.
+    if let Err(e) = &r {
+        drop(_lock);
+        if !old && let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).args(std::env::args_os().skip(1)).env(OLD_GRAPHICS, "1").spawn();
+            return Ok(());
+        }
+        rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title(app::TITLE).set_description(format!("Окно помощника не открылось: система не дала нужную графику.\n\n{e}")).show();
+    }
+    r
 }

@@ -28,7 +28,7 @@ mod view;
 
 const STUDY: &str = "Разбери этот файл: что он делает, как устроен, какие в коде ошибки и риски, что стоит улучшить в первую очередь. Называй методы и строки.";
 
-pub const TITLE: &str = "AI-помощник 1С";
+pub const TITLE: &str = "ИИшница 1С";
 
 enum Ev {
     Host(Option<Win>),
@@ -59,6 +59,8 @@ enum Ev {
     Answered(u64, Memory),
     Done(u64, Result<Memory, String>),
     Made(u64, Result<Box<Made>, String>),
+    Machine(crate::hw::Machine),
+    Load(crate::fetch::Step),
     Update(State),
     Notice(String),
     FocusInput,
@@ -175,6 +177,7 @@ pub struct Shared {
     pub cfg: Mutex<Config>,
     pop: Sender<Cmd>,
     completion: Mutex<Option<AbortHandle>>,
+    pub console: crate::console::Console,
     /// Дополнение в редакторе панели.
     ghost: Mutex<Option<AbortHandle>>,
     engine: Engine,
@@ -193,6 +196,7 @@ impl Shared {
             cfg: Mutex::new(cfg),
             pop,
             completion: Mutex::new(None),
+            console: Default::default(),
             ghost: Mutex::new(None),
             engine: Engine::new(),
             checker: Checker::default(),
@@ -294,6 +298,12 @@ impl Shared {
     }
 
     /// Проверить обновления сейчас.
+    /// Оценить компьютер. Занимает доли секунды, но окно на это время не держим.
+    pub fn assess(self: &Arc<Self>) {
+        let me = self.clone();
+        self.rt.spawn_blocking(move || me.send(Ev::Machine(crate::hw::assess(&crate::fetch::folder()))));
+    }
+
     pub fn check_update(self: &Arc<Self>) {
         if self.updating.swap(true, SeqCst) {
             return;
@@ -416,6 +426,15 @@ pub struct App {
     host_title: Option<String>,
     version: Option<String>,
     dragging: bool,
+    /// Ширина без конфигуратора: чат и вид с кодом.
+    solo: [Option<i32>; 2],
+    /// Масштаб, для которого посчитано место окна.
+    scale: f32,
+    pub machine: Option<Arc<crate::hw::Machine>>,
+    pub assessing: bool,
+    /// Скачиваемая модель и куда она нужна: в чат или в дополнение.
+    pub load: Option<(&'static crate::hw::Model, bool, crate::fetch::Step)>,
+    load_task: Option<tokio::task::AbortHandle>,
     input_focused: bool,
     dock_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -478,6 +497,8 @@ pub struct Asker {
     client: Option<anthropic::Client>,
     id: u64,
     status: Arc<Mutex<String>>,
+    /// Код, который правит модель, и номер его первой строки в редакторе.
+    code: Arc<Mutex<(String, usize)>>,
 }
 
 impl Asker {
@@ -494,9 +515,18 @@ impl Asker {
 
     async fn ask(self, q: make::Query) -> Result<String, String> {
         let last = std::sync::atomic::AtomicUsize::new(0);
+        let place = Mutex::new(None);
         // Локальная модель пишет долго: по счётчику знаков видно, что она работает.
-        let on = |n: usize| {
+        let on = |said: &str| {
+            let n = said.chars().count();
             if n / 40 != last.swap(n / 40, SeqCst) {
+                let code = self.code.lock().unwrap();
+                if let Some((a, b)) = crate::patch::working(&code.0, said)
+                    && place.lock().unwrap().replace((a, b)) != Some((a, b))
+                {
+                    self.show(Progress::Place(a + code.1, b + code.1));
+                }
+                drop(code);
                 let s = self.status.lock().unwrap().clone();
                 self.show(Progress::Status(format!("{s}, знаков: {n}")));
             }
@@ -547,7 +577,10 @@ impl Asker {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         look::install(&cc.egui_ctx);
-        let (cfg, warn) = Config::load();
+        let (mut cfg, warn) = Config::load();
+        if crate::hw::settle(&mut cfg) {
+            let _ = cfg.save();
+        }
         look::set_theme(&cc.egui_ctx, cfg.theme);
         let backend = cfg.backend;
         let dock = Arc::new(Dock::default());
@@ -558,6 +591,10 @@ impl App {
         let sh = Arc::new(Shared::new(dock.clone(), tx, cc.egui_ctx.clone(), cfg, ptx));
         let ctx = cc.egui_ctx.clone();
         let _ = sh.checker.on_state.set(Box::new(move || ctx.request_repaint()));
+        // Проверочная копия с --pid автозапуск человека не трогает.
+        if win::ONLY_PID.get().is_none() {
+            crate::start::keep(sh.cfg.lock().unwrap().auto);
+        }
         let events = sh.clone();
         let dark = cc.egui_ctx.global_style().visuals.dark_mode;
         let page = window::Page::new(cc, cc.egui_ctx.clone(), dark, move |m| events.send(Ev::Page(m)));
@@ -576,6 +613,7 @@ impl App {
                 }
             });
         }
+        sh.assess();
         let s = sh.clone();
         let dock_thread = std::thread::spawn(move || {
             // Окно создаёт eframe, находим его по заголовку в своём процессе.
@@ -636,6 +674,12 @@ impl App {
             host_title: None,
             version: None,
             dragging: false,
+            solo: [None; 2],
+            scale: 0.0,
+            machine: None,
+            assessing: true,
+            load: None,
+            load_task: None,
             input_focused: false,
             dock_thread: Some(dock_thread),
         }
@@ -656,6 +700,7 @@ impl App {
                 Ev::Host(h) => {
                     self.host_title = h.map(|w| w.title());
                     self.version = h.and_then(win::platform_version);
+                    self.lay_out();
                     if h.is_some() {
                         if let Some(p) = self.page.as_ref().filter(|p| p.ready) {
                             self.sh.load_help(p.handle.clone());
@@ -796,6 +841,7 @@ impl App {
                     }
                     Progress::Status(t) => self.status = t,
                     Progress::Tool(t) => self.msgs.push(Msg::Tool(t)),
+                    Progress::Place(from, to) => self.tell(serde_json::json!({"type": "place", "from": from, "to": to})),
                     Progress::Check(ok, t) => self.msgs.push(Msg::Check(ok, t)),
                     Progress::Replace(old, new) => {
                         let last = self.msgs.iter_mut().rev().find_map(|m| if let Msg::Bot(b) = m { Some(b) } else { None });
@@ -835,6 +881,21 @@ impl App {
                 }
                 Ev::Progress(..) | Ev::Done(..) | Ev::Answered(..) | Ev::Made(..) | Ev::Edited(..) | Ev::Desk(..) | Ev::Query(..) => {}
                 Ev::FocusInput => self.focus = true,
+                Ev::Machine(m) => {
+                    self.machine = Some(Arc::new(m));
+                    self.assessing = false;
+                }
+                Ev::Load(step) => {
+                    let Some(l) = &mut self.load else { continue };
+                    l.2 = step;
+                    if l.2 == crate::fetch::Step::Done {
+                        let (m, chat, _) = self.load.take().unwrap();
+                        self.use_model(m.file, chat);
+                        self.sh.assess();
+                    } else if let crate::fetch::Step::Failed(e) = &l.2 {
+                        self.notice = Some(format!("{}: {e}", l.0.name));
+                    }
+                }
             }
         }
         any
@@ -984,7 +1045,7 @@ impl App {
             project: project_dir(&cfg),
             platform: crate::onec::platform(sh.dock.host().and_then(win::exe)),
             work: update::local().join("build"),
-            out: win::documents().join("AI-помощник 1С"),
+            out: win::documents().join(TITLE),
             style: cfg.style,
         };
         let task = self.sh.rt.spawn(async move {
@@ -993,7 +1054,7 @@ impl App {
                 let s = sh.clone();
                 sh.rt.spawn(async move { s.checker.warm().await });
             }
-            let asker = Asker { sh: sh.clone(), cfg: cfg.clone(), client, id, status: Default::default() };
+            let asker = Asker { sh: sh.clone(), cfg: cfg.clone(), client, id, status: Default::default(), code: Default::default() };
             let progress = |p: Progress| asker.progress(p);
             let ask = |q: make::Query| asker.clone().ask(q);
             let r = make::run(job, check.then_some(&sh.checker), progress, ask).await;
@@ -1037,7 +1098,7 @@ impl App {
         let id = self.next_id;
         let sh = self.sh.clone();
         let task = self.sh.rt.spawn(async move {
-            let asker = Asker { sh: sh.clone(), cfg: cfg.clone(), client, id, status: Default::default() };
+            let asker = Asker { sh: sh.clone(), cfg: cfg.clone(), client, id, status: Default::default(), code: Default::default() };
             let r = asker.edit(&code.text, &text).await;
             let mark = cfg.mark.then(|| (cfg.mark_template.clone(), Stamp::now()));
             sh.send(Ev::Edited(id, r.map(|(new, note)| Box::new((Review::new(code.title, code.text, &new, mark), note)))));
@@ -1101,6 +1162,61 @@ impl App {
         }
     }
 
+    /// Взять модель в работу.
+    pub fn use_model(&mut self, file: &str, chat: bool) {
+        self.models = engine::models();
+        let mut c = self.sh.cfg.lock().unwrap().clone();
+        *(if chat { &mut c.local_chat } else { &mut c.local_completion }) = file.to_owned();
+        let ctx = self.sh.ctx.clone();
+        self.apply(&ctx, c);
+        if !chat {
+            self.sh.warm_up();
+        }
+    }
+
+    pub fn download(&mut self, m: &'static crate::hw::Model, chat: bool) {
+        if self.models.iter().any(|x| x == m.file) {
+            return self.use_model(m.file, chat);
+        }
+        if matches!(&self.load, Some((.., s)) if !matches!(s, crate::fetch::Step::Failed(_))) {
+            return;
+        }
+        self.notice = None;
+        self.load = Some((m, chat, crate::fetch::Step::Loading(0, m.size)));
+        let sh = self.sh.clone();
+        self.load_task = Some(self.sh.rt.spawn(async move {
+            let last = crate::fetch::run(m, |s| sh.send(Ev::Load(s))).await;
+            sh.send(Ev::Load(last));
+        }).abort_handle());
+    }
+
+    /// Остановить загрузку. Скачанная часть остаётся, потом загрузка продолжится.
+    pub fn stop_download(&mut self) {
+        if let Some(t) = self.load_task.take() {
+            t.abort();
+        }
+        self.load = None;
+    }
+
+    /// Что предложить человеку: номер, текст, кнопка.
+    fn offer(&self) -> Option<(&'static str, String, &'static str)> {
+        let c = self.sh.cfg.lock().unwrap();
+        if let Some(m) = self.machine.as_ref().filter(|_| c.backend == Backend::Local && self.load.is_none() && !self.assessing) {
+            let best = m.best().0;
+            let rank = |f: &str| crate::hw::MODELS.iter().position(|x| x.file == f);
+            let missing = !self.models.iter().any(|x| *x == c.local_chat);
+            let weak = rank(&c.local_chat).is_some_and(|r| r < rank(best.file).unwrap_or(0));
+            let heavy = crate::hw::model(&c.local_chat).is_some_and(|x| m.fit(x) == crate::hw::Fit::No);
+            if c.local_chat != best.file && c.skipped != best.file && (missing || weak || heavy) {
+                let have = self.models.iter().any(|x| x == best.file);
+                let size = if have { String::new() } else { format!(", {}", crate::hw::size(best.size)) };
+                let why = if missing { "Модели для чата нет. Для этого компьютера подойдёт" } else if heavy { "Выбранной модели не хватит памяти. Подойдёт" } else { "Этот компьютер справится с моделью сильнее:" };
+                return Some(("model", format!("{why} {}{size}", best.name), if have { "Выбрать" } else { "Скачать" }));
+            }
+        }
+        (!c.auto_asked && win::ONLY_PID.get().is_none() && !crate::start::registered()).then(|| ("auto", "Открывать помощника вместе с конфигуратором 1С?".into(), "Включить"))
+    }
+
     pub fn pick_folder(&self) {
         let sh = self.sh.clone();
         std::thread::spawn(move || {
@@ -1154,7 +1270,7 @@ impl App {
                 }
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.label(RichText::new("AI-помощник").font(FontId::new(14.5, look::bold())));
+                    ui.label(RichText::new(TITLE).font(FontId::new(14.5, look::bold())));
                     let state = match (&self.host_title, &self.version) {
                         (Some(t), Some(v)) => format!("{v}  {}", t.trim_start_matches("Конфигуратор").trim_start_matches([' ', '-'])),
                         (Some(t), None) => t.clone(),
@@ -1749,7 +1865,7 @@ impl App {
         }
         let r = ui.max_rect();
         let e = view::EDGE;
-        let free = self.sh.dock.mode() == DockMode::Free;
+        let free = self.sh.dock.loose();
         ui.painter().rect_filled(egui::Rect::from_min_size(r.min, egui::vec2(1.0, r.height())), 0.0, look::pal(ui).line);
         let resp = ui.interact(r, ui.scope_id().with("edge"), egui::Sense::drag());
         let Some(p) = ui.input(|i| i.pointer.interact_pos()) else { return };
@@ -1788,6 +1904,10 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
         let changed = self.events();
+        if self.scale != ctx.pixels_per_point() {
+            self.scale = ctx.pixels_per_point();
+            self.lay_out();
+        }
         self.push(ctx, changed);
     }
 
@@ -1810,7 +1930,8 @@ impl eframe::App for App {
         self.settings_window(&ctx);
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.sh.console.close();
         if let State::Ready(s) = &self.update
             && self.sh.cfg.lock().unwrap().update
         {

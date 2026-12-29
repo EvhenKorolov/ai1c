@@ -44,8 +44,8 @@ fn looped(answer: &str) -> bool {
     (1..=12).any(|p| l.len() >= p * 3 && (p..p * 3).all(|i| l[i] == l[i - p]) && l[..p].iter().map(|x| x.chars().count()).sum::<usize>() > 12)
 }
 
-/// Отдельное поручение без истории. `on` получает число написанных знаков.
-pub async fn once(link: Link, q: crate::make::Query, on: impl Fn(usize)) -> Result<String, String> {
+/// Отдельное поручение без истории. `on` получает написанное к этому времени.
+pub async fn once(link: Link, q: crate::make::Query, on: impl Fn(&str)) -> Result<String, String> {
     let need = link.tokens(&q.system).await? + link.tokens(&q.prompt).await? + 100;
     let room = Role::Chat.ctx().saturating_sub(need);
     if room < 700 {
@@ -60,13 +60,12 @@ pub async fn once(link: Link, q: crate::make::Query, on: impl Fn(usize)) -> Resu
     if let Some(schema) = q.schema {
         body["response_format"] = json!({"type": "json_schema", "json_schema": {"name": "description", "strict": true, "schema": schema}});
     }
-    let (mut answer, mut finish, mut n) = (String::new(), String::new(), 0);
+    let (mut answer, mut finish) = (String::new(), String::new());
     link.stream("/v1/chat/completions", &body, |v| {
         let c = &v["choices"][0];
         if let Some(t) = c["delta"]["content"].as_str() {
             answer.push_str(t);
-            n += t.chars().count();
-            on(n);
+            on(&answer);
             // Первый блок кода закрыт или пошли повторы: дальше ждать нечего.
             if t.contains(['\n', '`']) && (q.one_block && closed(&answer) || looped(&answer)) {
                 finish = "stop".into();

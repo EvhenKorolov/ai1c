@@ -495,6 +495,11 @@ pub fn dump(exe: &Path, work: &Path, file: &Path, to: &Path) -> Result<(), Strin
 
 /// Собрать .epf или .erf. В своей базе на время появляются заглушки нужных справочников и документов.
 pub fn build(exe: &Path, work: &Path, spec: &Spec, code: &Code, out: &Path) -> Result<(), String> {
+    assemble(exe, work, &spec.name, &spec.refs(), out, |version| files(spec, code, version))
+}
+
+/// Собрать файл обработки из готовых файлов описания.
+pub fn assemble(exe: &Path, work: &Path, name: &str, refs: &[(&'static crate::spec::RefKind, String)], out: &Path, files: impl Fn(&str) -> BTreeMap<String, String>) -> Result<(), String> {
     let _g = BUSY.lock().unwrap_or_else(|e| e.into_inner());
     let shop = Workshop::open(exe, work)?;
     let (empty, cfg, src) = (shop.dir.join("empty"), shop.dir.join("cfg"), shop.dir.join("src"));
@@ -502,11 +507,10 @@ pub fn build(exe: &Path, work: &Path, spec: &Spec, code: &Code, out: &Path) -> R
     let root = std::fs::read_to_string(empty.join("Configuration.xml")).map_err(|e| e.to_string())?;
     let find = |re: &str| regex::Regex::new(re).unwrap().captures(&root).map(|c| c[1].to_owned());
     let version = find(r#"<MetaDataObject[^>]*\sversion="([^"]+)""#).ok_or("Неизвестный формат выгрузки этой версии 1С")?;
-    let refs = spec.refs();
     if !refs.is_empty() {
         let _ = std::fs::remove_dir_all(&cfg);
         let mut list = String::new();
-        for (k, n) in &refs {
+        for (k, n) in refs {
             list.push_str(&format!("<{0}>{n}</{0}>", k.tag));
             put(&cfg, &format!("{}/{n}.xml", k.dir), &stub(k, n, &head(&version)))?;
         }
@@ -518,13 +522,13 @@ pub fn build(exe: &Path, work: &Path, spec: &Spec, code: &Code, out: &Path) -> R
         designer(&format!("/LoadConfigFromFiles \"{}\"", cfg.display())).map_err(|e| format!("Не удалось подготовить типы:\n{e}"))?;
     }
     let _ = std::fs::remove_dir_all(&src);
-    for (rel, text) in files(spec, code, &version) {
+    for (rel, text) in files(&version) {
         put(&src, &rel, &text)?;
     }
     if let Some(d) = out.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
-    designer(&format!("/LoadExternalDataProcessorOrReportFromFiles \"{}\" \"{}\"", src.join(format!("{}.xml", spec.name)).display(), out.display()))?;
+    designer(&format!("/LoadExternalDataProcessorOrReportFromFiles \"{}\" \"{}\"", src.join(format!("{name}.xml")).display(), out.display()))?;
     if out.is_file() { Ok(()) } else { Err("1С не создала файл".into()) }
 }
 

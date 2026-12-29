@@ -116,6 +116,8 @@ pub mod icon {
     pub const UNDO: &str = "\u{E7A7}";
     pub const LIBRARY: &str = "\u{E8F1}";
     pub const WINDOW: &str = "\u{E8A7}";
+    pub const PLAY: &str = "\u{E768}";
+    pub const DOWNLOAD: &str = "\u{E896}";
 }
 
 pub fn bold() -> FontFamily {
@@ -281,23 +283,125 @@ pub fn row_button(ui: &mut Ui, i: &str, title: &str, text: &str, selected: bool,
     r
 }
 
-/// Переключатель из нескольких вариантов.
+/// Ширина столбца с полями в настройках: у всех строк одна.
+pub const FIELD: f32 = 270.0;
+
+/// Группа строк настроек: заголовок и карточка под ним.
+pub fn group<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    if !title.is_empty() {
+        ui.add_space(12.0);
+        ui.label(RichText::new(title).font(FontId::new(13.5, bold())));
+        ui.add_space(2.0);
+    }
+    let p = pal(ui);
+    Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.line)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        add(ui)
+    }).inner
+}
+
+/// Черта между строками группы. Над первой её нет.
+fn rule(ui: &Ui) {
+    if ui.min_rect().height() > 1.0 {
+        let (r, y) = (ui.max_rect(), ui.cursor().min.y);
+        ui.painter().hline(r.x_range(), y, Stroke::new(1.0, pal(ui).line));
+    }
+}
+
+/// Строка настройки: слева название и пояснение, справа поле. Все поля стоят по одной линии.
+pub fn setting<R>(ui: &mut Ui, title: &str, hint: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    setting_sized(ui, title, hint, FIELD, add)
+}
+
+pub fn setting_sized<R>(ui: &mut Ui, title: &str, hint: &str, field: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    rule(ui);
+    let p = pal(ui);
+    let width = ui.available_width();
+    let left = width - field - 20.0;
+    let measure = |t: &str, f: FontId| if t.is_empty() { 0.0 } else { ui.painter().layout(t.to_owned(), f, p.ink, left).size().y };
+    let gap = if hint.is_empty() { 0.0 } else { 2.0 };
+    let text = measure(title, FontId::proportional(14.0)) + gap + measure(hint, FontId::proportional(12.0));
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, (text + 22.0).max(50.0)), Sense::hover());
+    let at = egui::Rect::from_min_size(egui::pos2(rect.min.x, rect.center().y - text / 2.0), egui::vec2(left, text + 4.0));
+    let mut l = ui.new_child(egui::UiBuilder::new().max_rect(at).layout(egui::Layout::top_down(Align::Min)));
+    l.spacing_mut().item_spacing.y = gap;
+    l.add(egui::Label::new(title).wrap());
+    if !hint.is_empty() {
+        l.add(egui::Label::new(small(hint, &p)).wrap());
+    }
+    let at = egui::Rect::from_min_max(egui::pos2(rect.max.x - field, rect.min.y), rect.max);
+    let mut r = ui.new_child(egui::UiBuilder::new().max_rect(at).layout(egui::Layout::right_to_left(Align::Center)));
+    add(&mut r)
+}
+
+/// Строка во всю ширину группы.
+pub fn full<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    rule(ui);
+    ui.add_space(12.0);
+    let r = ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        add(ui)
+    }).inner;
+    ui.add_space(12.0);
+    r
+}
+
+/// Строка с выключателем.
+pub fn switch(ui: &mut Ui, title: &str, hint: &str, on: &mut bool, enabled: bool) -> bool {
+    setting_sized(ui, title, hint, 48.0, |ui| {
+        let p = pal(ui);
+        let (rect, r) = ui.allocate_exact_size(egui::vec2(40.0, 22.0), if enabled { Sense::click() } else { Sense::hover() });
+        if r.clicked() {
+            *on = !*on;
+        }
+        let k = ui.ctx().animate_bool_with_time(r.id, *on, 0.12);
+        let dim = |c: Color32| if enabled { c } else { c.gamma_multiply(0.45) };
+        let track = if *on { p.accent } else if r.hovered() { p.hover } else { p.raised };
+        ui.painter().rect(rect, 11.0, dim(track), Stroke::new(1.0, dim(if *on { p.accent } else { p.muted })), egui::StrokeKind::Inside);
+        let x = egui::lerp(rect.min.x + 11.0..=rect.max.x - 11.0, k);
+        ui.painter().circle_filled(egui::pos2(x, rect.center().y), 6.5, dim(if *on { p.on_accent } else { p.muted }));
+        if r.has_focus() {
+            ui.painter().rect_stroke(rect.expand(2.5), 13.0, Stroke::new(1.5, p.ink), egui::StrokeKind::Outside);
+        }
+        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, enabled, *on, title));
+        r.clicked()
+    })
+}
+
+/// Переключатель из нескольких вариантов: доли одной ширины во всё поле.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) {
     let p = pal(ui);
-    Frame::new().fill(p.raised).corner_radius(CornerRadius::same(9)).inner_margin(Margin::same(3)).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for (v, name) in options {
-                let on = value == v;
-                let fill = if on { p.surface } else { Color32::TRANSPARENT };
-                let r = ui.add(egui::Button::new(RichText::new(*name).color(if on { p.ink } else { p.muted })).fill(fill));
-                r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, *name));
-                if r.clicked() {
-                    *value = *v;
-                }
-            }
-        });
-    });
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(FIELD, 32.0), Sense::hover());
+    ui.painter().rect_filled(rect, 9.0, p.raised);
+    let one = (FIELD - 6.0) / options.len() as f32;
+    for (i, (v, name)) in options.iter().enumerate() {
+        let at = egui::Rect::from_min_size(rect.min + egui::vec2(3.0 + one * i as f32, 3.0), egui::vec2(one, 26.0));
+        let r = ui.interact(at, ui.scope_id().with(("part", *name)), Sense::click());
+        let on = value == v;
+        if on || r.has_focus() {
+            ui.painter().rect(at, 7.0, if on { p.surface } else { p.hover }, Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+        }
+        ui.painter().text(at.center(), egui::Align2::CENTER_CENTER, *name, FontId::proportional(13.0), if on || r.hovered() { p.ink } else { p.muted });
+        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, *name));
+        if r.clicked() {
+            *value = *v;
+        }
+    }
+}
+
+/// Поле ввода шириной со столбец.
+pub fn field(ui: &mut Ui, text: &mut String, hint: &str) -> Response {
+    let p = pal(ui);
+    ui.add_sized([ui.available_width(), 32.0], egui::TextEdit::singleline(text).margin(Margin::symmetric(10, 7)).hint_text(RichText::new(hint).color(p.muted)).background_color(p.bg))
+}
+
+/// Цветная пометка.
+pub fn tag(ui: &mut Ui, text: &str, color: Color32) {
+    let g = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(11.5), color);
+    let (rect, _) = ui.allocate_exact_size(g.size() + egui::vec2(14.0, 5.0), Sense::hover());
+    ui.painter().rect_filled(rect, 8.0, color.gamma_multiply(0.14));
+    ui.painter().galley(rect.center() - g.size() / 2.0, g, color);
 }
 
 pub fn card(p: &Palette) -> Frame {
@@ -326,21 +430,7 @@ pub fn model_name(id: &str) -> String {
 
 /// Значок окна: жёлтая плитка с кареткой редактора и строками кода.
 pub fn window_icon() -> egui::IconData {
-    const N: usize = 64;
-    let mut rgba = vec![0u8; N * N * 4];
-    let inside = |x: usize, y: usize, r: (usize, usize, usize, usize)| x >= r.0 && x < r.2 && y >= r.1 && y < r.3;
-    for y in 0..N {
-        for x in 0..N {
-            let d = |v: usize| if v < 14 { 14 - v } else if v > N - 15 { v + 15 - N } else { 0 };
-            if d(x) * d(x) + d(y) * d(y) > 14 * 14 {
-                continue;
-            }
-            let dark = [(14, 18, 40, 24), (14, 30, 32, 36), (14, 42, 40, 48), (46, 14, 51, 50)].into_iter().any(|r| inside(x, y, r));
-            let color = if dark { [0x2B, 0x23, 0x00, 255] } else { [0xFF, 0xD4, 0x3B, 255] };
-            rgba[(y * N + x) * 4..][..4].copy_from_slice(&color);
-        }
-    }
-    egui::IconData { rgba, width: N as u32, height: N as u32 }
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default()
 }
 
 #[cfg(test)]

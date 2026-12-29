@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; worker-src 'self' blob:; script-src 'self' blob:">
-<title>AI-помощник 1С</title>
+<title>ИИшница 1С</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body class="chat wait">
@@ -15,6 +15,7 @@
 </header>
 <div id="notice" role="alert" hidden></div>
 <div id="update" hidden></div>
+<div id="offer1" class="offer1" hidden></div>
 <main>
   <section id="chat" aria-label="Чат">
     <div id="scroll"><div id="hero"></div><div id="list" aria-live="polite"></div></div>
@@ -73,7 +74,9 @@
 <script src="/themes.js"></script>
 <script src="/vs/loader.js"></script>
 <script src="/bsl.js"></script>
+<script src="/scheme.js"></script>
 <script src="/code.js"></script>
+<script src="/console.js"></script>
 <script src="/query.js"></script>
 <script src="/tools.js"></script>
 <script src="/chat.js"></script>

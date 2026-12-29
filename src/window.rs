@@ -59,6 +59,9 @@ pub enum From {
     Copy { text: String },
     Update,
     Hide,
+    /// Ответ на предложение: auto или model.
+    Offer { id: String, yes: bool },
+    Minimize,
     /// Тянут за заголовок.
     Drag,
     Bsl,
@@ -110,8 +113,10 @@ pub fn file(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/chat.js" => f!("text/javascript; charset=utf-8", "editor/chat.js"),
         "/code.js" => f!("text/javascript; charset=utf-8", "editor/code.js"),
         "/bsl.js" => f!("text/javascript; charset=utf-8", "editor/bsl.js"),
+        "/console.js" => f!("text/javascript; charset=utf-8", "editor/console.js"),
         "/themes.js" => f!("text/javascript; charset=utf-8", "editor/themes.js"),
         "/query.js" => f!("text/javascript; charset=utf-8", "editor/query.js"),
+        "/scheme.js" => f!("text/javascript; charset=utf-8", "editor/scheme.js"),
         "/tools.js" => f!("text/javascript; charset=utf-8", "editor/tools.js"),
         "/vs/loader.js" => f!("text/javascript; charset=utf-8", "monaco/vs/loader.js"),
         "/vs/nls.messages.ru.js" => f!("text/javascript; charset=utf-8", "monaco/vs/nls.messages.ru.js"),
@@ -208,7 +213,7 @@ mod tests {
     #[test]
     fn page_sends_known_types() {
         let known = include_str!("window.rs").to_lowercase();
-        for js in ["/chat.js", "/code.js", "/bsl.js", "/query.js", "/tools.js"] {
+        for js in ["/chat.js", "/code.js", "/bsl.js", "/query.js", "/console.js", "/scheme.js", "/tools.js"] {
             let text = String::from_utf8_lossy(file(js).unwrap().1).into_owned();
             for m in regex::Regex::new(r"send\(\{ type: '([a-z]+)'").unwrap().captures_iter(&text) {
                 assert!(regex::Regex::new(&format!(r"(?m)^    {}(,| \{{)", &m[1])).unwrap().is_match(&known), "{js}: {}", &m[1]);

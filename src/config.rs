@@ -67,6 +67,16 @@ pub struct Config {
     pub style: bool,
     /// Меню по Ctrl и правой кнопке мыши в конфигураторе.
     pub menu: bool,
+    /// Открывать помощника, когда запускают конфигуратор.
+    pub auto: bool,
+    /// Предложение включить это уже показано.
+    pub auto_asked: bool,
+    /// Кнопка запуска 1С в панели.
+    pub launch: bool,
+    /// Для этих моделей предложение скачать уже отклонено.
+    pub skipped: String,
+    /// Какой выбор установщика уже учтён.
+    pub chosen: u64,
     /// Папка с выгрузкой конфигурации в файлы (для поиска по проекту).
     pub project_dir: String,
 }
@@ -91,6 +101,11 @@ impl Default for Config {
             mark_template: crate::patch::TEMPLATE.into(),
             style: true,
             menu: true,
+            auto: true,
+            auto_asked: false,
+            launch: true,
+            skipped: String::new(),
+            chosen: 0,
             project_dir: String::new(),
         }
     }

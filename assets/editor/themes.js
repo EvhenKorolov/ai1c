@@ -23,6 +23,30 @@ const THEMES = {
 };
 const LIGHT = ['light', 'vs', 'github', 'one', 'solar', 'gruv', 'hcl'];
 const mix = (a, b, k) => [0, 2, 4].map(i => Math.round(parseInt(a.slice(i, i + 2), 16) * (1 - k) + parseInt(b.slice(i, i + 2), 16) * k).toString(16).padStart(2, '0')).join('');
+// Яркость и контраст по WCAG. Цвет, который плохо виден на фоне, подтягиваем к цвету текста.
+const light1 = h => [0, 2, 4].map(i => parseInt(h.slice(i, i + 2), 16) / 255).map(v => v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4).reduce((s, v, i) => s + v * [.2126, .7152, .0722][i], 0);
+const contrast = (a, b) => { const [x, y] = [light1(a), light1(b)]; return (Math.max(x, y) + .05) / (Math.min(x, y) + .05); };
+function legible(color, back, text, least = 4.6) {
+  const end = contrast(text, back) >= least ? text : light1(back) > .18 ? '000000' : 'ffffff';
+  for (let k = 0; k < 1; k += .1) { const c = mix(color, end, k); if (contrast(c, back) >= least) return c; }
+  return end;
+}
+// Списки подсказок, всплывающие окна и меню редактора: всё читается в любой теме.
+function popups(id) {
+  const [, bg, fg, k, , s, , d, n] = THEMES[id], back = mix(bg, fg, .05), on = mix(bg, fg, .2), over = mix(bg, fg, .11), h = x => '#' + x;
+  const text = legible(fg, back, fg, 7), chosen = legible(fg, on, fg, 7), hit = legible(n === fg ? k : n, over, fg), hitOn = legible(n === fg ? k : n, on, fg);
+  const icons = { method: d, function: d, class: s, module: s, field: n, property: n, variable: k, keyword: k, enumeratorMember: s, snippet: fg, text: fg };
+  return {
+    'editorSuggestWidget.background': h(back), 'editorSuggestWidget.border': h(mix(bg, fg, .3)), 'editorSuggestWidget.foreground': h(text), 'editorSuggestWidget.highlightForeground': h(hit), 'editorSuggestWidget.focusHighlightForeground': h(hitOn),
+    'editorSuggestWidget.selectedBackground': h(on), 'editorSuggestWidget.selectedForeground': h(chosen), 'editorSuggestWidget.selectedIconForeground': h(chosen), 'editorSuggestWidgetStatus.foreground': h(text),
+    'list.hoverBackground': h(over), 'list.hoverForeground': h(text), 'list.focusBackground': h(on), 'list.focusForeground': h(chosen), 'list.activeSelectionBackground': h(on), 'list.activeSelectionForeground': h(chosen), 'list.inactiveSelectionBackground': h(over), 'list.highlightForeground': h(hit), 'list.focusHighlightForeground': h(hitOn),
+    'editorHoverWidget.background': h(back), 'editorHoverWidget.foreground': h(text), 'editorHoverWidget.border': h(mix(bg, fg, .3)), 'editorHoverWidget.highlightForeground': h(hit), 'textCodeBlock.background': h(over), 'textLink.foreground': h(hit), 'textLink.activeForeground': h(hit),
+    'editorWidget.background': h(back), 'editorWidget.foreground': h(text), 'editorWidget.border': h(mix(bg, fg, .3)), 'foreground': h(text), 'descriptionForeground': h(legible(mix(back, fg, .7), back, fg)), 'widget.shadow': '#00000055',
+    'quickInput.background': h(back), 'quickInput.foreground': h(text), 'quickInputList.focusBackground': h(on), 'quickInputList.focusForeground': h(chosen), 'quickInputList.focusIconForeground': h(chosen), 'pickerGroup.foreground': h(hit), 'input.background': h(bg), 'input.foreground': h(legible(fg, bg, fg, 7)), 'input.placeholderForeground': h(legible(mix(bg, fg, .6), bg, fg)), 'input.border': h(mix(bg, fg, .3)),
+    'menu.background': h(back), 'menu.foreground': h(text), 'menu.selectionBackground': h(on), 'menu.selectionForeground': h(chosen), 'menu.separatorBackground': h(mix(bg, fg, .2)), 'menu.border': h(mix(bg, fg, .3)),
+    ...Object.fromEntries(Object.entries(icons).map(([t, c]) => [`symbolIcon.${t}Foreground`, h(legible(c, back, fg, 3.2))])),
+  };
+}
 
 const Theme = (() => {
   let monaco = null, dark = false;
@@ -41,7 +65,7 @@ const Theme = (() => {
       for (const [id, [, bg, fg, keyword, comment, string, number, directive, identifier, delimiter, base]] of Object.entries(THEMES)) {
         const light = LIGHT.includes(id), c = (k, to = fg) => '#' + mix(bg, to, k);
         const colors = { 'editor.background': '#' + bg, 'editor.foreground': '#' + fg, 'editorLineNumber.foreground': c(.42), 'editorLineNumber.activeForeground': c(.85), 'editor.lineHighlightBackground': c(.045), 'editor.lineHighlightBorder': '#00000000', 'editorStickyScroll.background': c(.03), 'editorStickyScrollHover.background': c(.08),
-          'editorCursor.foreground': '#' + fg, 'editorWidget.background': c(.05), 'editorSuggestWidget.background': c(.05), 'editorSuggestWidget.selectedBackground': c(.16), 'editorSuggestWidget.selectedForeground': '#' + fg, 'editorHoverWidget.background': c(.05), 'editorGhostText.foreground': c(.5), 'editorIndentGuide.background1': c(.12), 'editorCodeLens.foreground': c(.55) };
+          'editorCursor.foreground': '#' + fg, ...popups(id), 'editorGhostText.foreground': c(.5), 'editorIndentGuide.background1': c(.12), 'editorCodeLens.foreground': c(.55) };
         if (!base) colors['editor.selectionBackground'] = '#' + mix(bg, light ? '3b82f6' : '5b9bf0', light ? .24 : .36);
         monaco.editor.defineTheme('ai1c-' + id, { base: base || (light ? 'vs' : 'vs-dark'), inherit: true, colors,
           rules: Object.entries({ keyword, comment, string, number, directive, identifier, delimiter }).map(([token, foreground]) => ({ token, foreground })) });

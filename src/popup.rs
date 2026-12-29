@@ -208,7 +208,7 @@ pub fn run(dock: Arc<Dock>, rx: Receiver<Cmd>, on_key: impl Fn(Key), on_error: i
             let b = hotkey(ID_FOCUS, MOD_ALT, VK_Q, active);
             if active && !(a && b) && !warned {
                 warned = true;
-                on_error("Сочетание Alt+\\ или Alt+Q занято другой программой".into());
+                on_error(format!("Сочетание {} занято другой программой", if a { "Alt+Q" } else if b { "Alt+\\" } else { "Alt+\\ и Alt+Q" }));
             }
             main_on = active;
         }

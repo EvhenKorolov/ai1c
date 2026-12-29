@@ -77,7 +77,8 @@ function methodsOf(model) {
 function suggest(monaco, items, range) {
   const K = monaco.languages.CompletionItemKind;
   const kinds = { variable: K.Variable, function: K.Function, method: K.Method, property: K.Property, field: K.Field, class: K.Class, module: K.Module, value: K.EnumMember, keyword: K.Keyword };
-  return items.map(i => ({
+  const seen = new Set();
+  return items.filter(i => !seen.has(i.label.toLowerCase()) && seen.add(i.label.toLowerCase())).map(i => ({
     label: { label: i.label, description: i.type || '' }, kind: kinds[i.kind] ?? K.Text, range, documentation: i.about || undefined, filterText: i.label, sortText: (i.near ? '0' : '1') + i.label.toLowerCase(),
     insertText: i.call ? i.label + '($0)' : i.method ? i.label + '()' : i.label, insertTextRules: i.call ? monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet : 0,
     command: i.call ? { id: 'editor.action.triggerParameterHints', title: '' } : undefined,
@@ -104,7 +105,8 @@ function hints(monaco, names) {
         list.push(...(owner && names()[owner[1].toLowerCase()] || []).map(n => ({ label: n, kind: K.Class, insertText: n, range })));
       }
       if (!dot && !r?.query) {
-        list.push(...BSL.show.map(w => ({ label: w, kind: K.Keyword, insertText: w, range, sortText: '2' + w })));
+        const have = new Set(list.map(i => i.label.label.toLowerCase()));
+        list.push(...BSL.show.filter(w => !have.has(w.toLowerCase())).map(w => ({ label: w, kind: K.Keyword, insertText: w, range, sortText: '2' + w })));
         list.push(...SNIPPETS.map(([label, detail, insertText]) => ({ label: { label, description: detail }, kind: K.Snippet, insertText, insertTextRules: L.CompletionItemInsertTextRule.InsertAsSnippet, range, sortText: '3' + label })));
       }
       return { suggestions: list };
@@ -135,7 +137,8 @@ function hints(monaco, names) {
       if (token.isCancellationRequested) return none;
       const at = model.getOffsetAt(pos), t = model.getValue(1);
       const stop = new Promise(r => token.onCancellationRequested(() => r('')));
-      const text = await Promise.race([stop, call('ghost', { prefix: t.slice(Math.max(0, at - 6000), at), suffix: t.slice(at, at + 2000) }).catch(e => { if (asked) Code.say(e.message, true); return ''; })]);
+      const calm = Code.think(pos);
+      const text = await Promise.race([stop, call('ghost', { prefix: t.slice(Math.max(0, at - 6000), at), suffix: t.slice(at, at + 2000) }).catch(e => { if (asked) Code.say(e.message, true); return ''; })]).finally(calm);
       return text.trim() ? { items: [{ insertText: text.trimEnd(), range: new monaco.Range(pos.lineNumber, pos.column, pos.lineNumber, pos.column) }] } : none;
     },
     freeInlineCompletions() {},

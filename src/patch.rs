@@ -242,6 +242,22 @@ pub fn edits(answer: &str) -> Vec<Edit> {
     out
 }
 
+/// Какие строки текста модель правит сейчас: [от, до). Смотрим на последний начатый блок SEARCH.
+pub fn working(text: &str, answer: &str) -> Option<(usize, usize)> {
+    let (_, block) = answer.rsplit_once("<<<<<")?;
+    let (_, block) = block.split_once('\n')?;
+    // Последняя строка без перевода ещё не дописана.
+    let whole = block.rfind('\n').map_or("", |i| &block[..i]);
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let from: Vec<String> = whole.lines().take_while(|l| !l.trim().starts_with("=====")).map(norm).skip_while(String::is_empty).filter(|l| !l.starts_with("```")).collect();
+    let from = &from[..from.iter().rposition(|l| !l.is_empty())? + 1];
+    let lines: Vec<String> = text.lines().map(norm).collect();
+    let mut at = lines.windows(from.len()).enumerate().filter(|(_, w)| *w == from).map(|(i, _)| i);
+    let i = at.next()?;
+    // Одинаковых мест несколько: ждём следующих строк.
+    at.next().is_none().then_some((i, i + from.len()))
+}
+
 /// Применить блоки. Второе значение: что не нашлось, словами для модели.
 pub fn apply(text: &str, edits: &[Edit]) -> (String, Vec<String>) {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
@@ -491,6 +507,14 @@ mod tests {
         let big: String = (0..50).map(|i| format!("Процедура Метод{i}()\n\tСклад{i} = 1;\nКонецПроцедуры\n")).collect::<String>() + "Процедура ЗаписатьЦены()\n\tЦены.Записать();\nКонецПроцедуры\n";
         let f = focus(&big, "исправь запись цен", 900);
         assert!(f.contains("Цены.Записать()") && f.chars().count() < 1100, "{f}");
+    }
+    #[test]
+    fn shows_working_lines() {
+        let t = "А = 1;\nБ = 2;\n\nА = 1;\nВ = 3;";
+        assert_eq!(working(t, "Правлю\n<<<<<<< SEARCH\nБ = 2"), None);
+        assert_eq!(working(t, "<<<<<<< SEARCH\n  Б = 2;\n"), Some((1, 2)));
+        assert_eq!(working(t, "<<<<<<< SEARCH\nА = 1;\n"), None);
+        assert_eq!(working(t, "<<<<<<< SEARCH\nБ = 2;\n=======\n>>>>>>> REPLACE\n<<<<<<< SEARCH\nА = 1;\nВ = 3;\n=======\nА = 5;\n"), Some((3, 5)));
     }
     #[test]
     fn swaps_once() {

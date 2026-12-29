@@ -15,7 +15,9 @@ function openMenu(btn, items, after = null) {
   closed = after;
   menu.replaceChildren(...items.map(i => i === null ? el('hr') : typeof i === 'string' ? el('h4', { text: i }) : el('button', { role: 'menuitem', onmouseenter: () => i[5]?.(), onfocus: () => i[5]?.(), class: i[4] ? 'on' : '', onclick: () => { menu.hidePopover(); i[3](); } }, i[0] && (typeof i[0] === 'string' ? icon(i[0], 16) : i[0]), el('span', {}, el('b', { text: i[1] }), i[2] && el('small', { text: i[2] })), i[4] && icon('check', 15))));
   menu.showPopover();
-  const b = btn.getBoundingClientRect(), m = menu.getBoundingClientRect();
+  // Пока готовился список, кнопку могли перерисовать: берём ту, что сейчас на экране.
+  const at = btn.isConnected ? btn : [...document.querySelectorAll('.chip.base')].find(c => c.checkVisibility()) || btn;
+  const b = at.getBoundingClientRect(), m = menu.getBoundingClientRect();
   menu.style.left = Math.max(8, Math.min(b.left, innerWidth - m.width - 8)) + 'px';
   menu.style.top = (b.top - m.height - 6 > 8 && b.top > innerHeight / 2 ? b.top - m.height - 6 : Math.min(b.bottom + 6, innerHeight - m.height - 8)) + 'px';
   (menu.querySelector('button.on') || menu.querySelector('button'))?.focus();
@@ -41,7 +43,7 @@ $('bsl').onclick = () => S.bsl === 'disabled' ? send({ type: 'settings' }) : sen
 $('top').addEventListener('mousedown', e => { if (e.button === 0 && !e.target.closest('button')) send({ type: 'drag' }); });
 
 function drawTop() {
-  document.body.className = [S.view, S.dark ? 'dark' : '', S.compact ? 'compact' : '', S.free ? 'free' : '', S.running ? 'running' : ''].join(' ');
+  document.body.className = [S.view, S.dark ? 'dark' : '', S.compact ? 'compact' : '', S.loose ? 'free' : '', S.running ? 'running' : ''].join(' ');
   $('bsl').dataset.state = S.bsl;
   $('bsl').querySelector('span').textContent = SERVER[S.bsl][0];
   $('bsl').title = SERVER[S.bsl][1];
@@ -52,6 +54,7 @@ function drawTop() {
   $('tools').replaceChildren(
     tool(S.free ? 'pin' : 'dock', S.free ? 'Прижать к конфигуратору' : 'Прижато к конфигуратору. Нажмите, чтобы открепить окно', () => send({ type: 'pin', on: S.free }), !S.free),
     tool('compact', 'Свернуть в полоску', () => send({ type: 'compact', on: true })), clear,
+    S.loose && tool('minimize', 'Свернуть', () => send({ type: 'minimize' })) || '',
     tool(S.dark ? 'sun' : 'moon', S.dark ? 'Светлая тема' : 'Тёмная тема', () => send({ type: 'theme' })),
     tool('gear', 'Настройки', () => send({ type: 'settings' })), tool('close', 'Закрыть помощника', () => send({ type: 'close' })));
   const n = $('notice');
@@ -60,6 +63,10 @@ function drawTop() {
   const u = $('update');
   u.hidden = !S.update;
   if (S.update) u.replaceChildren(icon('get', 17), el('span', { text: `Готова версия ${S.update}` }), el('button.primary', { text: 'Обновить', title: 'Панель перезапустится. Без нажатия версия поставится, когда вы закроете помощника', disabled: S.running, onclick: () => send({ type: 'update' }) }));
+  const f = $('offer1');
+  f.hidden = !S.offer && !S.load;
+  if (S.load) f.replaceChildren(icon('get', 17), el('span', { text: `Модель ${S.load.name}: ${S.load.text}` }), el('button', { text: 'Подробнее', onclick: () => send({ type: 'settings' }) }));
+  else if (S.offer) f.replaceChildren(icon(S.offer.id === 'auto' ? 'play' : 'spark', 17), el('span', { text: S.offer.text }), el('button', { text: 'Не нужно', title: 'Включить можно потом в настройках', onclick: () => send({ type: 'offer', id: S.offer.id, yes: false }) }), el('button.primary', { text: S.offer.yes, onclick: () => send({ type: 'offer', id: S.offer.id, yes: true }) }));
   $('rail').replaceChildren(el('button.big', { title: 'Развернуть помощника', 'aria-label': 'Развернуть помощника', onclick: () => send({ type: 'compact', on: false }) }, logo(34)),
     ...S.actions.map(([name, about], i) => tool(ACT[i], `${name}: ${about}`, () => { send({ type: 'compact', on: false }); act(i); })),
     el('span.grow'), el('i.dot', { 'data-state': S.bsl, title: SERVER[S.bsl][0] }), tool('expand', 'Развернуть', () => send({ type: 'compact', on: false })));
@@ -74,8 +81,9 @@ function hero() {
   const card = (tint, i, t, about, f) => el('button.card', { 'data-tint': tint, onclick: f }, el('span.badge', {}, icon(i, 22)), el('b', { text: t }), el('small', { text: about }));
   $('hero').append(
     el('div.stage', {}, el('pre.typed', { 'aria-hidden': 'true' }), logo(84)),
-    el('h1', { text: 'AI-помощник 1С' }),
-    el('p', { text: 'Пишет, проверяет и правит код рядом с конфигуратором' }),
+    el('h1', { text: 'ИИшница 1С' }),
+    el('p', { text: 'AI-помощник: пишет, проверяет и правит код рядом с конфигуратором' }),
+    el('button.primary.launch', { id: 'launch', hidden: true, onclick: () => start1c($('launch')) }, icon('play', 17), 'Запустить конфигуратор 1С'),
     el('div.cards', {},
       card('blue', 'search', 'Анализ кода', 'Ошибки, блокировки, запросы в цикле', () => act(1)),
       card('amber', 'code', 'Генерация кода', 'Процедуры и запросы по описанию', () => { send({ type: 'intent', v: 'auto' }); fill('Напиши '); }),
@@ -234,14 +242,33 @@ function drawContext() {
   $('size').classList.toggle('big', Boolean(S.local && size > 9000));
   $('input').placeholder = hint();
 }
+// Действия, которым не хватило ширины, уходят под кнопку «Ещё».
+function fold() {
+  const all = [...$('quick').children], more = all.pop();
+  if (!more || !$('quick').clientWidth) return;
+  for (const b of all) b.hidden = false;
+  more.hidden = true;
+  // Ряд не заходит дальше поля ввода под ним.
+  const edge = $('composer').getBoundingClientRect().right;
+  const fits = () => [...$('quick').children].findLast(b => !b.hidden).getBoundingClientRect().right <= edge - 4;
+  if (fits()) return;
+  more.hidden = false;
+  while (all.length && !fits()) all.pop().hidden = true;
+}
+new ResizeObserver(fold).observe($('quick'));
 function drawComposer() {
   const it = INTENTS[S.intent.v];
   $('intent').replaceChildren(icon(it[0], 15), el('span', { text: it[1] }), icon('down', 13));
   $('intent').title = it[2];
   $('model').replaceChildren(el('span', { text: S.model }), icon('down', 13));
   $('model').title = S.local ? 'Модель на этом компьютере, код никуда не отправляется' : 'Код отправляется в Claude API';
-  $('host').replaceChildren(el('i.dot', { 'data-state': S.host === null ? 'off' : 'ready' }), el('span', { text: S.host === null ? 'Жду конфигуратор' : S.host || 'Конфигуратор' }), icon('down', 13));
-  $('host').title = S.host === null ? 'Откройте базу в режиме конфигуратора' : `Конфигуратор ${S.platform || ''}: ${S.host}`;
+  const start = S.host === null && S.launch;
+  $('host').classList.toggle('start', start);
+  if (start) $('host').replaceChildren(icon('play', 14), el('span', { text: 'Запустить конфигуратор' }));
+  else $('host').replaceChildren(el('i.dot', { 'data-state': S.host === null ? 'off' : 'ready' }), el('span', { text: S.host === null ? 'Жду конфигуратор' : S.host || 'Конфигуратор' }), icon('down', 13));
+  $('host').title = start ? 'Выбрать базу и открыть её в конфигураторе' : S.host === null ? 'Откройте базу в режиме конфигуратора' : `Конфигуратор ${S.platform || ''}: ${S.host}`;
+  $('launch').hidden = $('start2').hidden = !start;
+  $('take2').hidden = S.host === null;
   $('get').disabled = $('getmore').disabled = S.host === null;
   $('intent').disabled = $('model').disabled = S.running;
   $('send').replaceChildren(icon(S.running ? 'stop' : 'up'));
@@ -249,7 +276,10 @@ function drawComposer() {
   $('send').setAttribute('aria-label', $('send').title);
   document.querySelectorAll('#list [data-idle]').forEach(b => { b.disabled = S.running; });
   const names = S.actions.map(([name, about], i) => el('button', { title: about, disabled: S.running, onclick: () => act(i) }, icon(ACT[i], 14), name));
-  $('quick').replaceChildren(...names, el('button', { title: 'Загрузить внешнюю обработку или отчёт и разобрать код', disabled: S.running || S.loading > 0, onclick: () => send({ type: 'samples' }) }, icon('folder', 14), 'Разобрать .epf'));
+  $('quick').replaceChildren(...names, el('button', { title: 'Загрузить внешнюю обработку или отчёт и разобрать код', disabled: S.running || S.loading > 0, onclick: () => send({ type: 'samples' }) }, icon('folder', 14), 'Разобрать .epf'),
+    el('button', { id: 'more1', title: 'Остальные действия', 'aria-label': 'Остальные действия', disabled: S.running, onclick: () => openMenu($('more1'), [...$('quick').children].filter(b => b.hidden).map(b => [b.icon, b.textContent, b.title, () => b.click()])) }, 'Ещё', icon('down', 12)));
+  [...ACT.slice(0, names.length), 'folder'].forEach((n, i) => { $('quick').children[i].icon = n; });
+  fold();
   drawContext();
   work();
 }
@@ -262,7 +292,22 @@ function work() {
   Code.work(S.running ? $('work').querySelector('.what').textContent + ($('work').querySelector('.time').textContent && ', ' + $('work').querySelector('.time').textContent) : '');
 }
 setInterval(() => { if (S.running) work(); }, 1000);
-function grow() { const t = $('input'); t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight, 200) + 'px'; $('composer').classList.toggle('full', t.value.trim() !== ''); }
+// Высота поля: сама растёт по тексту, пока её не выбрали мышью.
+let high = +localStorage.getItem('input') || 0;
+{
+  const bar = el('div.lift', { role: 'separator', tabindex: '0', 'aria-orientation': 'horizontal', 'aria-label': 'Высота поля ввода', title: 'Потяните вверх, чтобы увеличить поле. Двойной щелчок вернёт размер' });
+  const to = px => { high = px && Math.round(Math.max(54, px)); high ? localStorage.setItem('input', high) : localStorage.removeItem('input'); grow(); };
+  let from = 0;
+  $('composer').prepend(bar);
+  bar.onpointerdown = e => { bar.setPointerCapture(e.pointerId); from = $('input').offsetHeight + e.clientY; e.preventDefault(); };
+  bar.onpointermove = e => { if (bar.hasPointerCapture(e.pointerId)) to(Math.min(from - e.clientY, space())); };
+  bar.ondblclick = () => to(0);
+  bar.onkeydown = e => { const d = { ArrowUp: 30, ArrowDown: -30 }[e.key]; if (d) { e.preventDefault(); to(Math.min($('input').offsetHeight + d, space())); } };
+  addEventListener('resize', () => grow());
+}
+// Больше этого поле не займёт: кнопки под ним должны остаться видны.
+function space() { return Math.max(54, $('chat').clientHeight - ($('composer').offsetHeight - $('input').offsetHeight) - $('quick').offsetHeight - 60); }
+function grow() { const t = $('input'); t.style.height = 'auto'; t.style.height = (high ? Math.min(high, space()) : Math.min(t.scrollHeight, 200)) + 'px'; $('composer').classList.toggle('full', t.value.trim() !== ''); }
 function submit() {
   if (S.running) return send({ type: 'stop' });
   const text = $('input').value.trim();
@@ -286,11 +331,22 @@ $('getmore').onclick = () => openMenu($('getmore'), [
 $('intent').onclick = () => openMenu($('intent'), ['auto', 'ask', 'edit', null, 'processing', 'report'].map(k => k && [INTENTS[k][0], INTENTS[k][1], INTENTS[k][2], () => send({ type: 'intent', v: k }), S.intent.v === k]));
 $('model').onclick = () => openMenu($('model'), [...S.models.map(([id, name]) => [null, name, '', () => send({ type: 'model', name: id }), id === S.modelId]), ...(S.models.length ? [null] : []), ['gear', 'Настроить модели', '', () => send({ type: 'settings' })]]);
 let wantHosts = false;
-$('host').onclick = () => { if (owner === $('host')) return menu.hidePopover(); wantHosts = true; send({ type: 'hosts' }); setTimeout(showHosts, 250); };
+// Базы из списка 1С. Последняя открытая стоит первой.
+async function pickBase(btn, note, act, extra = []) {
+  if (owner === btn) return menu.hidePopover();
+  const last = localStorage.getItem('base'), list = await call('bases').catch(() => []);
+  list.sort((a, b) => (b[0] === last) - (a[0] === last));
+  const go = name => { localStorage.setItem('base', name); act(name); };
+  openMenu(btn, [note, ...list.map(([name, place]) => ['data', name, place, () => go(name)]), list.length ? null : 'Список баз 1С пуст', ...extra, ['folder', 'Папка файловой базы', 'Если базы нет в списке', async () => { const p = await call('folder'); if (p) go(p); }]]);
+}
+const start1c = btn => pickBase(btn, 'Открыть в конфигураторе', name => call('launch', { name }).catch(e => alarm(e.message)), [['window', 'Окно запуска 1С', 'Обычный список баз', () => call('launch', { name: '' }).catch(e => alarm(e.message))]]);
+const alarm = t => { const n = $('notice'); n.hidden = false; n.replaceChildren(icon('warn', 17), el('span', { text: t }), tool('close', 'Скрыть', () => { n.hidden = true; })); };
+$('host').onclick = () => { if (S.host === null && S.launch) return start1c($('host')); if (owner === $('host')) return menu.hidePopover(); wantHosts = true; send({ type: 'hosts' }); setTimeout(showHosts, 250); };
 function showHosts() {
   if (!wantHosts) return;
   wantHosts = false;
-  openMenu($('host'), S.hosts.length ? S.hosts.map(([id, t]) => ['window', t || 'Конфигуратор', '', () => send({ type: 'host', id }), id === S.hostId]) : [[null, 'Открытых конфигураторов нет', 'Запустите 1С в режиме конфигуратора', () => {}]]);
+  const more = S.launch ? [null, ['play', 'Открыть другую базу', 'Запустит ещё один конфигуратор', () => setTimeout(() => start1c($('host')), 150)]] : [];
+  openMenu($('host'), S.hosts.length ? S.hosts.map(([id, t]) => ['window', t || 'Конфигуратор', '', () => send({ type: 'host', id }), id === S.hostId]).concat(more) : [[null, 'Открытых конфигураторов нет', 'Запустите 1С в режиме конфигуратора', () => {}]]);
 }
 
 // ---------- ширина чата рядом с кодом ----------
@@ -317,7 +373,7 @@ const on = {
   reply: m => replied(m), draft() { useCode = true; Code.draft(); drawContext(); },
   help(m) { Syntax.state(m); Code.repaint(); },
   open(m) { useCode = true; Code.open(m); drawContext(); },
-  names(m) { Code.names(m); Meta.reset(); }, markers: m => Code.markers(m), lock: () => Code.lock(), answer: m => Code.answer(m), saved: m => Code.saved(m),
+  names(m) { Code.names(m); Meta.reset(); }, markers: m => Code.markers(m), lock: () => Code.lock(), place: m => Code.place(m), answer: m => Code.answer(m), saved: m => Code.saved(m),
 };
 $('themes').append(icon('palette', 17));
 $('themes').onclick = () => Theme.menu($('themes'));
