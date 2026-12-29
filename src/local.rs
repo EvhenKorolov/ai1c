@@ -34,6 +34,63 @@ fn chat_system(version: Option<&str>) -> String {
     )
 }
 
+fn closed(answer: &str) -> bool {
+    answer.lines().filter(|l| l.trim_start().starts_with("```")).count() >= 2
+}
+
+/// Последние строки трижды повторяют друг друга.
+fn looped(answer: &str) -> bool {
+    let l: Vec<&str> = answer.lines().map(str::trim).filter(|l| !l.is_empty()).rev().take(36).collect();
+    (1..=12).any(|p| l.len() >= p * 3 && (p..p * 3).all(|i| l[i] == l[i - p]) && l[..p].iter().map(|x| x.chars().count()).sum::<usize>() > 12)
+}
+
+/// Отдельное поручение без истории. `on` получает число написанных знаков.
+pub async fn once(link: Link, q: crate::make::Query, on: impl Fn(usize)) -> Result<String, String> {
+    let need = link.tokens(&q.system).await? + link.tokens(&q.prompt).await? + 100;
+    let room = Role::Chat.ctx().saturating_sub(need);
+    if room < 700 {
+        return Err("Задание не помещается в память локальной модели. Опишите короче или уберите приложенный код.".into());
+    }
+    let mut body = json!({"messages": [{"role": "system", "content": q.system}, {"role": "user", "content": q.prompt}],
+        "stream": true, "temperature": 0.1, "top_p": 0.9, "max_tokens": room.min(ANSWER_TOKENS), "cache_prompt": true});
+    if q.schema.is_none() {
+        // Без штрафа маленькая модель может зациклиться на одной строке. JSON он портит: там повторы нормальны.
+        body["repeat_penalty"] = json!(1.05);
+    }
+    if let Some(schema) = q.schema {
+        body["response_format"] = json!({"type": "json_schema", "json_schema": {"name": "description", "strict": true, "schema": schema}});
+    }
+    let (mut answer, mut finish, mut n) = (String::new(), String::new(), 0);
+    link.stream("/v1/chat/completions", &body, |v| {
+        let c = &v["choices"][0];
+        if let Some(t) = c["delta"]["content"].as_str() {
+            answer.push_str(t);
+            n += t.chars().count();
+            on(n);
+            // Первый блок кода закрыт или пошли повторы: дальше ждать нечего.
+            if t.contains(['\n', '`']) && (q.one_block && closed(&answer) || looped(&answer)) {
+                finish = "stop".into();
+                return false;
+            }
+        }
+        if let Some(f) = c["finish_reason"].as_str() {
+            finish = f.to_owned();
+        }
+        true
+    })
+    .await?;
+    match finish.as_str() {
+        "stop" => Ok(answer),
+        // В обрезанном ответе главная процедура может быть уже целой.
+        "length" if q.one_block && answer.to_lowercase().contains("конецпроцедуры") => Ok(answer),
+        #[cfg(test)]
+        "length" => Err(format!("Ответ модели не поместился. {answer}")),
+        #[cfg(not(test))]
+        "length" => Err("Ответ модели не поместился. Разбейте задачу на части.".into()),
+        _ => Err("Ответ прервался: движок закрыл соединение.".into()),
+    }
+}
+
 /// Один вопрос. Возвращает новую историю, при ошибке прежняя остаётся в силе.
 pub async fn chat(
     link: Link,
@@ -41,6 +98,8 @@ pub async fn chat(
     project: Option<&Path>,
     mut history: Vec<Turn>,
     question: String,
+    // Сведения только для этого вопроса: в истории они не остаются.
+    extra: String,
     progress: impl Fn(Progress),
 ) -> Result<Vec<Turn>, String> {
     let system = chat_system(version.as_deref());
@@ -50,6 +109,15 @@ pub async fn chat(
         return Err("Приложенный код не помещается в память локальной модели. Выделите одну процедуру вместо всего модуля.".into());
     }
     let mut sent = question.clone();
+    if !extra.is_empty() {
+        let n = link.tokens(&extra).await?;
+        if need + n <= budget {
+            need += n;
+            sent = format!("{extra}\n{question}");
+        } else {
+            progress(Progress::Tool("Образцы и описание обработки не поместились, отвечаю без них".into()));
+        }
+    }
     if let Some(root) = project {
         let (names, facts) = related(root, &question, 5000).await;
         if !facts.is_empty() {
@@ -57,7 +125,7 @@ pub async fn chat(
             let n = link.tokens(&extra).await?;
             if need + n <= budget {
                 need += n;
-                sent = extra + &question;
+                sent = extra + &sent;
                 progress(Progress::Tool(format!("Из выгрузки: {names}")));
             }
         }
@@ -258,6 +326,12 @@ mod tests {
     const END: &str = "\n\nКонецПроцедуры\n";
 
     #[test]
+    fn notices_repeats() {
+        assert!(looped("А = 1;\nВыполнить(А);\nБ();\nВыполнить(А);\nБ();\nВыполнить(А);\nБ();"));
+        assert!(!looped("А = Метод(1);\nБ = Метод(2);\nВ = Метод(3);\nКонецЕсли;\nКонецЕсли;\nКонецЕсли;"));
+        assert!(closed("```bsl\nА\n```") && !closed("```bsl\nА"));
+    }
+    #[test]
     fn stops_at_method_end() {
         assert_eq!(shape("А = 1;\nКонецПроцедуры\n\nПроц", false, END), ("А = 1;".into(), true));
         // Конца процедуры после каретки нет: он нужен в подсказке.
@@ -318,7 +392,7 @@ mod tests {
         for q in [bad, "Напиши функцию: по складу и дате вернуть таблицу значений с остатками номенклатуры из регистра накопления ТоварыНаСкладах."].into_iter().take(std::env::var("AI1C_Q").map_or(9, |q| q.parse().unwrap())) {
             let t = std::time::Instant::now();
             let first = Mutex::new(None);
-            let h = chat(link.clone(), Some("8.3.16".into()), None, vec![], q.into(), |p| {
+            let h = chat(link.clone(), Some("8.3.16".into()), None, vec![], q.into(), String::new(), |p| {
                 if matches!(p, Progress::Text(_)) { first.lock().unwrap().get_or_insert(t.elapsed()); }
             })
             .await

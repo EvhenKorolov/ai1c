@@ -20,6 +20,102 @@ fn code_only(line: &str, mut in_string: bool) -> (String, bool) {
     (out, in_string)
 }
 
+/// Функции, которые модели придумывают по образцу других языков, и как они называются в 1С.
+const INVENTED: [(&str, &str); 16] = [
+    ("Округлить", "Окр"),
+    ("ОкруглитьДо", "Окр"),
+    ("Длина", "СтрДлина"),
+    ("ДлинаСтроки", "СтрДлина"),
+    ("Подстрока", "Сред"),
+    ("Заменить", "СтрЗаменить"),
+    ("Разделить", "СтрРазделить"),
+    ("РазделитьСтроку", "СтрРазделить"),
+    ("СоединитьСтроки", "СтрСоединить"),
+    ("ПреобразоватьВЧисло", "Число"),
+    ("ВЧисло", "Число"),
+    ("СтрВЧисло", "Число"),
+    ("ВСтроку", "Строка"),
+    ("ЧислоВСтроку", "Строка"),
+    ("ВывестиСообщение", "Сообщить"),
+    ("ПоказатьСообщение", "Сообщить"),
+];
+
+/// Заменить придуманные функции настоящими. `known`: код человека, имена из него не трогаем.
+pub fn real_names(code: &str, known: &str) -> String {
+    let call = regex::Regex::new(r"([\p{L}_][\p{L}\p{N}_]*)(\s*\()").unwrap();
+    let known = known.to_lowercase();
+    let low = code.to_lowercase();
+    let mut in_string = false;
+    let mut out: Vec<String> = vec![];
+    for line in code.split('\n') {
+        let started = in_string;
+        in_string = code_only(line, in_string).1;
+        // Внутри текста запроса свои функции.
+        if started || line.trim_start().starts_with("//") {
+            out.push(line.to_owned());
+            continue;
+        }
+        out.push(
+            call.replace_all(line, |c: &regex::Captures| {
+                let m = c.get(0).unwrap();
+                let before = &line[..m.start()];
+                let name = c[1].to_lowercase();
+                let own = ["процедура ", "функция "].iter().any(|k| low.contains(&format!("{k}{name}(")));
+                let quoted = before.matches('"').count() % 2 == 1 || before.contains("//");
+                match INVENTED.iter().find(|x| x.0.to_lowercase() == name) {
+                    Some((_, real)) if !own && !quoted && !before.trim_end().ends_with('.') && !known.contains(&name) => format!("{real}{}", &c[2]),
+                    _ => m.as_str().to_owned(),
+                }
+            })
+            .into_owned(),
+        );
+    }
+    out.join("\n")
+}
+
+/// Ошибки работы с запросом, которые видно без платформы: строка с единицы и пояснение.
+pub fn query_slips(code: &str) -> Vec<(usize, String)> {
+    let mut out = vec![];
+    let lines: Vec<&str> = code.lines().collect();
+    let mut parts: Vec<(usize, usize)> = crate::patch::methods(code).iter().map(|m| (m.from, m.to)).collect();
+    if parts.is_empty() {
+        parts.push((0, lines.len()));
+    }
+    let param = regex::Regex::new(r"&([\p{L}_][\p{L}\p{N}_]*)").unwrap();
+    let set = regex::Regex::new(r#"(?i)\.\s*УстановитьПараметр\s*\(\s*"([^"]+)""#).unwrap();
+    let pick = regex::Regex::new(r"(?i)^\s*([\p{L}_][\p{L}\p{N}_]*)\s*=.*\.\s*Выбрать\s*\(").unwrap();
+    for (from, to) in parts {
+        let body = lines[from..to].join("\n");
+        let given: Vec<String> = set.captures_iter(&body).map(|c| c[1].to_lowercase()).collect();
+        // Текст запроса и параметры могут жить в разных методах: судим, только если здесь есть и то и другое.
+        if !given.is_empty() && body.to_lowercase().contains("новый запрос") {
+            let (mut in_string, mut seen) = (false, vec![]);
+            for (i, l) in lines[from..to].iter().enumerate() {
+                let started = in_string;
+                in_string = code_only(l, in_string).1;
+                if l.trim_start().starts_with("//") || !(started || l.contains('"')) {
+                    continue;
+                }
+                for c in param.captures_iter(l) {
+                    let n = c[1].to_lowercase();
+                    if !given.contains(&n) && !seen.contains(&n) {
+                        out.push((from + i + 1, format!("Параметр запроса &{} не установлен, нужен Запрос.УстановитьПараметр(\"{}\", ...)", &c[1], &c[1])));
+                        seen.push(n);
+                    }
+                }
+            }
+        }
+        for l in &lines[from..to] {
+            let Some(c) = pick.captures(l) else { continue };
+            let bad = regex::Regex::new(&format!(r"(?i)(?:^|[^\p{{L}}\p{{N}}_.]){}\s*\.\s*(?:Найти|НайтиСтроки)\s*\(", &c[1])).unwrap();
+            if let Some(i) = lines[from..to].iter().position(|l| bad.is_match(l)) {
+                out.push((from + i + 1, format!("У выборки запроса нет метода Найти(). Для поиска возьми таблицу значений: {} = Запрос.Выполнить().Выгрузить(), и проверяй результат Найти() на Неопределено", &c[1])));
+            }
+        }
+    }
+    out
+}
+
 /// Номера строк (с единицы), где запрос выполняется внутри цикла.
 pub fn queries_in_loops(code: &str) -> Vec<usize> {
     let word = regex::Regex::new(r"[\p{L}_][\p{L}\p{N}_]*").unwrap();
@@ -112,6 +208,21 @@ fn balanced(q: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn query_slips_found() {
+        let c = "Процедура А()\n\tЗапрос = Новый Запрос;\n\tЗапрос.Текст = \"ВЫБРАТЬ 1\n\t|ГДЕ А = &Дата И Б В (&Массив)\";\n\tЗапрос.УстановитьПараметр(\"Дата\", 1);\n\tВыборка = Запрос.Выполнить().Выбрать();\n\tБ = Выборка.Найти(1).Цена;\nКонецПроцедуры";
+        let s = query_slips(c);
+        assert_eq!(s.iter().map(|x| x.0).collect::<Vec<_>>(), [4, 7], "{s:?}");
+        assert!(s[0].1.contains("&Массив"));
+        assert!(query_slips(&c.replace("Выбрать()", "Выгрузить()").replace("&Массив", "&Дата")).is_empty());
+    }
+    #[test]
+    fn invented_functions() {
+        let c = "А = Округлить(Б * В, 2) + Список.Длина();\nТ = \"Длина(\" + Длина(Т);";
+        assert_eq!(real_names(c, ""), "А = Окр(Б * В, 2) + Список.Длина();\nТ = \"Длина(\" + СтрДлина(Т);");
+        assert_eq!(real_names(c, "Округлить(1) Длина"), c);
+        assert_eq!(real_names("Функция Длина(А)\nБ = Длина(1);", ""), "Функция Длина(А)\nБ = Длина(1);");
+    }
     #[test]
     fn finds_unbalanced_query() {
         assert_eq!(unbalanced_queries("З.Текст =\n\"ВЫБРАТЬ А\n|ИЗ Р.Остатки(, Склад = &С)) КАК О\";\nБ = \"(\";"), [2]);

@@ -9,4 +9,6 @@ BSL Language Server 1.0.7, лицензия LGPL 3.0
   Внутри среда Java, её лицензии: bsl-language-server\runtime\legal
 Qwen2.5-Coder 7B и 1.5B Instruct GGUF, лицензия Apache 2.0
   https://huggingface.co/Qwen
+Monaco Editor 0.52.2, лицензия MIT (встроен в ai1c.exe)
+  https://github.com/microsoft/monaco-editor
 Библиотеки Microsoft Visual C++ (папка engine), распространяемые файлы Microsoft

@@ -2,7 +2,8 @@
 use crate::app::{App, TITLE};
 use crate::config::{Backend, Config, DockMode, Theme};
 use crate::look::{self, icon, small};
-use crate::{ai, bsl, engine, win};
+use crate::update::{self, State};
+use crate::{ai, bsl, engine, patch, project, samples, win};
 use eframe::egui::{self, FontId, Frame, Margin, RichText, Ui};
 use std::path::Path;
 
@@ -10,15 +11,21 @@ use std::path::Path;
 pub enum Tab {
     Model,
     Project,
+    Samples,
+    Edits,
     View,
     Keys,
+    Update,
 }
 
-const TABS: [(Tab, &str, &str); 4] = [
+const TABS: [(Tab, &str, &str); 7] = [
     (Tab::Model, icon::DEVICE, "Модель"),
     (Tab::Project, icon::FOLDER, "Конфигурация"),
+    (Tab::Samples, icon::LIBRARY, "Образцы"),
+    (Tab::Edits, icon::EDIT, "Правки"),
     (Tab::View, icon::PALETTE, "Вид"),
     (Tab::Keys, icon::KEYBOARD, "Клавиши"),
+    (Tab::Update, icon::UPDATE, "Обновления"),
 ];
 const SIZE: egui::Vec2 = egui::vec2(640.0, 600.0);
 
@@ -45,6 +52,35 @@ fn title(ui: &mut Ui, text: &str) {
 fn caption(ui: &mut Ui, text: &str) {
     ui.add_space(8.0);
     ui.label(RichText::new(text).font(FontId::new(13.0, look::bold())));
+}
+
+/// Маркировка принятых правок комментариями.
+fn edits_tab(ui: &mut Ui, c: &mut Config) {
+    let p = look::pal(ui);
+    title(ui, "Правки");
+    ui.checkbox(&mut c.mark, "Отмечать принятые правки комментариями");
+    caption(ui, "Шаблон");
+    ui.add_enabled(c.mark, egui::TextEdit::multiline(&mut c.mark_template).code_editor().desired_rows(4).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6)));
+    ui.horizontal_wrapped(|ui| {
+        for (v, what) in [("{date}", "дата"), ("{datetime}", "дата и время"), ("{oldCode}", "прежний код в комментарии"), ("{newCode}", "новый код")] {
+            if look::pill(ui, "", v, c.mark).on_hover_text(format!("{what}, добавить в конец шаблона")).clicked() {
+                c.mark_template.push_str(&format!("\n{v}"));
+            }
+        }
+        if c.mark_template != patch::TEMPLATE && look::quiet_button(ui, icon::UNDO, "Вернуть обычный").clicked() {
+            c.mark_template = patch::TEMPLATE.into();
+        }
+    });
+    ui.label(small("{oldCode} и {newCode} пишите на отдельных строках. Без {newCode} новый код встанет после шаблона.", &p));
+    if c.mark {
+        caption(ui, "Как это будет в модуле");
+        let v = |s: &str| vec![s.to_owned()];
+        let sample = patch::mark(&c.mark_template, &patch::Stamp::now(), &v("Сумма = Цена * Количество;"), &v("Сумма = Окр(Цена * Количество, 2);")).join("\n");
+        look::card(&p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(crate::markup::highlight(&sample, 13.0, &p)).wrap());
+        });
+    }
 }
 
 impl App {
@@ -130,11 +166,15 @@ impl App {
                     ));
                     ui.label(small("Ширина меняется мышью за левый край панели.", &p));
                 }
+                Tab::Samples => self.samples_tab(ui, &mut c),
+                Tab::Edits => edits_tab(ui, &mut c),
+                Tab::Update => self.update_tab(ui, &mut c),
                 Tab::Keys => {
                     title(ui, "Клавиши");
                     egui::Grid::new("keys").num_columns(2).spacing([24.0, 10.0]).show(ui, |ui| {
                         for (k, what) in [
                             ("Alt + \\", "Дополнить код у каретки"),
+                            ("Ctrl + правая кнопка", "Меню помощника в редакторе модуля"),
                             ("Tab", "Вставить подсказку"),
                             ("Esc", "Закрыть подсказку"),
                             ("Alt + Q", "Перейти в чат"),
@@ -148,7 +188,9 @@ impl App {
                         }
                     });
                     ui.add_space(8.0);
-                    ui.label(small("Alt + \\, Alt + Q, Tab и Esc действуют, только пока активен конфигуратор.", &p));
+                    ui.label(small("Alt + \\, Alt + Q, Tab, Esc и меню действуют, только пока активен конфигуратор.", &p));
+                    ui.add_space(8.0);
+                    ui.checkbox(&mut c.menu, "Открывать меню помощника по Ctrl и правой кнопке мыши");
                 }
             });
         });
@@ -218,6 +260,87 @@ impl App {
         }
     }
 
+    fn update_tab(&mut self, ui: &mut Ui, c: &mut Config) {
+        let p = look::pal(ui);
+        title(ui, "Обновления");
+        ui.label(format!("Установлена версия {}", update::CURRENT));
+        ui.add_space(6.0);
+        if update::installed() {
+            ui.checkbox(&mut c.update, "Обновлять автоматически");
+            ui.label(small("Новая версия скачивается с GitHub в фоне и ставится, когда вы закроете панель. Модели заново не скачиваются.", &p));
+            ui.add_space(10.0);
+            let busy = matches!(self.update, State::Checking | State::Loading(..));
+            ui.horizontal(|ui| {
+                if let State::Ready(s) = &self.update {
+                    let text = format!("Обновить до {}", s.version);
+                    if look::primary(ui, icon::UPDATE, &text, self.running.is_none()).clicked() {
+                        let ctx = ui.ctx().clone();
+                        self.install_update(&ctx);
+                    }
+                } else if look::pill(ui, icon::UPDATE, "Проверить сейчас", !busy).clicked() {
+                    self.sh.check_update();
+                }
+            });
+            match &self.update {
+                State::Idle | State::Ready(_) => {}
+                State::Checking => drop(ui.label(small("Проверяю", &p))),
+                State::Loading(v, n) => drop(ui.label(small(format!("Скачиваю версию {v}: {n}%"), &p))),
+                State::Latest => drop(ui.label(RichText::new("Установлена последняя версия").small().color(p.ok))),
+                State::Failed(e) => drop(ui.label(RichText::new(format!("Не получилось: {e}")).small().color(p.error))),
+            }
+        } else {
+            ui.label("Эта копия запущена без установщика и сама не обновляется.");
+        }
+        ui.add_space(10.0);
+        if look::quiet_button(ui, icon::CLOUD, "Что нового").clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(update::PAGE));
+        }
+    }
+
+    fn samples_tab(&mut self, ui: &mut Ui, c: &mut Config) {
+        let p = look::pal(ui);
+        title(ui, "Образцы");
+        ui.label("Загрузите свои обработки и отчёты. Помощник будет находить в них похожие методы и показывать модели, чтобы новый код был в вашем стиле.");
+        ui.add_space(4.0);
+        ui.checkbox(&mut c.style, "Писать в стиле образцов");
+        ui.horizontal(|ui| {
+            if look::pill(ui, icon::ADD, "Загрузить .epf, .erf", self.loading == 0).clicked() {
+                self.pick_samples();
+            }
+            if self.loading > 0 {
+                ui.add(egui::Spinner::new().size(14.0).color(p.muted));
+                ui.label(small("Читаю", &p));
+            }
+        });
+        ui.add_space(8.0);
+        let lib = samples::library();
+        for s in &lib.list {
+            look::card(&p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(look::glyph(if s.report { icon::REPORT } else { icon::FORM }, 15.0, p.muted));
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(&s.name);
+                        ui.label(small(format!("методов: {}", s.methods()), &p));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if look::icon_button(ui, icon::CLOSE, "Убрать из образцов. Сам файл обработки останется", true).clicked()
+                            && let Err(e) = samples::remove(&s.name)
+                        {
+                            self.notice = Some(format!("Образец не удалён: {e}"));
+                        }
+                    });
+                });
+            });
+        }
+        if lib.list.is_empty() {
+            ui.label(small("Пока ничего не загружено.", &p));
+        }
+        ui.add_space(6.0);
+        ui.label(small("Сама модель при этом не переобучается. С локальной моделью код образцов не покидает компьютер, с Claude API похожие методы уходят вместе с вопросом. Для чтения файлов нужна установленная 1С.", &p));
+    }
+
     fn project_tab(&mut self, ui: &mut Ui, c: &mut Config) {
         let p = look::pal(ui);
         title(ui, "Конфигурация");
@@ -238,7 +361,20 @@ impl App {
         } else if !Path::new(dir).join("Configuration.xml").is_file() {
             ui.label(RichText::new("В папке нет Configuration.xml: похоже, это не выгрузка конфигурации").small().color(p.error));
         } else {
-            ui.label(RichText::new("Выгрузка найдена").small().color(p.ok));
+            // Указатель большой конфигурации строится несколько секунд, поэтому не в этом потоке.
+            match project::ready(Path::new(dir)) {
+                Some(i) => {
+                    ui.label(RichText::new(format!("{}. Объектов: {}", i.config, i.objects.len())).small().color(p.ok));
+                    ui.label(small(i.counts(), &p));
+                    if look::quiet_button(ui, icon::UPDATE, "Прочитать заново").clicked() {
+                        project::forget();
+                    }
+                }
+                None => {
+                    ui.label(small("Читаю состав конфигурации", &p));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));
+                }
+            }
         }
         caption(ui, "Как выгрузить");
         ui.label("В конфигураторе: меню «Конфигурация», «Выгрузить конфигурацию в файлы».");

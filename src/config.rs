@@ -44,6 +44,15 @@ pub struct Config {
     pub theme: Theme,
     /// Проверять код ответов и возвращать ошибки модели.
     pub check: bool,
+    /// Скачивать новые версии с GitHub и ставить их при закрытии панели.
+    pub update: bool,
+    /// Отмечать принятые правки комментариями по шаблону.
+    pub mark: bool,
+    pub mark_template: String,
+    /// Подбирать к вопросам похожий код из загруженных обработок.
+    pub style: bool,
+    /// Меню по Ctrl и правой кнопке мыши в конфигураторе.
+    pub menu: bool,
     /// Папка с выгрузкой конфигурации в файлы (для поиска по проекту).
     pub project_dir: String,
 }
@@ -61,6 +70,11 @@ impl Default for Config {
             dock: DockMode::Beside,
             theme: Theme::System,
             check: true,
+            update: true,
+            mark: true,
+            mark_template: crate::patch::TEMPLATE.into(),
+            style: true,
+            menu: true,
             project_dir: String::new(),
         }
     }

@@ -188,6 +188,30 @@ pub async fn chat(
     Err("Слишком много шагов поиска. Уточните вопрос.".into())
 }
 
+/// Отдельное поручение без истории и инструментов. Формат ответа описываем словами, разбор проверяет вызывающий.
+pub async fn once(client: Client, model: String, q: crate::make::Query, on: impl Fn(usize)) -> Result<String, String> {
+    let mut system = q.system;
+    if let Some(s) = q.schema {
+        system.push_str(&format!("\n\nОтветь только одним объектом JSON по этой схеме, без пояснений и ограждения:\n{s}"));
+    }
+    let params = base(&model, vec![BetaMessageParam::user(q.prompt)], 32000, BetaEffortLevel::Medium).system(system);
+    let mut stream = client.beta().messages().create_stream(params).accumulate().await.map_err(explain)?;
+    let mut n = 0;
+    while let Some(event) = stream.try_next().await.map_err(|e| format!("Ответ прервался: {e}"))? {
+        if let Some(t) = event.text_delta() {
+            n += t.chars().count();
+            on(n);
+        }
+    }
+    let reply = stream.final_message().await.map_err(|e| format!("Ответ прервался: {e}"))?;
+    match reply.stop_reason {
+        Some(BetaStopReason::EndTurn | BetaStopReason::StopSequence) => Ok(reply.text()),
+        Some(BetaStopReason::Refusal) => Err("Модель отказалась выполнять это задание. Переформулируйте его.".into()),
+        Some(BetaStopReason::MaxTokens) => Err("Ответ не поместился в лимит. Разбейте задачу на части.".into()),
+        other => Err(format!("Ответ не завершён: {other:?}")),
+    }
+}
+
 pub fn last_lines(s: &str, n: usize) -> &str {
     s.rmatch_indices('\n').nth(n).map_or(s, |(i, _)| &s[i + 1..])
 }

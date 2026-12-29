@@ -1,0 +1,28 @@
+:root { --bg:#f6f6f4; --surface:#fff; --raised:#eaeae6; --hover:#dfdfda; --line:#dadad4; --ink:#22231f; --muted:#686a63; --add:#ddf2e1; --del:#fbe3e0; --bad:#b3261e; }
+body.dark { --bg:#1d1e20; --surface:#191a1c; --raised:#33363a; --hover:#3e4247; --line:#3a3d42; --ink:#e6e6e3; --muted:#a0a39f; --add:#1e3526; --del:#41272a; --bad:#ff9a90; }
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { display: flex; flex-direction: column; background: var(--bg); color: var(--ink); font: 14px "Segoe UI Variable Text", "Segoe UI", sans-serif; }
+header, footer { display: flex; align-items: center; gap: 8px; padding: 8px 12px; }
+footer { flex-wrap: wrap; }
+#title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#count, #status { color: var(--muted); font-size: 13px; }
+#status { flex-basis: 100%; min-height: 18px; }
+#status.bad { color: var(--bad); }
+.grow { flex: 1; }
+main { flex: 1; min-height: 0; border-block: 1px solid var(--line); }
+button { font: inherit; font-size: 13px; color: var(--ink); background: var(--raised); border: 0; border-radius: 7px; padding: 6px 12px; white-space: nowrap; cursor: pointer; }
+button:hover { background: var(--hover); }
+button:focus-visible, input:focus-visible { outline: 2px solid #ffd43b; outline-offset: 1px; }
+button:disabled { opacity: .45; cursor: default; }
+button.plain { background: transparent; }
+button.plain:hover { background: var(--raised); }
+button.primary { background: #ffd43b; color: #2b2300; }
+button.primary:hover { background: #ffdf66; }
+[hidden] { display: none !important; }
+input { flex: 1; min-width: 160px; font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; }
+.added { background: var(--add); }
+.hunk { z-index: 5; background: var(--bg); }
+.hunk .bar { display: flex; gap: 6px; align-items: center; height: 30px; }
+.hunk .bar button { padding: 3px 10px; }
+.hunk .old { background: var(--del); white-space: pre; overflow: hidden; }

@@ -125,9 +125,216 @@ const KINDS: [(&str, &str); 14] = [
     ("DataProcessors", "Обработка"),
 ];
 
+/// Остальные виды: в запросах их нет, но знать о них нужно.
+const OTHER: [(&str, &str); 24] = [
+    ("CommonModules", "ОбщийМодуль"),
+    ("Constants", "Константа"),
+    ("DocumentJournals", "ЖурналДокументов"),
+    ("ChartsOfCalculationTypes", "ПланВидовРасчета"),
+    ("Subsystems", "Подсистема"),
+    ("CommonForms", "ОбщаяФорма"),
+    ("CommonTemplates", "ОбщийМакет"),
+    ("CommonCommands", "ОбщаяКоманда"),
+    ("CommonAttributes", "ОбщийРеквизит"),
+    ("DefinedTypes", "ОпределяемыйТип"),
+    ("SessionParameters", "ПараметрСеанса"),
+    ("Roles", "Роль"),
+    ("FunctionalOptions", "ФункциональнаяОпция"),
+    ("EventSubscriptions", "ПодпискаНаСобытие"),
+    ("ScheduledJobs", "РегламентноеЗадание"),
+    ("HTTPServices", "HTTPСервис"),
+    ("WebServices", "WebСервис"),
+    ("WSReferences", "WSСсылка"),
+    ("XDTOPackages", "ПакетXDTO"),
+    ("FilterCriteria", "КритерийОтбора"),
+    ("Sequences", "Последовательность"),
+    ("DocumentNumerators", "НумераторДокументов"),
+    ("SettingsStorages", "ХранилищеНастроек"),
+    ("ExternalDataSources", "ВнешнийИсточникДанных"),
+];
+
+pub struct Object {
+    pub kind: &'static str,
+    pub name: String,
+    pub title: String,
+    dir: &'static str,
+    /// Основы слов имени и синонима.
+    own: Vec<String>,
+}
+
+/// Указатель всех объектов выгрузки.
+#[derive(Default)]
+pub struct Index {
+    root: PathBuf,
+    pub config: String,
+    pub objects: Vec<Object>,
+}
+
+static INDEX: std::sync::Mutex<Option<std::sync::Arc<Index>>> = std::sync::Mutex::new(None);
+
+/// Начало описания: имя и синоним стоят в первых строках, а сами файлы бывают по несколько мегабайт.
+fn top(p: &Path) -> String {
+    use std::io::Read;
+    let mut b = vec![];
+    if let Ok(f) = std::fs::File::open(p) {
+        let _ = f.take(6000).read_to_end(&mut b);
+    }
+    String::from_utf8_lossy(&b).into_owned()
+}
+
+fn synonym(xml: &str) -> String {
+    let re = regex::Regex::new(r"(?s)<Synonym>.*?<v8:content>([^<]*)</v8:content>").unwrap();
+    // Синоним самого объекта стоит до описания его частей.
+    let own = xml.split("<ChildObjects>").next().unwrap_or(xml);
+    re.captures(own).map(|c| c[1].to_owned()).unwrap_or_default()
+}
+
+/// Указатель строится один раз для папки, дальше берётся из памяти.
+pub fn index(root: &Path) -> std::sync::Arc<Index> {
+    let mut slot = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = slot.as_ref().filter(|i| i.root == root) {
+        return i.clone();
+    }
+    let i = std::sync::Arc::new(Index::build(root));
+    *slot = Some(i.clone());
+    i
+}
+
+/// Готовый указатель или запуск его построения в стороне.
+pub fn ready(root: &Path) -> Option<std::sync::Arc<Index>> {
+    static BUILDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering::SeqCst;
+    let root = resolve(root, "").ok()?;
+    if let Ok(slot) = INDEX.try_lock()
+        && let Some(i) = slot.as_ref().filter(|i| i.root == root)
+    {
+        return Some(i.clone());
+    }
+    if !BUILDING.swap(true, SeqCst) {
+        std::thread::spawn(move || {
+            index(&root);
+            BUILDING.store(false, SeqCst);
+        });
+    }
+    None
+}
+
+/// После новой выгрузки в ту же папку.
+pub fn forget() {
+    *INDEX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+impl Index {
+    fn build(root: &Path) -> Self {
+        let mut found: Vec<(&'static str, &'static str, PathBuf)> = vec![];
+        for (dir, kind) in KINDS.iter().chain(&OTHER) {
+            let mut files: Vec<PathBuf> = std::fs::read_dir(root.join(dir)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml"))).collect();
+            files.sort();
+            found.extend(files.into_iter().map(|p| (*dir, *kind, p)));
+        }
+        // В больших конфигурациях больше десяти тысяч файлов, читаем их в несколько потоков.
+        let one = |(dir, kind, p): &(&'static str, &'static str, PathBuf)| {
+            let name = p.file_stem()?.to_string_lossy().into_owned();
+            let title = synonym(&top(p));
+            let own = crate::recall::stems(&format!("{name} {title}")).into_iter().collect();
+            Some(Object { kind, name, title, dir, own })
+        };
+        let objects = std::thread::scope(|s| {
+            let part = found.len().div_ceil(6).max(1);
+            let jobs: Vec<_> = found.chunks(part).map(|c| s.spawn(move || c.iter().filter_map(one).collect::<Vec<_>>())).collect();
+            jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect()
+        });
+        let head = read(&root.join("Configuration.xml")).unwrap_or_default();
+        let get = |tag: &str| regex::Regex::new(&format!("<{tag}>([^<]*)</{tag}>")).unwrap().captures(&head).map(|c| c[1].to_owned()).unwrap_or_default();
+        let config = format!("{} {}", Some(synonym(&head)).filter(|s| !s.is_empty()).unwrap_or_else(|| get("Name")), get("Version")).trim().to_owned();
+        Self { root: root.to_owned(), config, objects }
+    }
+
+    /// Имена для подсказок редактора: «Справочники» и дальше список.
+    pub fn managers(&self) -> std::collections::BTreeMap<String, Vec<&str>> {
+        const PLURAL: [(&str, &str, &str); 14] = [
+            ("Справочник", "справочники", "справочник"),
+            ("Документ", "документы", "документ"),
+            ("РегистрНакопления", "регистрынакопления", "регистрнакопления"),
+            ("РегистрСведений", "регистрысведений", "регистрсведений"),
+            ("РегистрБухгалтерии", "регистрыбухгалтерии", "регистрбухгалтерии"),
+            ("Перечисление", "перечисления", "перечисление"),
+            ("ПланВидовХарактеристик", "планывидовхарактеристик", "планвидовхарактеристик"),
+            ("ПланСчетов", "планысчетов", "плансчетов"),
+            ("ПланОбмена", "планыобмена", "планобмена"),
+            ("БизнесПроцесс", "бизнеспроцессы", "бизнеспроцесс"),
+            ("Задача", "задачи", "задача"),
+            ("Константа", "константы", "константа"),
+            ("Отчет", "отчеты", "отчет"),
+            ("Обработка", "обработки", "обработка"),
+        ];
+        let mut out = std::collections::BTreeMap::new();
+        for (kind, many, one) in PLURAL {
+            let list: Vec<&str> = self.objects.iter().filter(|o| o.kind == kind).map(|o| o.name.as_str()).collect();
+            if !list.is_empty() {
+                out.insert(one.to_owned(), list.clone());
+                out.insert(many.to_owned(), list);
+            }
+        }
+        out
+    }
+
+    /// Сколько каких объектов.
+    pub fn counts(&self) -> String {
+        KINDS
+            .iter()
+            .chain(&OTHER)
+            .filter_map(|(_, k)| Some((k, self.objects.iter().filter(|o| o.kind == *k).count())).filter(|x| x.1 > 0))
+            .map(|(k, n)| format!("{k} {n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Объекты, имена или синонимы которых похожи на слова вопроса. Лучшие первыми.
+    fn similar(&self, text: &str) -> Vec<(&Object, f32)> {
+        let want: Vec<String> = crate::recall::stems(text).into_iter().collect();
+        let mut out: Vec<(&Object, f32)> = self
+            .objects
+            .iter()
+            .filter(|o| !o.own.is_empty())
+            .filter_map(|o| {
+                let hit = o.own.iter().filter(|s| want.iter().any(|w| crate::recall::alike(s, w))).count() as f32;
+                // Прикладные объекты полезнее ролей и форм с теми же словами.
+                let weight = if KINDS[..12].iter().any(|k| k.0 == o.dir) { 1.2 } else if o.dir == "CommonModules" { 0.9 } else { 0.6 };
+                (hit > 0.0).then(|| (o, hit * hit / o.own.len() as f32 * weight))
+            })
+            .collect();
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.name.len().cmp(&b.0.name.len())));
+        out
+    }
+
+    /// Вид объектов, о списке которых спрашивают: «какие регистры накопления есть».
+    fn listed(&self, text: &str) -> Option<&'static str> {
+        let low = text.to_lowercase();
+        if !["какие", "список", "сколько", "перечисли", "все ", "покажи"].iter().any(|w| low.contains(w)) {
+            return None;
+        }
+        const WORDS: [(&str, &str); 19] = [
+            ("регистры накопления", "РегистрНакопления"), ("регистров накопления", "РегистрНакопления"), ("регистры сведений", "РегистрСведений"), ("регистров сведений", "РегистрСведений"),
+            ("регистры бухгалтерии", "РегистрБухгалтерии"), ("общие модули", "ОбщийМодуль"), ("общих модулей", "ОбщийМодуль"), ("подсистем", "Подсистема"), ("планы обмена", "ПланОбмена"),
+            ("планы счетов", "ПланСчетов"), ("констант", "Константа"), ("справочник", "Справочник"), ("перечислени", "Перечисление"), ("регламентн", "РегламентноеЗадание"),
+            ("документ", "Документ"), ("отчет", "Отчет"), ("отчёт", "Отчет"), ("обработ", "Обработка"), ("рол", "Роль"),
+        ];
+        WORDS.iter().find(|w| low.contains(w.0)).map(|w| w.1)
+    }
+}
+
 /// Состав объекта из его описания: измерения, ресурсы, реквизиты, табличные части.
 fn describe(kind: &str, name: &str, xml: &str) -> String {
-    use std::fmt::Write;
+    let c = composition(xml);
+    if c.is_empty() { format!("{kind}.{name}") } else { format!("{kind}.{name}; {c}") }
+}
+
+pub fn composition(xml: &str) -> String {
+    groups(xml).into_iter().map(|(t, names)| format!("{t}: {}", names.join(", "))).collect::<Vec<_>>().join("; ")
+}
+
+fn groups(xml: &str) -> Vec<(String, Vec<String>)> {
     let re = regex::Regex::new(r"<(Attribute|Dimension|Resource|EnumValue|TabularSection)\b[^>]*[^/]>|</(TabularSection)>|<Name>([^<]*)</Name>").unwrap();
     let mut groups: Vec<(String, Vec<String>)> = vec![];
     let (mut pending, mut section) = (None::<String>, None::<String>);
@@ -155,11 +362,112 @@ fn describe(kind: &str, name: &str, xml: &str) -> String {
             }
         }
     }
-    let mut out = format!("{kind}.{name}");
-    for (t, names) in groups {
-        let _ = write!(out, "; {t}: {}", names.join(", "));
+    groups
+}
+
+/// Состав регистра сведений.
+pub struct Fields {
+    pub dimensions: Vec<String>,
+    pub resources: Vec<String>,
+    pub periodic: bool,
+}
+
+pub fn register(root: &Path, name: &str) -> Option<Fields> {
+    let xml = std::fs::read_to_string(root.join("InformationRegisters").join(format!("{name}.xml"))).ok()?;
+    let mut g = groups(&xml);
+    let mut take = |t: &str| g.iter_mut().find(|x| x.0 == t).map(|x| std::mem::take(&mut x.1)).unwrap_or_default();
+    Some(Fields { dimensions: take("измерения"), resources: take("ресурсы"), periodic: !xml.contains("<InformationRegisterPeriodicity>Nonperiodical<") })
+}
+
+/// Поля, которые есть у таблиц и без описания в метаданных.
+const STANDARD: [&str; 24] = [
+    "ссылка", "дата", "номер", "проведен", "пометкаудаления", "код", "наименование", "родитель", "владелец", "этогруппа", "период", "регистратор", "номерстроки",
+    "активность", "виддвижения", "порядок", "предопределенный", "имяпредопределенныхданных", "моментвремени", "представление", "типзначения", "вид", "забалансовый", "версияданных",
+];
+const SUFFIXES: [&str; 8] = ["остаток", "оборот", "приход", "расход", "начальныйостаток", "конечныйостаток", "оборотдт", "обороткт"];
+
+/// Поля запроса, которых не может быть: по правилам виртуальных таблиц и, если есть выгрузка, по метаданным.
+pub fn wrong_fields(root: Option<&Path>, query: &str) -> Vec<String> {
+    let table = regex::Regex::new(r"([\p{L}]+)\.([\p{L}_][\p{L}\p{N}_]*)(?:\.([\p{L}_][\p{L}\p{N}_]*))?").unwrap();
+    let alias = regex::Regex::new(r"(?i)^\s*(?:КАК|AS)\s+([\p{L}_][\p{L}\p{N}_]*)").unwrap();
+    let common: Vec<String> = root.map(|r| r.join("CommonAttributes")).and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten().filter_map(|e| e.path().file_stem().map(|s| s.to_string_lossy().to_lowercase())).collect();
+    let mut out: Vec<String> = vec![];
+    for c in table.captures_iter(query) {
+        let Some((dir, kind)) = KINDS[..12].iter().find(|k| k.1.to_lowercase() == c[1].to_lowercase()) else { continue };
+        let part = c.get(3).map(|m| m.as_str().to_lowercase()).unwrap_or_default();
+        let mut rest = &query[c.get(0).unwrap().end()..];
+        // Параметры виртуальной таблицы стоят между её именем и псевдонимом.
+        if rest.trim_start().starts_with('(') {
+            let mut depth = 0;
+            let Some(end) = rest.char_indices().find_map(|(i, ch)| {
+                depth += (ch == '(') as i32 - (ch == ')') as i32;
+                (ch == ')' && depth == 0).then_some(i + 1)
+            }) else { continue };
+            rest = &rest[end..];
+        }
+        let Some(name) = alias.captures(rest).map(|a| a[1].to_owned()) else { continue };
+        let totals = part.contains("остатки") || part.contains("обороты");
+        let known = root.and_then(|r| read(&r.join(dir).join(format!("{}.xml", &c[2]))).ok()).map(|x| groups(&x));
+        let mut allowed: Vec<String> = vec![];
+        for (title, names) in known.iter().flatten() {
+            let section = title.strip_prefix("табличная часть ").map(str::to_lowercase);
+            match &section {
+                Some(s) if *s == part => allowed.extend(names.iter().cloned()),
+                Some(s) => {
+                    if part.is_empty() {
+                        allowed.push(s.clone());
+                    }
+                }
+                None if title == "ресурсы" && totals => allowed.extend(names.iter().flat_map(|n| SUFFIXES.iter().map(move |s| format!("{n}{s}")))),
+                None => allowed.extend(names.iter().cloned()),
+            }
+        }
+        let section = known.iter().flatten().find(|g| g.0.to_lowercase() == format!("табличная часть {part}"));
+        if section.is_some() {
+            allowed = section.unwrap().1.clone();
+        }
+        let shown = allowed.iter().filter(|n| !totals || !SUFFIXES[2..].iter().any(|s| n.ends_with(s))).take(30).cloned().collect::<Vec<_>>().join(", ");
+        let allowed: Vec<String> = allowed.iter().map(|n| n.to_lowercase()).collect();
+        let used = regex::Regex::new(&format!(r"(?i)(?:^|[^\p{{L}}\p{{N}}_.&]){name}\.([\p{{L}}_][\p{{L}}\p{{N}}_]*)")).unwrap();
+        for u in used.captures_iter(query) {
+            let f = u[1].to_lowercase();
+            let msg = if totals && SUFFIXES[..4].contains(&f.as_str()) {
+                format!("У таблицы {} нет поля {}: к нему спереди добавляется имя ресурса, например Количество{}", &c[0], &u[1], &u[1])
+            } else if known.is_none() || STANDARD.contains(&f.as_str()) || common.contains(&f) || allowed.contains(&f) {
+                continue;
+            } else {
+                format!("У {kind}.{} нет поля {}. Есть: {shown}", c.get(3).map_or(c[2].to_owned(), |p| format!("{}.{}", &c[2], p.as_str())), &u[1])
+            };
+            if !out.contains(&msg) {
+                out.push(msg);
+            }
+        }
     }
     out
+}
+
+/// Объекты конфигурации, к которым обращается запрос: вид и имя.
+pub fn objects(query: &str) -> Vec<(String, String)> {
+    let re = regex::Regex::new(r"(?:^|[^\p{L}\p{N}_.&])([\p{L}]+)\.([\p{L}_][\p{L}\p{N}_]*)").unwrap();
+    let mut out: Vec<(String, String)> = vec![];
+    for c in re.captures_iter(query) {
+        let Some((_, kind)) = KINDS[..12].iter().find(|k| k.1.to_lowercase() == c[1].to_lowercase()) else { continue };
+        let o = ((*kind).to_owned(), c[2].to_owned());
+        if !out.contains(&o) {
+            out.push(o);
+        }
+    }
+    out
+}
+
+/// Есть ли объект в выгрузке. None: вид неизвестен или папка не похожа на выгрузку.
+pub fn exists(root: &Path, kind: &str, name: &str) -> Option<bool> {
+    let dir = KINDS.iter().find(|k| k.1 == kind)?.0;
+    if !root.join("Configuration.xml").is_file() {
+        return None;
+    }
+    // Имена файлов Windows сравнивает без учёта регистра, как и 1С.
+    Some(root.join(dir).join(format!("{name}.xml")).is_file())
 }
 
 /// Заголовок экспортного метода вместе с комментарием над ним.
@@ -192,7 +500,9 @@ pub fn related(root: &Path, text: &str, limit: usize) -> (String, String) {
         if out.chars().count() + fact.chars().count() < limit {
             out.push_str(&fact);
             out.push('\n');
-            names.push(label);
+            if !label.is_empty() {
+                names.push(label);
+            }
         }
     };
     let call = regex::Regex::new(r"([\p{L}_][\p{L}\p{N}_]*)\s*\.\s*([\p{L}_][\p{L}\p{N}_]*)\s*\(").unwrap();
@@ -207,24 +517,89 @@ pub fn related(root: &Path, text: &str, limit: usize) -> (String, String) {
             add(format!("{module}.{method}"), format!("// Общий модуль {module}\n{s}"));
         }
     }
-    for (dir, kind) in KINDS {
-        let mut files: Vec<PathBuf> = std::fs::read_dir(root.join(dir)).into_iter().flatten().flatten().map(|e| e.path()).collect();
-        files.sort();
-        for p in files {
-            let Some(name) = p.file_stem().and_then(|s| s.to_str()) else { continue };
-            if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml"))
-                && words.contains(&name.to_lowercase())
-                && let Ok(xml) = read(&p)
-            {
-                add(format!("{kind}.{name}"), describe(kind, name, &xml));
-            }
+    let index = index(&root);
+    let file = |o: &Object| root.join(o.dir).join(format!("{}.xml", o.name));
+    let deep = |o: &Object| KINDS.iter().any(|k| k.0 == o.dir);
+    let named = |o: &Object| words.contains(&o.name.to_lowercase());
+    for o in index.objects.iter().filter(|o| deep(o) && named(o)) {
+        if let Ok(xml) = read(&file(o)) {
+            add(format!("{}.{}", o.kind, o.name), describe(o.kind, &o.name, &xml));
         }
+    }
+    // Дополнению кода у каретки нужны только точные имена, и быстро.
+    if limit < 2000 {
+        return (names.join(", "), out.trim_end().to_owned());
+    }
+    // Точных имён человек обычно не помнит: ищем объекты, названные теми же словами.
+    let near = index.similar(text);
+    let limit_near = near.first().map_or(0.0, |x| (x.1 * 0.6).max(0.75));
+    for (o, _) in near.iter().filter(|x| x.1 >= limit_near && deep(x.0) && !named(x.0)).take(4) {
+        if let Ok(xml) = read(&file(o)) {
+            add(format!("{}.{}", o.kind, o.name), describe(o.kind, &o.name, &xml));
+        }
+    }
+    let label = |o: &Object| if o.title.is_empty() { format!("{}.{}", o.kind, o.name) } else { format!("{}.{} ({})", o.kind, o.name, o.title) };
+    if let Some(kind) = index.listed(text) {
+        let all: Vec<&str> = index.objects.iter().filter(|o| o.kind == kind).map(|o| o.name.as_str()).collect();
+        let mut shown = String::new();
+        for n in &all {
+            if shown.chars().count() + n.chars().count() > limit / 3 {
+                shown.push_str("и другие");
+                break;
+            }
+            shown.push_str(&format!("{n}, "));
+        }
+        add(format!("{kind}: {}", all.len()), format!("Всего объектов вида {kind}: {}. {}", all.len(), shown.trim_end_matches(", ")));
+    }
+    let more: Vec<String> = near.iter().filter(|x| x.1 >= 0.3).skip(1).take(15).map(|x| label(x.0)).collect();
+    if !more.is_empty() {
+        add("похожие объекты".into(), format!("Похожие объекты: {}", more.join(", ")));
+    }
+    if !index.objects.is_empty() {
+        add(String::new(), format!("Конфигурация {}. Объектов: {}", index.config, index.counts()));
     }
     (names.join(", "), out.trim_end().to_owned())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finds_objects_by_words() {
+        let root = std::env::temp_dir().join(format!("ai1c-index-{}", std::process::id()));
+        for (d, n, t) in [("AccumulationRegisters", "ТоварыНаСкладах", "Товары на складах"), ("Catalogs", "Склады", "Склады"), ("Catalogs", "ВидыЦен", "Виды цен"), ("Roles", "ЧтениеСкладов", "Чтение складов"), ("Documents", "РеализацияТоваровУслуг", "Реализация товаров и услуг")] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+            let x = format!("<Name>{n}</Name><Synonym><v8:item><v8:lang>ru</v8:lang><v8:content>{t}</v8:content></v8:item></Synonym><ChildObjects><Attribute uuid=\"1\"><Properties><Name>Поле{n}</Name></Properties></Attribute></ChildObjects>");
+            std::fs::write(root.join(d).join(format!("{n}.xml")), x).unwrap();
+        }
+        std::fs::write(root.join("Configuration.xml"), "<Name>Торговля</Name><Synonym/><Version>1.2</Version>").unwrap();
+        let (names, facts) = related(&root, "сколько товара осталось на складе", 5000);
+        assert!(names.contains("РегистрНакопления.ТоварыНаСкладах") && facts.contains("ПолеТоварыНаСкладах"), "{names}\n{facts}");
+        assert!(facts.contains("Конфигурация Торговля 1.2") && facts.contains("Справочник 2") && facts.contains("Роль 1"), "{facts}");
+        assert!(related(&root, "какие справочники есть?", 5000).1.contains("Справочник: 2. ВидыЦен, Склады") , "{}", related(&root, "какие справочники есть?", 5000).1);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
+    fn query_fields_against_metadata() {
+        let root = std::env::temp_dir().join(format!("ai1c-meta-{}", std::process::id()));
+        let put = |p: &str, t: &str| {
+            let p = root.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, t).unwrap();
+        };
+        let item = |tag: &str, n: &str| format!("<{tag} uuid=\"1\"><Properties><Name>{n}</Name></Properties></{tag}>");
+        put("Configuration.xml", "<a/>");
+        put("AccumulationRegisters/Запасы.xml", &format!("<Name>Запасы</Name>{}{}", item("Resource", "Количество"), item("Dimension", "Склад")));
+        put("Documents/Заказ.xml", &format!("<Name>Заказ</Name>{}<TabularSection uuid=\"2\"><Name>Товары</Name>{}</TabularSection>", item("Attribute", "Партнер"), item("Attribute", "Цена")));
+        let q = "ВЫБРАТЬ О.Склад, О.КоличествоОстаток, О.Остаток, О.Партия, З.Партнер.ИНН, З.Дата, З.Клиент, Т.Цена, Т.Ссылка.Партнер, Т.Скидка ИЗ РегистрНакопления.Запасы.Остатки(&Дата, Склад В (&Склады)) КАК О, Документ.Заказ КАК З, Документ.Заказ.Товары КАК Т";
+        let w = wrong_fields(Some(&root), q);
+        assert_eq!(w.len(), 4, "{w:#?}");
+        assert!(w[0].contains("поля Остаток") && w[1].contains("поля Партия") && w[2].contains("поля Клиент") && w[3].contains("Заказ.Товары нет поля Скидка"));
+        // Без выгрузки остаётся только правило виртуальных таблиц.
+        assert_eq!(wrong_fields(None, q).len(), 1);
+        assert_eq!((exists(&root, "Документ", "Заказ"), exists(&root, "Документ", "Нет")), (Some(true), Some(false)));
+        assert_eq!(objects(q).len(), 2);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
     #[test]
     fn related_facts() {
         let root = std::env::temp_dir().join(format!("ai1c_rel_{}", std::process::id()));

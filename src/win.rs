@@ -97,8 +97,8 @@ pub fn own_window(title: &str) -> Option<Win> {
     v.into_iter().find(|w| w.title() == title)
 }
 
-/// Версия платформы берётся из пути: ...\1cv8\8.3.16.1502\bin\1cv8.exe
-pub fn platform_version(w: Win) -> Option<String> {
+/// Программа, которой принадлежит окно.
+pub fn exe(w: Win) -> Option<std::path::PathBuf> {
     let (_, pid) = w.thread_pid();
     let mut buf = [0u16; 1024];
     let mut n = buf.len() as u32;
@@ -108,7 +108,31 @@ pub fn platform_version(w: Win) -> Option<String> {
         let _ = CloseHandle(p);
         r.ok()?;
     }
-    version_from_path(&String::from_utf16_lossy(&buf[..n as usize]))
+    Some(String::from_utf16_lossy(&buf[..n as usize]).into())
+}
+
+/// Версия платформы берётся из пути: ...\1cv8\8.3.16.1502\bin\1cv8.exe
+pub fn platform_version(w: Win) -> Option<String> {
+    version_from_path(&exe(w)?.to_string_lossy())
+}
+
+/// Папка документов пользователя, где бы она ни лежала.
+pub fn documents() -> std::path::PathBuf {
+    use windows::Win32::UI::Shell::{FOLDERID_Documents, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    unsafe {
+        SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None).ok().and_then(|p| {
+            let s = p.to_string().ok();
+            windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+            s.map(Into::into)
+        })
+    }
+    .unwrap_or_else(|| ".".into())
+}
+
+/// Показать файл в проводнике.
+pub fn reveal(path: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
 }
 
 fn version_from_path(path: &str) -> Option<String> {

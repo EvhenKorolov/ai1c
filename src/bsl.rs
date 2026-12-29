@@ -207,6 +207,7 @@ fn problems(code: &str, found: &[Value], shift: usize) -> Vec<Problem> {
         // Сервер мог назвать тот же запрос сам, но без причины.
         v.push(Problem { line, text: "В тексте запроса не совпадает число открывающих и закрывающих скобок".into(), fix: true });
     }
+    v.extend(lint::query_slips(code).into_iter().map(|(line, text)| Problem { line, text, fix: true }));
     v.sort_by_key(|p| p.line);
     v.dedup();
     v
@@ -220,6 +221,7 @@ impl Checker {
 
     /// Проверить фрагмент. Возвращает код с расставленными точками с запятой и список ошибок.
     pub async fn check(&self, code: &str) -> Result<(String, Vec<Problem>), String> {
+        let code = &lint::real_names(code, "");
         let mut slot = self.slot.lock().await;
         let n = self.uses.fetch_add(1, SeqCst);
         // На время работы забираем сервер себе: прерванный запрос не оставит его в неясном состоянии.
@@ -230,12 +232,26 @@ impl Checker {
         let (text, shift) = wrap(code);
         let mut found = p.diagnostics(&text, n * 2).await?;
         let fixed = semicolons(code, &found, shift);
-        if fixed != code {
+        if fixed != *code {
             found = p.diagnostics(&wrap(&fixed).0, n * 2 + 1).await?;
         }
         *slot = Some(p);
         let list = problems(&fixed, &found, shift);
         Ok((fixed, list))
+    }
+
+    /// Замечания к коду как он есть, для редактора.
+    pub async fn look(&self, code: &str) -> Result<Vec<Problem>, String> {
+        let mut slot = self.slot.lock().await;
+        let n = self.uses.fetch_add(1, SeqCst);
+        let mut p = match slot.take() {
+            Some(p) => p,
+            None => Proc::start().await?,
+        };
+        let (text, shift) = wrap(code);
+        let found = p.diagnostics(&text, n * 2).await?;
+        *slot = Some(p);
+        Ok(problems(code, &found, shift))
     }
 
     pub async fn stop(&self) {

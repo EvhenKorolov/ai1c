@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; worker-src 'self' blob:; script-src 'self' blob:">
+<title>Редактор</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <div id="title"></div>
+  <div id="count" role="status"></div>
+  <span class="grow"></span>
+  <button id="none" class="plain">Отклонить всё</button>
+  <button id="reset" class="plain">Вернуть исходный</button>
+  <button id="main" class="primary">Вставить в модуль</button>
+</header>
+<main id="editor"></main>
+<footer>
+  <input id="ask" type="text" spellcheck="false" aria-label="Что изменить" placeholder="Что изменить? Без выделения правится весь код">
+  <button id="go">Изменить</button>
+  <div id="status" role="status"></div>
+</footer>
+<script src="/vs/loader.js"></script>
+<script src="/bsl.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

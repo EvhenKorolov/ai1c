@@ -21,6 +21,9 @@ pub struct Palette {
     pub error_bg: Color32,
     pub ok: Color32,
     pub code_bg: Color32,
+    /// Фон строк в правках.
+    pub added: Color32,
+    pub removed: Color32,
     pub keyword: Color32,
     pub comment: Color32,
     pub string: Color32,
@@ -46,6 +49,8 @@ const LIGHT: Palette = Palette {
     error_bg: c(0xFBEAE8),
     ok: c(0x2B7A3D),
     code_bg: c(0xFFFFFF),
+    added: c(0xDDF2E1),
+    removed: c(0xFBE3E0),
     // Цвета как в редакторе конфигуратора.
     keyword: c(0xC80000),
     comment: c(0x007A00),
@@ -68,6 +73,8 @@ const DARK: Palette = Palette {
     error_bg: c(0x3D2624),
     ok: c(0x86CF95),
     code_bg: c(0x191A1C),
+    added: c(0x1E3526),
+    removed: c(0x41272A),
     keyword: c(0xE58FB8),
     comment: c(0x83A67C),
     string: c(0xD9C48F),
@@ -102,6 +109,13 @@ pub mod icon {
     pub const PALETTE: &str = "\u{E790}";
     pub const KEYBOARD: &str = "\u{E765}";
     pub const DOWN: &str = "\u{E70D}";
+    pub const FORM: &str = "\u{E8A1}";
+    pub const REPORT: &str = "\u{E9F9}";
+    pub const UPDATE: &str = "\u{E777}";
+    pub const OPEN: &str = "\u{E8E5}";
+    pub const UNDO: &str = "\u{E7A7}";
+    pub const LIBRARY: &str = "\u{E8F1}";
+    pub const WINDOW: &str = "\u{E8A7}";
 }
 
 pub fn bold() -> FontFamily {

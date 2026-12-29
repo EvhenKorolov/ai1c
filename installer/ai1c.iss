@@ -3,6 +3,13 @@
 #define AppExe "..\dist\ai1c.exe"
 #define Ver GetVersionNumbersString(AppExe)
 #define Ver Copy(Ver, 1, RPos(".", Ver) - 1)
+; Для проверки установщика рядом с рабочей копией: /DId=... /DTitle=... (своё имя, чтобы не задеть ярлыки)
+#ifndef Id
+  #define Id "{{6E0B0C0B-5C52-4B0B-9B0E-A11C5E7D0831}"
+#endif
+#ifndef Title
+  #define Title "AI-помощник 1С"
+#endif
 #ifndef Crt
   #error Запускайте installer\build.ps1
 #endif
@@ -16,8 +23,8 @@
 #define FimUrl "https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/f86cb2c1fa58255f8052cc32aeede1b7482d4361/"
 
 [Setup]
-AppId={{6E0B0C0B-5C52-4B0B-9B0E-A11C5E7D0831}
-AppName=AI-помощник 1С
+AppId={#Id}
+AppName={#Title}
 AppVersion={#Ver}
 AppPublisher=EvhenKorolov
 AppPublisherURL=https://github.com/EvhenKorolov/ai1c
@@ -67,23 +74,31 @@ Source: "{src}\models\{#Chat}"; DestDir: "{app}\models"; Hash: "{#ChatHash}"; Ex
 Source: "{#ChatUrl}{#Chat}"; DestDir: "{app}\models"; DestName: "{#Chat}"; Hash: "{#ChatHash}"; ExternalSize: {#ChatSize}; Flags: external download ignoreversion; Check: Need('{#Chat}', '{#ChatSize}') and not Local('{#Chat}')
 
 [Icons]
-Name: "{autoprograms}\AI-помощник 1С"; Filename: "{app}\ai1c.exe"
-Name: "{autodesktop}\AI-помощник 1С"; Filename: "{app}\ai1c.exe"; Tasks: desktopicon
-Name: "{autostartup}\AI-помощник 1С"; Filename: "{app}\ai1c.exe"; Tasks: startup
+Name: "{autoprograms}\{#Title}"; Filename: "{app}\ai1c.exe"
+Name: "{autodesktop}\{#Title}"; Filename: "{app}\ai1c.exe"; Tasks: desktopicon
+Name: "{autostartup}\{#Title}"; Filename: "{app}\ai1c.exe"; Tasks: startup
 
 [Run]
 Filename: "{app}\ai1c.exe"; Description: "{cm:LaunchProgram,AI-помощник 1С}"; Flags: nowait postinstall skipifsilent
+; Тихое обновление из самой программы: вернуть панель, если её закрыли ради него.
+Filename: "{app}\ai1c.exe"; Flags: nowait skipifnotsilent; Check: Param('relaunch')
 
 [Code]
+function Param(Name: String): Boolean;
+begin
+  Result := ExpandConstant('{param:' + Name + '|0}') = '1';
+end;
+
 function Local(Name: String): Boolean;
 begin
   Result := FileExists(ExpandConstant('{src}\models\') + Name);
 end;
 
-// Модель нужна, если её нет или файл неполный.
+// Модель нужна, если её нет или файл неполный. При обновлении модели не трогаем:
+// человек мог удалить лишнюю сам.
 function Need(Name, Size: String): Boolean;
 var
   Have: Int64;
 begin
-  Result := not (FileSize64(ExpandConstant('{app}\models\') + Name, Have) and (Have = StrToInt64(Size)));
+  Result := not Param('update') and not (FileSize64(ExpandConstant('{app}\models\') + Name, Have) and (Have = StrToInt64(Size)));
 end;

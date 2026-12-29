@@ -5,10 +5,16 @@ use crate::config::{Backend, Config, DockMode};
 use crate::engine::{self, Engine, Role};
 use crate::local::{self, Turn};
 use crate::markup::{self, Part};
+use crate::make::{self, Made};
 use crate::popup::{Cmd, Key};
+use crate::spec;
+use crate::update::{self, State};
 use crate::look::{self, icon, small};
 use crate::win::{self, Dock, Win};
-use crate::{editor, popup, refine, settings};
+use crate::patch::{self, Review, Stamp, Verdict};
+use crate::samples::{self, Sample};
+use crate::window;
+use crate::{edit, editor, menu, popup, refine, settings};
 use eframe::egui::{self, CornerRadius, FontId, Frame, Margin, RichText, Stroke};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::SeqCst;
@@ -21,15 +27,65 @@ pub const TITLE: &str = "AI-помощник 1С";
 
 enum Ev {
     Host(Option<Win>),
-    Attach(Kind, Result<Option<String>, String>),
-    Ask(Result<Option<String>, String>, &'static Action),
+    Attach(Kind, Grab),
+    Ask(Grab, &'static Action),
+    /// Приложить код и ждать, что с ним сделать.
+    Edit(Grab),
+    Pick(Pick),
+    /// Правка готова: исходный текст, новый и пояснение.
+    Edited(u64, Result<Box<(Review, String)>, String>),
+    /// Правка записана в модуль: номер сообщения и новое состояние.
+    Applied(usize, Result<Box<Review>, String>),
+    Sample(Result<Box<Sample>, String>),
+    Findings(String, Vec<String>),
+    /// Открыть код в окне редактора.
+    Open(Grab),
+    Editor(window::From),
+    /// Правка из окна редактора: новый текст либо ошибка.
+    EditorEdit(Result<(String, String, String), String>),
+    EditorSaved(Result<String, String>),
     Folder(PathBuf),
     Progress(u64, Progress),
     /// Ответ готов, дальше идёт проверка кода.
     Answered(u64, Memory),
     Done(u64, Result<Memory, String>),
+    Made(u64, Result<Box<Made>, String>),
+    Update(State),
     Notice(String),
     FocusInput,
+}
+
+/// Код из редактора и как его назвать.
+type Grab = Result<Option<(String, String)>, String>;
+
+/// Пункт меню в конфигураторе.
+#[derive(Clone, Copy)]
+enum Pick {
+    Action(&'static Action),
+    Edit,
+    Ask,
+    Complete,
+    Window,
+    None,
+}
+
+/// Открытое окно редактора.
+struct Desk {
+    win: window::Handle,
+    ready: bool,
+    open: serde_json::Value,
+    title: String,
+    /// Что сейчас стоит в модуле.
+    base: String,
+    task: Option<AbortHandle>,
+}
+
+/// Чем сейчас занят разговор. Без режима это обычные вопросы о коде.
+#[derive(Clone, PartialEq)]
+enum Mode {
+    Make(spec::Kind),
+    Edit,
+    Sample(Box<Sample>),
 }
 
 /// Память разговора: у каждого движка свой формат.
@@ -79,10 +135,13 @@ fn project_dir(cfg: &Config) -> Option<PathBuf> {
 enum Kind {
     Selection,
     Module,
+    /// Выделение, а без него метод под кареткой или весь модуль.
+    Auto,
 }
 
 struct Attachment {
     kind: Kind,
+    title: String,
     text: String,
 }
 
@@ -91,6 +150,9 @@ enum Msg {
     Bot(String),
     Tool(String),
     Check(bool, String),
+    Made(Box<Made>),
+    Review(Box<Review>),
+    Sample(Box<Sample>, Option<Vec<String>>),
     Error(String),
 }
 
@@ -104,6 +166,8 @@ pub struct Shared {
     completion: Mutex<Option<AbortHandle>>,
     engine: Engine,
     checker: Checker,
+    /// Идёт проверка обновлений.
+    updating: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -201,15 +265,81 @@ impl Shared {
         });
     }
 
+    /// Проверить обновления сейчас.
+    pub fn check_update(self: &Arc<Self>) {
+        if self.updating.swap(true, SeqCst) {
+            return;
+        }
+        let me = self.clone();
+        self.rt.spawn(async move {
+            let r = update::run(update::CURRENT, None, |s| me.send(Ev::Update(s))).await;
+            me.updating.store(false, SeqCst);
+            me.send(Ev::Update(r));
+        });
+    }
+
+    fn open_file(self: &Arc<Self>, path: PathBuf) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let r = me.dock.host().ok_or_else(|| "Конфигуратор не найден. Откройте файл через Файл, Открыть".to_owned()).and_then(|h| editor::open_file(h, &path));
+            if let Err(e) = r {
+                me.send(Ev::Notice(e));
+            }
+        });
+    }
+
+    /// Записать правку в модуль: сейчас там `before`, нужно состояние `after`.
+    fn rewrite(self: &Arc<Self>, i: usize, before: Review, after: Review) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let (from, to) = (before.accepted(), after.accepted());
+            let r = me.dock.host().ok_or_else(|| "Конфигуратор не найден".to_owned()).and_then(|h| editor::rewrite(h, |m| patch::swap(m, &from, &to)));
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(me.dock.panel().h()) };
+            me.send(Ev::Applied(i, r.map(|_| Box::new(after))));
+        });
+    }
+
+    /// Прочитать внешние обработки: сначала состав, затем замечания проверки.
+    pub fn load_samples(self: &Arc<Self>, files: Vec<PathBuf>) {
+        let me = self.clone();
+        self.rt.spawn(async move {
+            for f in files {
+                let platform = crate::onec::platform(me.dock.host().and_then(win::exe));
+                let r = tokio::task::spawn_blocking(move || samples::add(platform.as_deref(), &update::local().join("build"), &f)).await.unwrap_or_else(|e| Err(e.to_string()));
+                let sample = r.as_ref().ok().cloned();
+                me.send(Ev::Sample(r.map(Box::new)));
+                let Some(s) = sample else { continue };
+                let mut found = s.loops();
+                if me.cfg.lock().unwrap().check && bsl::installed() {
+                    for m in &s.modules {
+                        for p in me.checker.check(&m.text).await.map(|x| x.1).unwrap_or_default() {
+                            let at = patch::method_at(&m.text, p.line - 1).map(|x| format!(", {}", x.name)).unwrap_or_default();
+                            let t = format!("{}{at}, строка {}: {}", m.title, p.line, p.text);
+                            // Запрос в цикле обе проверки находят в одной строке.
+                            let same = format!("{}{at}, строка {}:", m.title, p.line);
+                            if !found.iter().any(|f| f.starts_with(&same)) {
+                                found.push(t);
+                            }
+                        }
+                    }
+                    let me2 = me.clone();
+                    me.rt.spawn(async move { me2.checker.stop_when_idle().await });
+                }
+                me.send(Ev::Findings(s.name, found));
+            }
+        });
+    }
+
     /// Забрать текст из редактора и вернуть фокус панели.
-    fn grab(self: &Arc<Self>, kind: Kind, then: impl FnOnce(Result<Option<String>, String>) -> Ev + Send + 'static) {
+    fn grab(self: &Arc<Self>, kind: Kind, then: impl FnOnce(Grab) -> Ev + Send + 'static) {
         let me = self.clone();
         std::thread::spawn(move || {
             let r = match me.dock.host() {
                 None => Err("Конфигуратор не найден. Запустите 1С в режиме конфигуратора".into()),
                 Some(h) => match kind {
-                    Kind::Selection => editor::selection(h),
-                    Kind::Module => editor::context(h).map(|c| Some(c.prefix + &c.suffix).filter(|t| !t.trim().is_empty())),
+                    Kind::Selection => editor::selection(h).map(|t| t.map(|t| (t, "выделение".into()))),
+                    Kind::Module => editor::context(h).map(|c| Some((c.prefix + &c.suffix, "модуль".into())).filter(|t| !t.0.trim().is_empty())),
+                    Kind::Auto => editor::auto(h),
                 },
             };
             let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(me.dock.panel().h()) };
@@ -234,6 +364,16 @@ pub struct App {
     pub notice: Option<String>,
     pub settings: settings::Window,
     focus: bool,
+    /// Что создаём следующим сообщением. None: обычный разговор.
+    mode: Option<Mode>,
+    /// Последний созданный объект: следующее сообщение его меняет.
+    made: Option<Box<Made>>,
+    pub update: State,
+    desk: Option<Desk>,
+    /// Правка записывается в модуль.
+    applying: bool,
+    /// Читаются внешние обработки.
+    pub loading: usize,
     host_title: Option<String>,
     version: Option<String>,
     dragging: bool,
@@ -246,35 +386,129 @@ struct Action {
     name: &'static str,
     about: &'static str,
     prompt: &'static str,
+    /// Ответ это правка кода, а не пояснение.
+    edit: bool,
 }
 
 static ACTIONS: [Action; 5] = [
-    Action { icon: icon::HELP, name: "Объяснить", about: "Что делает выделенный код", prompt: "Объясни, что делает этот код." },
+    Action { icon: icon::HELP, name: "Объяснить", about: "Что делает выделенный код", prompt: "Объясни, что делает этот код.", edit: false },
     Action {
         icon: icon::SEARCH,
         name: "Ошибки",
         about: "Логика, блокировки, запросы в цикле",
         prompt: "Найди ошибки и риски в этом коде: логика, блокировки, запросы в цикле, клиент-серверные вызовы. Для каждой дай исправление.",
+        edit: false,
     },
     Action {
         icon: icon::REPAIR,
         name: "Улучшить",
         about: "Понятнее и быстрее, поведение то же",
-        prompt: "Перепиши этот код понятнее и быстрее, не меняя поведения. Дай полную замену выделенного фрагмента и коротко объясни изменения.",
+        prompt: "Сделай этот код понятнее и быстрее, не меняя поведения.",
+        edit: true,
     },
     Action {
         icon: icon::EDIT,
         name: "Описание",
         about: "Комментарий к процедуре по стандарту 1С",
-        prompt: "Напиши к этой процедуре или функции комментарий-описание по стандарту 1С: назначение, Параметры, Возвращаемое значение. Дай полную замену фрагмента вместе с кодом.",
+        prompt: "Напиши к этой процедуре или функции комментарий-описание по стандарту 1С: назначение, Параметры, Возвращаемое значение. Сам код не меняй.",
+        edit: true,
     },
     Action {
         icon: icon::DATABASE,
         name: "Запрос",
         about: "Соединения, индексы, виртуальные таблицы",
-        prompt: "Проверь и оптимизируй запрос 1С в этом коде: соединения, индексы, виртуальные таблицы и их параметры, обращения через точку. Дай полную замену фрагмента.",
+        prompt: "Проверь и оптимизируй запрос 1С в этом коде: соединения, индексы, виртуальные таблицы и их параметры, обращения через точку. Исправь то, что найдёшь.",
+        edit: true,
     },
 ];
+
+/// Кнопки под списком правок.
+#[derive(Clone, Copy)]
+enum Act {
+    Set(usize, Verdict),
+    All,
+    Undo,
+    Window,
+}
+
+/// Отдельные поручения модели с показом хода работы.
+#[derive(Clone)]
+pub struct Asker {
+    sh: Arc<Shared>,
+    cfg: Config,
+    client: Option<anthropic::Client>,
+    id: u64,
+    status: Arc<Mutex<String>>,
+    /// Ход работы показываем в окне редактора, а не в чате.
+    win: Option<window::Handle>,
+}
+
+impl Asker {
+    fn progress(&self, p: Progress) {
+        if let Progress::Status(s) = &p {
+            *self.status.lock().unwrap() = s.clone();
+        }
+        self.show(p);
+    }
+
+    fn show(&self, p: Progress) {
+        match (&self.win, p) {
+            (None, p) => self.sh.send(Ev::Progress(self.id, p)),
+            (Some(w), Progress::Status(s)) => drop(w.send(serde_json::json!({"type": "status", "text": s, "bad": false}))),
+            _ => {}
+        }
+    }
+
+    async fn ask(self, q: make::Query) -> Result<String, String> {
+        let last = std::sync::atomic::AtomicUsize::new(0);
+        // Локальная модель пишет долго: по счётчику знаков видно, что она работает.
+        let on = |n: usize| {
+            if n / 40 != last.swap(n / 40, SeqCst) {
+                let s = self.status.lock().unwrap().clone();
+                self.show(Progress::Status(format!("{s}, знаков: {n}")));
+            }
+        };
+        match &self.client {
+            Some(c) => ai::once(c.clone(), self.cfg.chat_model.clone(), q, on).await,
+            None => {
+                let link = self.sh.engine.link(Role::Chat, &self.cfg.local_chat, self.cfg.gpu, |s| self.show(Progress::Status(s))).await?;
+                local::once(link, q, on).await
+            }
+        }
+    }
+
+    /// Правка кода по просьбе: новый текст и пояснение.
+    async fn edit(&self, code: &str, request: &str) -> Result<(String, String), String> {
+        let sh = &self.sh;
+        let check = self.cfg.check && bsl::installed();
+        if check {
+            let s = sh.clone();
+            sh.rt.spawn(async move { s.checker.warm().await });
+        }
+        let local = self.client.is_none();
+        let mut background = String::new();
+        if let Some(root) = project_dir(&self.cfg) {
+            let (q, limit) = (format!("{request}\n{code}"), if local { 2500 } else { 20_000 });
+            let (names, facts) = tokio::task::spawn_blocking(move || crate::project::related(&root, &q, limit)).await.unwrap_or_default();
+            if !facts.is_empty() {
+                background = format!("Сведения из конфигурации, имена бери отсюда:\n{facts}\n\n");
+            }
+            if !names.is_empty() {
+                self.progress(Progress::Tool(format!("Из выгрузки: {names}")));
+            }
+        }
+        if self.cfg.style {
+            background.push_str(&samples::library().style(&format!("{request}\n{code}"), if local { 1500 } else { 12_000 }).1);
+        }
+        let task = edit::Task { text: code, request, background: &background, limit: if local { 7500 } else { 200_000 } };
+        let r = edit::run(task, check.then_some(&sh.checker), |p| self.progress(p), |q| self.clone().ask(q)).await;
+        if check {
+            let s = sh.clone();
+            sh.rt.spawn(async move { s.checker.stop_when_idle().await });
+        }
+        r
+    }
+}
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -297,7 +531,21 @@ impl App {
             completion: Mutex::new(None),
             engine: Engine::new(),
             checker: Checker::default(),
+            updating: Default::default(),
         });
+        if update::installed() {
+            let s = sh.clone();
+            sh.rt.spawn(async move {
+                // Запуск не замедляем: сначала движок, потом сеть.
+                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                loop {
+                    if s.cfg.lock().unwrap().update {
+                        s.check_update();
+                    }
+                    tokio::time::sleep(update::EVERY).await;
+                }
+            });
+        }
         let s = sh.clone();
         let dock_thread = std::thread::spawn(move || {
             // Окно создаёт eframe, находим его по заголовку в своём процессе.
@@ -311,6 +559,22 @@ impl App {
         });
         let (k, e) = (sh.clone(), sh.clone());
         std::thread::spawn(move || popup::run(dock, prx, move |x| k.on_key(x), move |x| e.send(Ev::Notice(x))));
+        let (m, d) = (sh.clone(), sh.dock.clone());
+        std::thread::spawn(move || {
+            let items: Vec<(&str, Pick)> = vec![
+                ("Объяснить", Pick::Action(&ACTIONS[0])),
+                ("Найти ошибки", Pick::Action(&ACTIONS[1])),
+                ("Улучшить", Pick::Action(&ACTIONS[2])),
+                ("Написать описание", Pick::Action(&ACTIONS[3])),
+                ("Оптимизировать запрос", Pick::Action(&ACTIONS[4])),
+                ("", Pick::None),
+                ("Изменить по просьбе...", Pick::Edit),
+                ("Спросить о коде...", Pick::Ask),
+                ("Открыть в редакторе", Pick::Window),
+                ("Дополнить у каретки", Pick::Complete),
+            ];
+            menu::run(d, items.iter().map(|i| i.0).collect(), || m.cfg.lock().unwrap().menu, |i| m.send(Ev::Pick(items[i].1)));
+        });
         let notice = warn.or_else(|| if backend == Backend::Claude { ai::client().err() } else { None });
         Self {
             sh,
@@ -327,6 +591,12 @@ impl App {
             notice,
             settings: Default::default(),
             focus: false,
+            mode: None,
+            made: None,
+            update: State::Idle,
+            desk: None,
+            applying: false,
+            loading: 0,
             host_title: None,
             version: None,
             dragging: false,
@@ -335,9 +605,10 @@ impl App {
         }
     }
 
-    fn attach(&mut self, kind: Kind, text: String) {
-        self.attached.retain(|a| a.kind != kind);
-        self.attached.push(Attachment { kind, text });
+    fn attach(&mut self, kind: Kind, (text, title): (String, String)) {
+        // Метод и модуль, взятые сами, заменяют прежнее вложение.
+        self.attached.retain(|a| a.kind != kind && kind != Kind::Auto && a.kind != Kind::Auto);
+        self.attached.push(Attachment { kind, title, text });
     }
 
     fn events(&mut self) {
@@ -362,14 +633,109 @@ impl App {
                     self.apply(&ctx, c);
                 }
                 Ev::Ask(Ok(Some(t)), a) => {
-                    self.attach(Kind::Selection, t);
                     self.notice = None;
-                    self.ask(a.prompt.to_owned(), Some(a.name));
+                    // Действие работает со своим кодом, прежний режим ему мешает.
+                    if self.running.is_none() {
+                        self.mode = None;
+                        self.attached.clear();
+                        self.attach(Kind::Auto, t);
+                        if a.edit { self.edit(a.prompt.to_owned(), Some(a.name)) } else { self.ask(a.prompt.to_owned(), Some(a.name)) }
+                    }
                 }
-                Ev::Attach(_, Ok(None)) | Ev::Ask(Ok(None), _) => {
+                Ev::Edit(Ok(Some(t))) => {
+                    self.notice = None;
+                    self.attached.clear();
+                    self.attach(Kind::Auto, t);
+                    self.mode = Some(Mode::Edit);
+                    self.focus = true;
+                }
+                Ev::Pick(p) => match p {
+                    Pick::Action(a) => self.sh.grab(Kind::Auto, move |r| Ev::Ask(r, a)),
+                    Pick::Edit => self.sh.grab(Kind::Auto, Ev::Edit),
+                    Pick::Ask => {
+                        self.mode = None;
+                        self.sh.grab(Kind::Auto, |r| Ev::Attach(Kind::Auto, r));
+                    }
+                    Pick::Complete => self.sh.start_completion(),
+                    Pick::Window => self.sh.grab(Kind::Auto, Ev::Open),
+                    Pick::None => {}
+                },
+                Ev::Edited(id, r) if self.running.as_ref().is_some_and(|r| r.0 == id) => {
+                    self.running = None;
+                    match r {
+                        Ok(b) => {
+                            let (review, note) = *b;
+                            let at = if matches!(self.msgs.last(), Some(Msg::Check(..))) { self.msgs.len() - 1 } else { self.msgs.len() };
+                            if !note.is_empty() {
+                                self.msgs.insert(at, Msg::Bot(note));
+                            }
+                            if !review.hunks.is_empty() {
+                                self.msgs.insert(at + !matches!(self.msgs.get(at), None | Some(Msg::Check(..))) as usize, Msg::Review(Box::new(review)));
+                            }
+                        }
+                        Err(e) => self.msgs.push(Msg::Error(e)),
+                    }
+                }
+                Ev::Applied(i, r) => {
+                    self.applying = false;
+                    match r {
+                        Ok(new) => {
+                            if let Some(Msg::Review(old)) = self.msgs.get_mut(i).filter(|m| matches!(m, Msg::Review(o) if o.original == new.original)) {
+                                *old = new;
+                            }
+                        }
+                        Err(e) => self.notice = Some(e),
+                    }
+                }
+                Ev::Sample(r) => {
+                    self.loading = self.loading.saturating_sub(1);
+                    match r {
+                        Ok(s) => {
+                            self.msgs.push(Msg::Sample(s.clone(), None));
+                            if self.running.is_none() {
+                                self.mode = Some(Mode::Sample(s));
+                                self.focus = true;
+                            }
+                        }
+                        Err(e) => self.notice = Some(e),
+                    }
+                }
+                Ev::Findings(name, list) => {
+                    for m in &mut self.msgs {
+                        if let Msg::Sample(s, f @ None) = m
+                            && s.name == name
+                        {
+                            *f = Some(list.clone());
+                        }
+                    }
+                }
+                Ev::Open(Ok(Some((text, title)))) => {
+                    self.notice = None;
+                    self.open_editor(title, text.clone(), &text);
+                }
+                Ev::Editor(m) => self.editor_event(m),
+                Ev::EditorEdit(r) => {
+                    if let Some(d) = &mut self.desk {
+                        d.task = None;
+                        let m = match r {
+                            Ok((old, new, note)) => serde_json::json!({"type": "answer", "text": note, "bad": false, "hunks": window::hunks(&patch::diff(&old, &new))}),
+                            Err(e) => serde_json::json!({"type": "answer", "text": e, "bad": true, "hunks": []}),
+                        };
+                        d.win.send(m);
+                    }
+                }
+                Ev::EditorSaved(r) => {
+                    if let Some(d) = &mut self.desk {
+                        d.win.send(serde_json::json!({"type": "saved", "text": r.as_ref().ok(), "error": r.as_ref().err()}));
+                        if let Ok(t) = r {
+                            d.base = t;
+                        }
+                    }
+                }
+                Ev::Attach(_, Ok(None)) | Ev::Ask(Ok(None), _) | Ev::Edit(Ok(None)) | Ev::Open(Ok(None)) => {
                     self.notice = Some("Текст не получен. Откройте модуль и выделите в нём код".into());
                 }
-                Ev::Attach(_, Err(e)) | Ev::Ask(Err(e), _) | Ev::Notice(e) => self.notice = Some(e),
+                Ev::Attach(_, Err(e)) | Ev::Ask(Err(e), _) | Ev::Edit(Err(e)) | Ev::Open(Err(e)) | Ev::Notice(e) => self.notice = Some(e),
                 Ev::Progress(id, p) if self.running.as_ref().is_some_and(|r| r.0 == id) => match p {
                     Progress::Text(t) => {
                         self.status = "Отвечаю".into();
@@ -399,7 +765,25 @@ impl App {
                         Err(e) => self.msgs.push(Msg::Error(e)),
                     }
                 }
-                Ev::Progress(..) | Ev::Done(..) | Ev::Answered(..) => {}
+                Ev::Made(id, r) if self.running.as_ref().is_some_and(|r| r.0 == id) => {
+                    self.running = None;
+                    match r {
+                        Ok(m) => {
+                            self.made = Some(m.clone());
+                            // Итог проверки пришёл раньше карточки, а читать его удобнее под ней.
+                            let at = if matches!(self.msgs.last(), Some(Msg::Check(..))) { self.msgs.len() - 1 } else { self.msgs.len() };
+                            self.msgs.insert(at, Msg::Made(m));
+                        }
+                        Err(e) => self.msgs.push(Msg::Error(e)),
+                    }
+                }
+                // Готовое обновление не заслоняем неудачной повторной проверкой.
+                Ev::Update(s) => {
+                    if !(matches!(self.update, State::Ready(_)) && matches!(s, State::Checking | State::Failed(_))) {
+                        self.update = s;
+                    }
+                }
+                Ev::Progress(..) | Ev::Done(..) | Ev::Answered(..) | Ev::Made(..) | Ev::Edited(..) => {}
                 Ev::FocusInput => self.focus = true,
             }
         }
@@ -424,12 +808,21 @@ impl App {
         let mut question = String::new();
         let mut names = vec![];
         for a in self.attached.drain(..) {
-            let (tag, name) = match a.kind {
-                Kind::Selection => ("выделенный_код", "выделение"),
-                Kind::Module => ("модуль", "модуль"),
-            };
-            question.push_str(&format!("<{tag}>\n{}\n</{tag}>\n\n", a.text));
-            names.push(format!("{name}, строк: {}", a.text.lines().count()));
+            let tag = if a.title == "выделение" { "выделенный_код" } else { "модуль" };
+            // Большой модуль в память локальной модели не помещается: берём то, что относится к вопросу.
+            let code = if client.is_none() { patch::focus(&a.text, &text, 9000) } else { a.text.clone() };
+            question.push_str(&format!("<{tag}>\n{code}\n</{tag}>\n\n"));
+            names.push(format!("{}, строк: {}", a.title, a.text.lines().count()));
+        }
+        let mut extra = String::new();
+        if let Some(Mode::Sample(s)) = &self.mode {
+            let found = self.msgs.iter().rev().find_map(|m| if let Msg::Sample(x, Some(f)) = m && x.name == s.name { Some(f.join("\n")) } else { None }).unwrap_or_default();
+            let limit = if client.is_none() { 6500 } else { 120_000 };
+            extra = format!("Вопрос о внешнем файле, который загрузил разработчик:\n<файл>\n{}\n</файл>\n{}", s.context(&text, limit), if found.is_empty() { String::new() } else { format!("Замечания автоматической проверки:\n{}\n", found.chars().take(1500).collect::<String>()) });
+            names.push(s.name.clone());
+        } else if cfg.style {
+            let limit = if client.is_none() { 2000 } else { 12_000 };
+            extra = samples::library().style(&question, limit).1;
         }
         question.push_str(&text);
         self.msgs.push(Msg::User { text: title.map_or(text, str::to_owned), attached: names.join("; ") });
@@ -462,12 +855,13 @@ impl App {
             let mut r = match (client, history) {
                 (Some(c), h) => {
                     let h = if let Memory::Claude(h) = h { h } else { vec![] };
+                    let question = if extra.is_empty() { question } else { format!("{extra}\n{question}") };
                     ai::chat(c, cfg.chat_model.clone(), version, project, h, question, progress).await.map(Memory::Claude)
                 }
                 (None, h) => {
                     let h = if let Memory::Local(h) = h { h } else { vec![] };
                     match sh.engine.link(Role::Chat, &cfg.local_chat, cfg.gpu, |s| progress(Progress::Status(s))).await {
-                        Ok(link) => local::chat(link, version, project.as_deref(), h, question, progress).await.map(Memory::Local),
+                        Ok(link) => local::chat(link, version, project.as_deref(), h, question, extra, progress).await.map(Memory::Local),
                         Err(e) => Err(e),
                     }
                 }
@@ -488,7 +882,7 @@ impl App {
                             Some(c) => drop(ai::chat(c, model, version, None, vec![], q, keep).await?),
                             None => {
                                 let link = sh.engine.link(Role::Chat, &cfg.local_chat, cfg.gpu, |_| ()).await?;
-                                local::chat(link, version, None, vec![], q, keep).await?;
+                                local::chat(link, version, None, vec![], q, String::new(), keep).await?;
                             }
                         }
                         Ok(out.into_inner().unwrap())
@@ -502,6 +896,255 @@ impl App {
             sh.send(Ev::Done(id, r));
         });
         self.running = Some((id, task.abort_handle()));
+    }
+
+    /// Создать обработку или отчёт либо изменить последний созданный.
+    fn create(&mut self, kind: spec::Kind, text: String) {
+        let text = text.trim().to_owned();
+        if text.is_empty() || self.running.is_some() {
+            return;
+        }
+        let cfg = self.sh.cfg.lock().unwrap().clone();
+        let client = match cfg.backend {
+            Backend::Local => None,
+            Backend::Claude => match ai::client() {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    self.notice = Some(e);
+                    return;
+                }
+            },
+        };
+        let (mut request, mut names) = (text.clone(), vec![]);
+        for a in self.attached.drain(..) {
+            request.push_str(&format!("\n\nПриложенный код для образца:\n{}", a.text));
+            names.push(format!("код, строк: {}", a.text.lines().count()));
+        }
+        self.msgs.push(Msg::User { text, attached: names.join("; ") });
+        self.status = "Думаю".into();
+        self.answered = false;
+        self.next_id += 1;
+        let id = self.next_id;
+        let sh = self.sh.clone();
+        let job = make::Job {
+            kind,
+            request,
+            prev: self.made.as_deref().filter(|m| m.spec.kind == kind).cloned(),
+            project: project_dir(&cfg),
+            platform: crate::onec::platform(sh.dock.host().and_then(win::exe)),
+            work: update::local().join("build"),
+            out: win::documents().join("AI-помощник 1С"),
+            style: cfg.style,
+        };
+        let task = self.sh.rt.spawn(async move {
+            let check = cfg.check && bsl::installed();
+            if check {
+                let s = sh.clone();
+                sh.rt.spawn(async move { s.checker.warm().await });
+            }
+            let asker = Asker { sh: sh.clone(), cfg: cfg.clone(), client, id, status: Default::default(), win: None };
+            let progress = |p: Progress| asker.progress(p);
+            let ask = |q: make::Query| asker.clone().ask(q);
+            let r = make::run(job, check.then_some(&sh.checker), progress, ask).await;
+            if check {
+                let s = sh.clone();
+                sh.rt.spawn(async move { s.checker.stop_when_idle().await });
+            }
+            sh.send(Ev::Made(id, r.map(Box::new)));
+        });
+        self.running = Some((id, task.abort_handle()));
+    }
+
+    /// Изменить приложенный код: ответ показываем как список правок «до/после».
+    fn edit(&mut self, text: String, title: Option<&str>) {
+        let text = text.trim().to_owned();
+        if text.is_empty() || self.running.is_some() {
+            return;
+        }
+        let Some(code) = self.attached.pop() else {
+            // Код ещё не взят: берём его сейчас, просьба остаётся в поле ввода.
+            self.notice = Some("Выберите в модуле метод или фрагмент и нажмите «Изменить»".into());
+            return;
+        };
+        self.attached.clear();
+        let cfg = self.sh.cfg.lock().unwrap().clone();
+        let client = match cfg.backend {
+            Backend::Local => None,
+            Backend::Claude => match ai::client() {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    self.notice = Some(e);
+                    self.attached.push(code);
+                    return;
+                }
+            },
+        };
+        self.msgs.push(Msg::User { text: title.map_or(text.clone(), str::to_owned), attached: format!("{}, строк: {}", code.title, code.text.lines().count()) });
+        self.status = "Думаю".into();
+        self.answered = false;
+        self.next_id += 1;
+        let id = self.next_id;
+        let sh = self.sh.clone();
+        let task = self.sh.rt.spawn(async move {
+            let asker = Asker { sh: sh.clone(), cfg: cfg.clone(), client, id, status: Default::default(), win: None };
+            let r = asker.edit(&code.text, &text).await;
+            let mark = cfg.mark.then(|| (cfg.mark_template.clone(), Stamp::now()));
+            sh.send(Ev::Edited(id, r.map(|(new, note)| Box::new((Review::new(code.title, code.text, &new, mark), note)))));
+        });
+        self.running = Some((id, task.abort_handle()));
+    }
+
+    /// Показать код в окне редактора. `base` стоит в модуле, `offer`: он же с предложенными правками.
+    fn open_editor(&mut self, title: String, base: String, offer: &str) {
+        let dark = self.sh.ctx.global_style().visuals.dark_mode;
+        let open = serde_json::json!({"type": "open", "title": title, "text": base, "hunks": window::hunks(&patch::diff(&base, offer)), "dark": dark});
+        if let Some(d) = &mut self.desk {
+            if let Some(t) = d.task.take() {
+                t.abort();
+            }
+            if !d.ready || d.win.send(open.clone()) {
+                (d.open, d.title, d.base) = (open, title, base);
+                return;
+            }
+        }
+        let host = self.sh.dock.host().map(|h| h.rect()).unwrap_or(windows::Win32::Foundation::RECT { left: 100, top: 80, right: 1100, bottom: 780 });
+        let near = windows::Win32::Foundation::RECT { left: host.left.max(0) + 60, top: host.top.max(0) + 60, right: host.right - 40, bottom: host.bottom - 40 };
+        let sh = self.sh.clone();
+        self.desk = Some(Desk { win: window::open(near, dark, move |m| sh.send(Ev::Editor(m))), ready: false, open, title, base, task: None });
+    }
+
+    fn editor_event(&mut self, m: window::From) {
+        use window::From;
+        let Some(d) = &mut self.desk else { return };
+        let (sh, win) = (self.sh.clone(), d.win.clone());
+        let cfg = sh.cfg.lock().unwrap().clone();
+        match m {
+            From::Ready => {
+                d.ready = true;
+                win.send(d.open.clone());
+                if let Some(root) = project_dir(&cfg) {
+                    sh.rt.spawn_blocking(move || win.send(serde_json::json!({"type": "names", "names": crate::project::index(&root).managers()})));
+                }
+            }
+            From::Lint { text, n } => {
+                if cfg.check && bsl::installed() {
+                    sh.clone().rt.spawn(async move {
+                        let mut found = sh.checker.look(&text).await.unwrap_or_default();
+                        for line in crate::lint::queries_in_loops(&text) {
+                            if !found.iter().any(|p| p.line == line) {
+                                found.push(bsl::Problem { line, text: "Запрос выполняется в цикле".into(), fix: true });
+                            }
+                        }
+                        let list: Vec<_> = found.iter().map(|p| serde_json::json!({"line": p.line, "text": p.text, "fix": p.fix})).collect();
+                        win.send(serde_json::json!({"type": "markers", "n": n, "list": list}));
+                        sh.checker.stop_when_idle().await;
+                    });
+                }
+            }
+            From::Ask { request, text, from, to } => {
+                let client = match cfg.backend {
+                    Backend::Local => None,
+                    Backend::Claude => match ai::client() {
+                        Ok(c) => Some(c),
+                        Err(e) => return sh.send(Ev::EditorEdit(Err(e))),
+                    },
+                };
+                let task = self.sh.rt.spawn(async move {
+                    let asker = Asker { sh: sh.clone(), cfg, client, id: 0, status: Default::default(), win: Some(win) };
+                    let part = if to > from { patch::lines_of(&text, from, to) } else { text.clone() };
+                    let r = asker.edit(&part, &request).await.map(|(new, note)| {
+                        let new = if to > from {
+                            let all: Vec<&str> = text.split('\n').collect();
+                            [&all[..from], &new.split('\n').collect::<Vec<_>>(), &all[to.min(all.len())..]].concat().join("\n")
+                        } else {
+                            new
+                        };
+                        (text, new, note)
+                    });
+                    sh.send(Ev::EditorEdit(r));
+                });
+                d.task = Some(task.abort_handle());
+            }
+            From::Stop => {
+                if let Some(t) = d.task.take() {
+                    t.abort();
+                }
+                win.send(serde_json::json!({"type": "answer", "text": "Остановлено", "bad": false, "hunks": []}));
+            }
+            From::Save { text } => {
+                let mark = cfg.mark.then(|| (cfg.mark_template.clone(), Stamp::now()));
+                let mut review = Review::new(d.title.clone(), d.base.clone(), &text, mark);
+                review.set_all(Verdict::Wait, Verdict::Yes);
+                let (from, to) = (d.base.clone(), review.accepted());
+                std::thread::spawn(move || {
+                    let r = sh.dock.host().ok_or_else(|| "Конфигуратор не найден".to_owned()).and_then(|h| editor::rewrite(h, |m| patch::swap(m, &from, &to)));
+                    sh.send(Ev::EditorSaved(r.map(|_| to)));
+                });
+            }
+            From::Failed(e) => self.notice = Some(e),
+            From::Closed => {
+                if let Some(t) = d.task.take() {
+                    t.abort();
+                }
+                self.desk = None;
+            }
+        }
+    }
+
+    /// Выполнить кнопку под правкой.
+    fn review(&mut self, i: usize, act: Act) {
+        let Some(Msg::Review(r)) = self.msgs.get_mut(i) else { return };
+        let before = (**r).clone();
+        if matches!(act, Act::Window) {
+            return self.open_editor(before.title.clone(), before.accepted(), &before.offered());
+        }
+        let mut after = before.clone();
+        match act {
+            Act::Set(h, v) => after.hunks[h].verdict = v,
+            Act::All => after.set_all(Verdict::Wait, Verdict::Yes),
+            Act::Undo => {
+                after.set_all(Verdict::Yes, Verdict::No);
+                after.set_all(Verdict::Wait, Verdict::No);
+            }
+            Act::Window => {}
+        }
+        if before.accepted() == after.accepted() {
+            **r = after;
+        } else {
+            self.applying = true;
+            self.sh.rewrite(i, before, after);
+        }
+    }
+
+    /// Выбрать внешние обработки и отчёты для разбора.
+    pub fn pick_samples(&mut self) {
+        let files = rfd::FileDialog::new().set_title("Внешние обработки и отчёты").add_filter("Обработки, отчёты, модули", &["epf", "erf", "bsl"]).pick_files().unwrap_or_default();
+        if !files.is_empty() {
+            self.loading += files.len();
+            self.sh.load_samples(files);
+        }
+    }
+
+    /// Начать новую обработку или отчёт.
+    fn start_making(&mut self, kind: spec::Kind) {
+        self.mode = Some(Mode::Make(kind));
+        self.made = None;
+        self.focus = true;
+    }
+
+    /// Поставить скачанное обновление. Панель закроет себя сама и вернётся новой.
+    pub fn install_update(&mut self, ctx: &egui::Context) {
+        let State::Ready(s) = &self.update else { return };
+        match s.install(true) {
+            Ok(()) => {
+                self.update = State::Idle;
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+            }
+            Err(e) => {
+                self.notice = Some(e);
+                self.update = State::Idle;
+            }
+        }
     }
 
     pub fn pick_folder(&self) {
@@ -554,6 +1197,8 @@ impl App {
                 }
                 if look::icon_button(ui, icon::ADD, "Новый чат", self.running.is_none() && !self.msgs.is_empty()).clicked() {
                     self.msgs.clear();
+                    self.mode = None;
+                    self.made = None;
                     self.history = Memory::new(self.sh.cfg.lock().unwrap().backend);
                 }
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -586,12 +1231,45 @@ impl App {
             });
         }
         let idle = self.running.is_none();
-        if !self.msgs.is_empty() {
+        if let State::Ready(s) = &self.update {
+            let version = s.version.clone();
+            look::card(&p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(look::glyph(icon::UPDATE, 14.0, p.muted));
+                    ui.label(format!("Готова версия {version}")).on_hover_text("Поставится сама, когда вы закроете панель");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if look::primary(ui, "", "Обновить", idle).clicked() {
+                            let ctx = ui.ctx().clone();
+                            self.install_update(&ctx);
+                        }
+                    });
+                });
+            });
+        }
+        if self.loading > 0 {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.0).color(p.muted));
+                ui.label(small("1С раскладывает обработку на модули", &p));
+            });
+        }
+        if !self.msgs.is_empty() && self.mode.is_none() {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                for (k, ic, name, tip) in [(spec::Kind::Processing, icon::FORM, "Обработка", "Создать обработку с формой"), (spec::Kind::Report, icon::REPORT, "Отчёт", "Создать отчёт на СКД")] {
+                    if look::pill(ui, ic, name, idle).on_hover_text(tip).clicked() {
+                        self.start_making(k);
+                    }
+                }
+                if look::pill(ui, icon::SEARCH, "Разбор", idle && self.loading == 0).on_hover_text("Загрузить внешнюю обработку или отчёт и разобрать код").clicked() {
+                    self.pick_samples();
+                }
+                if look::pill(ui, icon::EDIT, "Изменить", idle).on_hover_text("Изменить выделенный код или метод под кареткой по вашей просьбе").clicked() {
+                    self.sh.grab(Kind::Auto, Ev::Edit);
+                }
                 for a in &ACTIONS {
                     if look::pill(ui, "", a.name, idle).on_hover_text(a.about).clicked() {
-                        self.sh.grab(Kind::Selection, move |r| Ev::Ask(r, a));
+                        self.sh.grab(Kind::Auto, move |r| Ev::Ask(r, a));
                     }
                 }
             });
@@ -599,6 +1277,7 @@ impl App {
         let stroke = if self.input_focused { Stroke::new(1.5, p.accent) } else { Stroke::new(1.0, p.line) };
         let mut send = false;
         look::card(&p).stroke(stroke).corner_radius(CornerRadius::same(12)).show(ui, |ui| {
+            self.mode_chip(ui);
             self.attachments(ui);
             // consume_key не различает Enter и Shift+Enter, проверяем Shift сами.
             send = self.input_focused && ui.input_mut(|i| !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
@@ -608,7 +1287,13 @@ impl App {
                         .desired_rows(2)
                         .desired_width(f32::INFINITY)
                         .frame(Frame::NONE)
-                        .hint_text("Спросите о коде или опишите, что написать"),
+                        .hint_text(match (&self.mode, &self.made) {
+                            (None, _) => "Спросите о коде или опишите, что написать",
+                            (Some(Mode::Sample(_)), _) => "Спросите об этой обработке",
+                            (Some(Mode::Edit), _) | (_, Some(_)) => "Что изменить?",
+                            (Some(Mode::Make(spec::Kind::Processing)), _) => "Что делает обработка, какие поля и кнопки на форме",
+                            (Some(Mode::Make(spec::Kind::Report)), _) => "Какие данные, из каких регистров или документов, группировки и отборы",
+                        }),
                 )
             });
             if std::mem::take(&mut self.focus) {
@@ -640,11 +1325,44 @@ impl App {
         });
         if send && self.running.is_none() && !self.input.trim().is_empty() {
             let text = self.input.clone();
-            self.ask(text, None);
+            match self.mode {
+                Some(Mode::Make(k)) => self.create(k, text),
+                Some(Mode::Edit) => self.edit(text, None),
+                Some(Mode::Sample(_)) | None => self.ask(text, None),
+            }
             if self.running.is_some() {
                 self.input.clear();
             }
         }
+    }
+
+    /// Что будет создано или изменено следующим сообщением.
+    fn mode_chip(&mut self, ui: &mut egui::Ui) {
+        let Some(mode) = &self.mode else { return };
+        let p = look::pal(ui);
+        let (ic, name) = match (mode, &self.made) {
+            (Mode::Edit, _) => (icon::EDIT, "Изменить код".to_owned()),
+            (Mode::Sample(s), _) => (icon::SEARCH, format!("Разбор: {}", s.name)),
+            (Mode::Make(k), Some(m)) => (if *k == spec::Kind::Report { icon::REPORT } else { icon::FORM }, format!("Правка: {}", m.spec.title)),
+            (Mode::Make(spec::Kind::Report), None) => (icon::REPORT, "Новый отчёт на СКД".into()),
+            (Mode::Make(spec::Kind::Processing), None) => (icon::FORM, "Новая обработка".into()),
+        };
+        let idle = self.running.is_none();
+        Frame::new().fill(p.raised).corner_radius(CornerRadius::same(7)).inner_margin(Margin { left: 8, right: 2, top: 0, bottom: 0 }).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(look::glyph(ic, 12.5, p.muted));
+                let w = ui.available_width() - 34.0;
+                ui.scope(|ui| {
+                    ui.set_max_width(w);
+                    ui.add(egui::Label::new(RichText::new(name).size(12.5)).truncate());
+                });
+                if look::icon_button(ui, icon::CLOSE, "Вернуться к вопросам о коде", idle).clicked() {
+                    self.mode = None;
+                    self.made = None;
+                }
+            });
+        });
     }
 
     fn attachments(&mut self, ui: &mut egui::Ui) {
@@ -655,7 +1373,11 @@ impl App {
         let mut drop = None;
         ui.horizontal_wrapped(|ui| {
             for (i, a) in self.attached.iter().enumerate() {
-                let (ic, name) = if a.kind == Kind::Selection { (icon::CODE, "Выделение") } else { (icon::DOCUMENT, "Модуль") };
+                let ic = if a.title == "модуль" { icon::DOCUMENT } else { icon::CODE };
+                let mut name = a.title.clone();
+                if let Some(c) = name.get(..2) {
+                    name = c.to_uppercase() + &name[2..];
+                }
                 Frame::new().fill(p.raised).corner_radius(CornerRadius::same(7)).inner_margin(Margin { left: 8, right: 2, top: 0, bottom: 0 }).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
@@ -707,12 +1429,29 @@ impl App {
     fn welcome(&mut self, ui: &mut egui::Ui) {
         let p = look::pal(ui);
         ui.add_space(14.0);
+        ui.label(RichText::new("Создать").font(FontId::new(20.0, look::bold())));
+        ui.add_space(4.0);
+        for (k, ic, name, about) in [
+            (spec::Kind::Processing, icon::FORM, "Обработку", "Форма, реквизиты, таблицы, кнопки и модули"),
+            (spec::Kind::Report, icon::REPORT, "Отчёт", "Запрос, схема компоновки, группировки и отборы"),
+        ] {
+            if look::row_button(ui, ic, name, about, self.mode == Some(Mode::Make(k)), true).clicked() {
+                self.start_making(k);
+            }
+        }
+        if look::row_button(ui, icon::SEARCH, "Разобрать готовую", "Код внешней обработки или отчёта, .epf и .erf", false, self.loading == 0).clicked() {
+            self.pick_samples();
+        }
+        ui.add_space(14.0);
         ui.label(RichText::new("Что сделать с кодом?").font(FontId::new(20.0, look::bold())));
-        ui.label(RichText::new("Выделите фрагмент в модуле и выберите действие или задайте вопрос внизу.").color(p.muted));
+        ui.label(RichText::new("Поставьте каретку в метод или выделите фрагмент и выберите действие. То же меню в конфигураторе: Ctrl и правая кнопка мыши.").color(p.muted));
         ui.add_space(8.0);
+        if look::row_button(ui, icon::EDIT, "Изменить", "По вашей просьбе, со списком правок", false, true).clicked() {
+            self.sh.grab(Kind::Auto, Ev::Edit);
+        }
         for a in &ACTIONS {
             if look::row_button(ui, a.icon, a.name, a.about, false, true).clicked() {
-                self.sh.grab(Kind::Selection, move |r| Ev::Ask(r, a));
+                self.sh.grab(Kind::Auto, move |r| Ev::Ask(r, a));
             }
         }
         ui.add_space(8.0);
@@ -736,6 +1475,8 @@ impl App {
         }
         let p = look::pal(ui);
         ui.spacing_mut().item_spacing.y = 10.0;
+        let mut act = None;
+        let mut study = None;
         for (i, m) in self.msgs.iter().enumerate() {
             ui.push_id(i, |ui| match m {
                 Msg::User { text, attached } => {
@@ -772,6 +1513,17 @@ impl App {
                         ui.label(RichText::new(t).color(p.error));
                     });
                 }
+                Msg::Made(m) => self.made_card(ui, m),
+                Msg::Review(r) => {
+                    if let Some(a) = self.review_card(ui, r) {
+                        act = Some((i, a));
+                    }
+                }
+                Msg::Sample(s, found) => {
+                    if self.sample_card(ui, s, found.as_deref()) {
+                        study = Some(s.clone());
+                    }
+                }
                 Msg::Bot(t) => {
                     for (j, part) in markup::split(t).into_iter().enumerate() {
                         ui.push_id(j, |ui| self.part(ui, part));
@@ -779,11 +1531,188 @@ impl App {
                 }
             });
         }
+        if let Some((i, a)) = act {
+            self.review(i, a);
+        }
+        if let Some(s) = study {
+            self.mode = Some(Mode::Sample(s));
+            self.ask("Разбери этот файл: что он делает, как устроен, какие в коде ошибки и риски, что стоит улучшить в первую очередь. Называй методы и строки.".into(), Some("Разобрать"));
+        }
         if self.running.is_some() {
             ui.horizontal_top(|ui| {
                 ui.add(egui::Spinner::new().size(15.0).color(p.muted));
                 ui.add(egui::Label::new(RichText::new(&self.status).size(13.0).color(p.muted)).wrap());
             });
+        }
+    }
+
+    /// Правки «до/после» с кнопками. Возвращает нажатую.
+    fn review_card(&self, ui: &mut egui::Ui, r: &Review) -> Option<Act> {
+        let p = look::pal(ui);
+        let mut act = None;
+        let free = !self.applying && self.running.is_none();
+        let (wait, yes) = (r.count(Verdict::Wait), r.count(Verdict::Yes));
+        look::card(&p).corner_radius(CornerRadius::same(10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(look::glyph(icon::EDIT, 14.0, p.muted));
+                ui.label(RichText::new(format!("Правки: {}", r.hunks.len())).font(FontId::new(14.0, look::bold())));
+                ui.label(small(&r.title, &p));
+            });
+            ui.horizontal_wrapped(|ui| {
+                if wait > 0 && look::primary(ui, icon::CHECK, if wait == r.hunks.len() { "Принять всё" } else { "Принять остальные" }, free).on_hover_text("Записать в модуль. Отмена: Ctrl+Z").clicked() {
+                    act = Some(Act::All);
+                }
+                if yes > 0 && look::pill(ui, icon::UNDO, "Вернуть исходный", free).clicked() {
+                    act = Some(Act::Undo);
+                } else if yes == 0 && wait > 0 && look::pill(ui, icon::CLOSE, "Отклонить всё", free).clicked() {
+                    act = Some(Act::Undo);
+                }
+                if look::pill(ui, icon::WINDOW, "В редакторе", free).on_hover_text("Открыть код и правки в большом окне").clicked() {
+                    act = Some(Act::Window);
+                }
+            });
+        });
+        for (i, h) in r.hunks.iter().enumerate() {
+            let on = h.verdict != Verdict::No;
+            Frame::new().fill(p.code_bg).stroke(Stroke::new(1.0, p.line)).corner_radius(CornerRadius::same(10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                Frame::new().inner_margin(Margin { left: 12, right: 6, top: 5, bottom: 5 }).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(small(format!("строка {}", h.at + 1), &p));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            match h.verdict {
+                                Verdict::Wait => {
+                                    if look::pill(ui, icon::CHECK, "Принять", free).clicked() {
+                                        act = Some(Act::Set(i, Verdict::Yes));
+                                    }
+                                    if look::pill(ui, "", "Отклонить", free).clicked() {
+                                        act = Some(Act::Set(i, Verdict::No));
+                                    }
+                                }
+                                Verdict::Yes => {
+                                    if look::pill(ui, icon::UNDO, "Отменить", free).clicked() {
+                                        act = Some(Act::Set(i, Verdict::No));
+                                    }
+                                    ui.label(RichText::new("Принято").size(12.5).color(p.ok));
+                                }
+                                Verdict::No => {
+                                    if look::pill(ui, "", "Вернуть", free).clicked() {
+                                        act = Some(Act::Set(i, Verdict::Wait));
+                                    }
+                                    ui.label(small("Отклонено", &p));
+                                }
+                            }
+                        });
+                    });
+                });
+                egui::ScrollArea::horizontal().id_salt(i).show(ui, |ui| {
+                    let mut wide = ui.available_width();
+                    let rows: Vec<(bool, Arc<egui::Galley>)> = h
+                        .old
+                        .iter()
+                        .map(|l| (false, l))
+                        .chain(h.new.iter().map(|l| (true, l)))
+                        .map(|(new, l)| (new, ui.painter().layout_job(markup::highlight(&format!("{} {l}", if new { '+' } else { '\u{2212}' }), 13.0, &p))))
+                        .collect();
+                    wide = rows.iter().map(|r| r.1.size().x + 24.0).fold(wide, f32::max);
+                    for (new, g) in rows {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(wide, g.size().y + 2.0), egui::Sense::hover());
+                        let tint = if new { p.added } else { p.removed };
+                        ui.painter().rect_filled(rect, 0.0, if on { tint } else { tint.gamma_multiply(0.35) });
+                        ui.painter().galley(rect.min + egui::vec2(12.0, 1.0), g, p.ink);
+                    }
+                    ui.add_space(8.0);
+                });
+            });
+        }
+        act
+    }
+
+    /// Загруженная обработка: состав и замечания. Возвращает true, если просят разобрать.
+    fn sample_card(&self, ui: &mut egui::Ui, s: &Sample, found: Option<&[String]>) -> bool {
+        let p = look::pal(ui);
+        let mut go = false;
+        look::card(&p).corner_radius(CornerRadius::same(10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                ui.label(look::glyph(if s.report { icon::REPORT } else { icon::FORM }, 17.0, p.muted));
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.add(egui::Label::new(RichText::new(&s.name).font(FontId::new(15.0, look::bold()))).wrap());
+                    let lines: usize = s.modules.iter().map(|m| m.text.lines().count()).sum();
+                    ui.label(small(format!("{}, модулей: {}, методов: {}, строк: {lines}", if s.report { "Внешний отчёт" } else { "Внешняя обработка" }, s.modules.len(), s.methods()), &p));
+                });
+            });
+            if !s.about.is_empty() {
+                ui.add(egui::Label::new(RichText::new(&s.about).size(13.0)).wrap());
+            }
+            for c in &s.closed {
+                ui.add(egui::Label::new(RichText::new(c).size(13.0).color(p.error)).wrap());
+            }
+            match found {
+                None => drop(ui.label(small("Проверяю код", &p))),
+                Some([]) => drop(ui.label(RichText::new("Проверка не нашла ошибок").size(13.0).color(p.ok))),
+                Some(f) => {
+                    egui::CollapsingHeader::new(RichText::new(format!("Замечания проверки: {}", f.len())).size(13.0)).id_salt("found").default_open(f.len() < 6).show(ui, |ui| {
+                        for t in f.iter().take(40) {
+                            ui.add(egui::Label::new(RichText::new(t).size(13.0)).wrap());
+                        }
+                    });
+                }
+            }
+            ui.horizontal(|ui| go = look::primary(ui, icon::SEARCH, "Разобрать", self.running.is_none()).clicked());
+        });
+        for (i, m) in s.modules.iter().enumerate() {
+            egui::CollapsingHeader::new(RichText::new(&m.title).size(13.0)).id_salt(i).show(ui, |ui| {
+                // Очень длинный модуль целиком в панели только тормозит.
+                let code = m.text.lines().take(1500).collect::<Vec<_>>().join("\n");
+                self.part(ui, Part::Code { lang: "bsl".into(), code })
+            });
+        }
+        go
+    }
+
+    /// Созданный объект: состав, файл и тексты модулей.
+    fn made_card(&self, ui: &mut egui::Ui, m: &Made) {
+        let p = look::pal(ui);
+        let report = m.spec.kind == spec::Kind::Report;
+        look::card(&p).corner_radius(CornerRadius::same(10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                ui.label(look::glyph(if report { icon::REPORT } else { icon::FORM }, 17.0, p.muted));
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.add(egui::Label::new(RichText::new(&m.spec.title).font(FontId::new(15.0, look::bold()))).wrap());
+                    let file = m.path.as_ref().and_then(|p| p.file_name()).map_or("Файл не собран".into(), |f| f.to_string_lossy().into_owned());
+                    ui.label(small(file, &p));
+                });
+            });
+            for (name, text) in make::summary(&m.spec) {
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(84.0, 16.0), egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                        ui.set_min_width(84.0);
+                        ui.label(RichText::new(name).size(13.0).color(p.muted));
+                    });
+                    ui.add(egui::Label::new(RichText::new(text).size(13.0)).wrap());
+                });
+            }
+            if let Some(path) = &m.path {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    if look::primary(ui, icon::OPEN, "Открыть в конфигураторе", self.host_title.is_some()).clicked() {
+                        self.sh.open_file(path.clone());
+                    }
+                    if look::quiet_button(ui, icon::FOLDER, "Показать файл").clicked() {
+                        win::reveal(path);
+                    }
+                });
+            }
+        });
+        for (name, code) in make::sources(m) {
+            egui::CollapsingHeader::new(RichText::new(name).size(13.0)).id_salt(name).show(ui, |ui| self.part(ui, Part::Code { lang: "bsl".into(), code }));
         }
     }
 
@@ -845,8 +1774,21 @@ impl App {
             Msg::User { text: "А если цены нет на дату документа? Напиши вариант с ценой по умолчанию из справочника".into(), attached: String::new() },
             Msg::Error("Приложенный код не помещается в память локальной модели. Выделите одну процедуру вместо всего модуля.".into()),
         ];
-        self.attached.push(Attachment { kind: Kind::Selection, text: "А\nБ\nВ".into() });
-        self.notice = Some("Текст не получен. Откройте модуль и выделите в нём код".into());
+        let mut spec: spec::Spec = serde_json::from_str(r#"{"имя":"ЗагрузкаЦен","заголовок":"Загрузка цен из Excel","реквизиты":[{"имя":"ИмяФайла","заголовок":"Файл","тип":"Файл"},{"имя":"ВидЦен","тип":"СправочникСсылка.ВидыЦен"},{"имя":"Дата","тип":"Дата"}],"табличные_части":[{"имя":"Товары","колонки":[{"имя":"Номенклатура","тип":"СправочникСсылка.Номенклатура"},{"имя":"Количество","тип":"Число(15,3)"},{"имя":"Цена","тип":"Число(15,2)"},{"имя":"Сумма","тип":"Число(15,2)"}]}],"команды":[{"имя":"Загрузить","что_делает":"а","читает_файл":true},{"имя":"ЗаписатьЦены","что_делает":"б"}],"при_изменении":[{"поле":"Товары.Цена","что_делает":"в"}]}"#).unwrap();
+        spec.normalize();
+        let made = Box::new(Made { spec, code: Default::default(), path: Some("C:\\ЗагрузкаЦен.epf".into()) });
+        self.msgs.push(Msg::User { text: "Обработка: загрузить цены из Excel и записать в регистр".into(), attached: String::new() });
+        self.msgs.push(Msg::Made(made.clone()));
+        self.msgs.push(Msg::Check(true, "Проверка кода пройдена".into()));
+        self.made = Some(made);
+        let old = "Процедура Заполнить()\n\tДля Каждого Стр Из Товары Цикл\n\t\tСтр.Сумма = Стр.Цена * Стр.Количество;\n\tКонецЦикла;\nКонецПроцедуры";
+        let new = old.replace("\tДля", "\tЕсли Товары.Количество() = 0 Тогда\n\t\tВозврат;\n\tКонецЕсли;\n\tДля").replace("Стр.Цена * Стр.Количество", "Окр(Стр.Цена * Стр.Количество, 2)");
+        let mut review = Review::new("метод Заполнить".into(), old.into(), &new, None);
+        review.hunks[0].verdict = Verdict::Yes;
+        self.msgs.push(Msg::User { text: "Округли сумму и не считай пустую таблицу".into(), attached: "метод Заполнить, строк: 5".into() });
+        self.msgs.push(Msg::Review(Box::new(review)));
+        self.mode = Some(Mode::Edit);
+        self.attached.push(Attachment { kind: Kind::Auto, title: "метод Заполнить".into(), text: "А\nБ\nВ".into() });
     }
 
     /// Левая кромка панели меняет её ширину.
@@ -892,6 +1834,11 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        if let State::Ready(s) = &self.update
+            && self.sh.cfg.lock().unwrap().update
+        {
+            let _ = s.install(false);
+        }
         self.sh.dock.stop.store(true, SeqCst);
         // Окно панели принадлежит этому потоку: ждём, но не дольше секунды.
         if let Some(t) = self.dock_thread.take() {
