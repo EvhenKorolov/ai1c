@@ -1,0 +1,26 @@
+# Проверка при каждой отправке кода: собирается ли программа и проходят ли тесты.
+# Тесты, которым нужны сама 1С, модели или папка dist, помечены ignore и здесь не запускаются.
+name: Проверка
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - name: Страница панели
+        shell: bash
+        run: for f in assets/editor/*.js; do node --check "$f"; done
+      - name: Тесты
+        run: cargo test --locked

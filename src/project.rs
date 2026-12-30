@@ -176,11 +176,23 @@ pub fn kinds() -> impl Iterator<Item = (&'static str, &'static str)> {
 #[derive(Default)]
 pub struct Index {
     root: PathBuf,
+    /// Какой выгрузке он соответствует.
+    stamp: Stamp,
     pub config: String,
     pub objects: Vec<Object>,
     /// Вид и имя строчными буквами: место в списке.
     places: std::collections::HashMap<(&'static str, String), usize>,
 }
+
+/// Время файлов, которые 1С пишет в конце каждой выгрузки, полной и частичной.
+type Stamp = [Option<std::time::SystemTime>; 2];
+
+fn stamp(root: &Path) -> Stamp {
+    ["ConfigDumpInfo.xml", "Configuration.xml"].map(|f| std::fs::metadata(root.join(f)).and_then(|m| m.modified()).ok())
+}
+
+/// Кому сообщить, что выгрузку перечитали.
+pub static RENEWED: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
 
 static INDEX: std::sync::Mutex<Option<std::sync::Arc<Index>>> = std::sync::Mutex::new(None);
 
@@ -207,6 +219,7 @@ pub fn index(root: &Path) -> std::sync::Arc<Index> {
     let root = &resolve(root, "").unwrap_or_else(|_| root.to_owned());
     let mut slot = INDEX.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(i) = slot.as_ref().filter(|i| i.root == *root) {
+        watch(i);
         return i.clone();
     }
     let i = std::sync::Arc::new(Index::build(root));
@@ -222,6 +235,7 @@ pub fn ready(root: &Path) -> Option<std::sync::Arc<Index>> {
     if let Ok(slot) = INDEX.try_lock()
         && let Some(i) = slot.as_ref().filter(|i| i.root == root)
     {
+        watch(i);
         return Some(i.clone());
     }
     if !BUILDING.swap(true, SeqCst) {
@@ -233,7 +247,46 @@ pub fn ready(root: &Path) -> Option<std::sync::Arc<Index>> {
     None
 }
 
-/// После новой выгрузки в ту же папку.
+/// Заметить новую выгрузку в ту же папку. Пока она читается, работает прежний указатель.
+fn watch(i: &std::sync::Arc<Index>) {
+    static LOOKED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut looked = LOOKED.lock().unwrap_or_else(|e| e.into_inner());
+    if looked.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5)) {
+        return;
+    }
+    *looked = Some(std::time::Instant::now());
+    let i = i.clone();
+    std::thread::spawn(move || {
+        if renew(&i, std::time::Duration::from_secs(3))
+            && let Some(f) = RENEWED.get()
+        {
+            f();
+        }
+    });
+}
+
+/// Перечитать выгрузку, если она новее указателя. `calm`: сколько её файлы уже не меняются.
+fn renew(old: &std::sync::Arc<Index>, calm: std::time::Duration) -> bool {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_one) = ONE.try_lock() else { return false };
+    let now = stamp(&old.root);
+    // Без Configuration.xml папка отключена или выгрузка ещё идёт.
+    if now == old.stamp || now[1].is_none() || now.iter().flatten().any(|t| t.elapsed().is_ok_and(|e| e < calm)) {
+        return false;
+    }
+    let new = std::sync::Arc::new(Index::build(&old.root));
+    let mut slot = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    // Пока читали, могли выбрать другую папку.
+    if !slot.as_ref().is_some_and(|i| std::sync::Arc::ptr_eq(i, old)) {
+        return false;
+    }
+    *slot = Some(new);
+    crate::meta::forget();
+    crate::tools::forget();
+    true
+}
+
+/// Прочитать выгрузку с начала.
 pub fn forget() {
     crate::meta::forget();
     crate::tools::forget();
@@ -242,6 +295,7 @@ pub fn forget() {
 
 impl Index {
     fn build(root: &Path) -> Self {
+        let stamp = stamp(root);
         let mut found: Vec<(&'static str, &'static str, PathBuf)> = vec![];
         for (dir, kind) in KINDS.iter().chain(&OTHER) {
             let mut files: Vec<PathBuf> = std::fs::read_dir(root.join(dir)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml"))).collect();
@@ -268,7 +322,7 @@ impl Index {
         for (i, o) in objects.iter().enumerate() {
             places.entry((o.kind, o.name.to_lowercase())).or_insert(i);
         }
-        Self { root: root.to_owned(), config, objects, places }
+        Self { root: root.to_owned(), stamp, config, objects, places }
     }
 
     /// Объект по виду и имени строчными буквами.
@@ -668,6 +722,26 @@ fn registers(root: &Path, all: &[Object], text: &str) -> Vec<std::sync::Arc<crat
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn notices_new_dump() {
+        let _one = crate::meta::tests::alone();
+        let root = super::resolve(&crate::meta::tests::sample("renew"), "").unwrap();
+        super::forget();
+        let old = super::index(&root);
+        assert!(old.find("Справочник", "новинки").is_none() && !super::renew(&old, Default::default()));
+        std::fs::write(root.join("Catalogs/Новинки.xml"), "<Catalog><Properties><Name>Новинки</Name></Properties></Catalog>").unwrap();
+        std::fs::write(root.join("ConfigDumpInfo.xml"), "1").unwrap();
+        // Файл только что записан: выгрузка могла не закончиться.
+        assert!(!super::renew(&old, std::time::Duration::from_secs(60)));
+        assert!(super::renew(&old, Default::default()));
+        assert!(super::index(&root).find("Справочник", "новинки").is_some());
+        // Папку отключили: работаем с тем, что уже прочитано.
+        let new = super::index(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!super::renew(&new, Default::default()));
+        super::forget();
+    }
+
     #[test]
     fn finds_register_by_dimensions() {
         let _one = crate::meta::tests::alone();

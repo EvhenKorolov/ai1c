@@ -3,6 +3,7 @@
 use crate::onec;
 use regex::Regex;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// По этим словам узнаём свою настройку: чужую не трогаем.
@@ -97,34 +98,90 @@ fn events(text: &str) -> Vec<Event> {
     }).collect()
 }
 
-/// Свежие журналы папки, вместе с папками процессов.
-fn read(dir: &Path) -> String {
-    let mut out = String::new();
-    let dirs = std::iter::once(dir.to_owned()).chain(std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()));
-    for f in dirs.flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten()) {
-        if f.metadata().is_ok_and(|m| m.is_file() && m.len() > 3) && f.path().extension().is_some_and(|e| e == "log")
-            && let Ok(b) = std::fs::read(f.path())
-        {
-            out.push_str(&String::from_utf8_lossy(&b).trim_start_matches('\u{feff}'));
-            out.push('\n');
+/// Новые записи журнала с того места, где он был при открытии. Прошлое не перечитываем: на сервере журналы большие.
+#[derive(Default)]
+pub struct Log {
+    dir: PathBuf,
+    /// Докуда прочитан файл.
+    seen: HashMap<PathBuf, u64>,
+    fresh: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+impl Log {
+    pub async fn open(dir: &Path) -> Self {
+        let dir = dir.to_owned();
+        aside(move || Self::new(&dir)).await
+    }
+
+    fn new(dir: &Path) -> Self {
+        let mut me = Self { dir: dir.to_owned(), ..Default::default() };
+        // Размер берём у самого файла: в списке папки Windows обновляет его не сразу.
+        me.seen = me.files().into_iter().map(|f| { let n = std::fs::File::open(&f).and_then(|f| f.metadata()).map_or(0, |m| m.len()); (f, n) }).collect();
+        me
+    }
+
+    /// Дочитать новое.
+    pub async fn more(mut self) -> Self {
+        aside(move || {
+            self.read();
+            self
+        })
+        .await
+    }
+
+    /// Файлы называются по часу, пишется только последний. Прошлый берём из-за смены часа.
+    fn files(&self) -> Vec<PathBuf> {
+        let all = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten().collect::<Vec<_>>();
+        let dirs = std::iter::once(self.dir.clone()).chain(all(&self.dir).into_iter().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()));
+        dirs.flat_map(|d| {
+            let mut logs: Vec<PathBuf> = all(&d).into_iter().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "log")).collect();
+            logs.sort();
+            logs.split_off(logs.len().saturating_sub(2))
+        })
+        .collect()
+    }
+
+    fn read(&mut self) {
+        use std::io::{Read, Seek, SeekFrom};
+        for p in self.files() {
+            let from = self.seen.entry(p.clone()).or_default();
+            let mut new = vec![];
+            if let Ok(mut f) = std::fs::File::open(&p)
+                && f.seek(SeekFrom::Start(*from)).is_ok()
+                && f.read_to_end(&mut new).is_ok()
+                && !new.is_empty()
+            {
+                *from += new.len() as u64;
+                self.fresh.entry(p).or_default().extend(new);
+            }
         }
     }
-    out
+
+    fn events(&self) -> Vec<Event> {
+        self.fresh.values().flat_map(|b| events(String::from_utf8_lossy(b).trim_start_matches('\u{feff}'))).collect()
+    }
+
+    /// Дошла ли до журнала отметка с этим числом.
+    pub fn reached(&self, mark: u64) -> bool {
+        let m = mark.to_string();
+        // Разбирать записи стоит, только когда число уже есть в новом.
+        self.fresh.values().any(|b| b.windows(m.len()).any(|w| w == m.as_bytes())) && self.events().iter().any(|e| e.sql.contains(&m))
+    }
+
+    /// Планы по запросам пакета: перед каждым запросом стоит отметка mark + номер, после последнего ещё одна.
+    pub fn collect(&self, mark: u64, count: usize) -> Vec<Value> {
+        let all = self.events();
+        let at = |n: usize| all.iter().position(|e| e.sql.contains(&(mark + n as u64).to_string()));
+        (0..count).map(|i| {
+            let (Some(a), Some(b)) = (at(i), at(i + 1)) else { return json!([]) };
+            all.get(a + 1..b).unwrap_or_default().iter().filter(|e| e.context.contains(RUN)).map(|e| json!({"sql": e.sql.trim(), "plan": e.plan.trim(), "ms": e.us as f64 / 1000.0, "notes": notes(&e.plan)})).collect()
+        }).collect()
+    }
 }
 
-/// Дошла ли до журнала отметка с этим числом.
-pub fn reached(dir: &Path, mark: u64) -> bool {
-    events(&read(dir)).iter().any(|e| e.sql.contains(&mark.to_string()))
-}
-
-/// Планы по запросам пакета: перед каждым запросом стоит отметка mark + номер, после последнего ещё одна.
-pub fn collect(dir: &Path, mark: u64, count: usize) -> Vec<Value> {
-    let all = events(&read(dir));
-    let at = |n: usize| all.iter().position(|e| e.sql.contains(&(mark + n as u64).to_string()));
-    (0..count).map(|i| {
-        let (Some(a), Some(b)) = (at(i), at(i + 1)) else { return json!([]) };
-        all.get(a + 1..b).unwrap_or_default().iter().filter(|e| e.context.contains(RUN)).map(|e| json!({"sql": e.sql.trim(), "plan": e.plan.trim(), "ms": e.us as f64 / 1000.0, "notes": notes(&e.plan)})).collect()
-    }).collect()
+/// Папка журнала бывает сетевой, поэтому читаем в стороне от остальной работы.
+async fn aside<T: Send + Default + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f).await.unwrap_or_default()
 }
 
 /// Физические имена таблиц в запросах.
@@ -138,7 +195,7 @@ pub fn tables(plans: &[Value]) -> Vec<String> {
 
 /// Заменить физические имена на имена из конфигурации.
 pub fn rename(plans: &mut [Value], names: &Value) {
-    let mut map = std::collections::HashMap::new();
+    let mut map = HashMap::new();
     for t in names.as_array().into_iter().flatten() {
         for f in t["fields"].as_array().into_iter().flatten() {
             map.entry(f[0].as_str().unwrap_or("").to_lowercase()).or_insert_with(|| f[1].as_str().unwrap_or("").to_owned());
@@ -197,9 +254,20 @@ mod tests {
     fn reads_log() {
         let dir = std::env::temp_dir().join(format!("ai1c-plan-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("1cv8c_1")).unwrap();
-        std::fs::write(dir.join("1cv8c_1/1.log"), LOG).unwrap();
-        assert!(reached(&dir, 7000002) && !reached(&dir, 7000003));
-        let mut v = collect(&dir, 7000001, 1);
+        let file = dir.join("1cv8c_1/1.log");
+        std::fs::write(&file, LOG.replace("7000002", "7000003")).unwrap();
+        let mut log = Log::new(&dir);
+        // Запись приходит частями, граница бывает и посреди буквы.
+        use std::io::Write;
+        let mut f = std::fs::File::options().append(true).open(&file).unwrap();
+        let cut = LOG.find('Ф').unwrap() + 1;
+        for part in [&LOG.as_bytes()[..cut], &LOG.as_bytes()[cut..]] {
+            assert!(!log.reached(7000002));
+            f.write_all(part).unwrap();
+            log.read();
+        }
+        assert!(log.reached(7000002) && !log.reached(7000003));
+        let mut v = log.collect(7000001, 1);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(v[0].as_array().unwrap().len(), 1, "{v:?}");
         assert_eq!((v[0][0]["ms"].as_f64(), tables(&v)), (Some(2.5), vec!["_code".to_owned(), "_fld7".into(), "_reference5".into()]));

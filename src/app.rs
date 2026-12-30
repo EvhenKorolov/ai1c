@@ -55,6 +55,8 @@ enum Ev {
     /// Окно растянули мышью.
     Resized(i32),
     Folder(PathBuf),
+    /// Выгрузку конфигурации обновили, и она перечитана.
+    Renewed,
     Progress(u64, Progress),
     /// Ответ готов, дальше идёт проверка кода.
     Answered(u64, Memory),
@@ -601,6 +603,8 @@ impl App {
         let (tx, rx) = channel();
         let (ptx, prx) = channel();
         let sh = Arc::new(Shared::new(dock.clone(), tx, cc.egui_ctx.clone(), cfg, ptx));
+        let me = sh.clone();
+        let _ = crate::project::RENEWED.set(Box::new(move || me.send(Ev::Renewed)));
         let ctx = cc.egui_ctx.clone();
         let _ = sh.checker.on_state.set(Box::new(move || ctx.request_repaint()));
         // Проверочная копия с --pid автозапуск человека не трогает.
@@ -754,6 +758,7 @@ impl App {
                     self.notice = None;
                     self.focus = true;
                 }
+                Ev::Renewed => self.tell_names(),
                 Ev::Folder(p) => {
                     let mut c = self.sh.cfg.lock().unwrap().clone();
                     c.project_dir = p.to_string_lossy().into_owned();

@@ -547,7 +547,8 @@ const Code = (() => {
     Code.onspeed?.();
   }
   // Проверка сервером и своя: имена по типам, скорость.
-  function check() { lint(); look(); }
+  function check() { lint(); look(); Runner.warm(); }
+  window.addEventListener('focus', () => call('fresh').catch(() => {}));
   function look() {
     clearTimeout(looking);
     looking = setTimeout(async () => {
@@ -738,7 +739,7 @@ const Code = (() => {
       return { text: text(), from: s.isEmpty() ? 0 : s.startLineNumber - 1, to: s.isEmpty() ? 0 : to, at: s.positionLineNumber - 1 };
     },
     open(m) { if (editor) show(m); else { waiting.push(m); load(); } },
-    names(m) { names = m.names; },
+    names(m) { names = m.names; if (open && editor) look(); },
     markers(m) {
       if (m.n !== linted || !open) return;
       state = m.list ? 'ok' : 'none';

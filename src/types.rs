@@ -156,6 +156,8 @@ struct Known {
     owner: std::cell::OnceCell<Option<(&'static str, String)>>,
     /// Переменные модуля: имя и место первого присваивания.
     globals: std::cell::OnceCell<std::collections::HashMap<String, usize>>,
+    /// Свои методы: имя строчными буквами и номер.
+    places: std::cell::OnceCell<std::collections::HashMap<String, usize>>,
 }
 
 /// Текст модуля и место метода в нём, строка и колонка с нуля. Без имени метода это начало модуля.
@@ -278,7 +280,20 @@ impl<'a> Scope<'a> {
     }
 
     pub fn method_of(&self, tok: usize) -> Option<&Method> {
-        self.methods.iter().find(|m| m.from <= tok && tok <= m.to)
+        // Методы стоят по порядку.
+        self.methods.get(self.methods.partition_point(|m| m.to < tok)).filter(|m| m.from <= tok)
+    }
+
+    /// Свой метод по имени строчными буквами.
+    pub fn method_named(&self, low: &str) -> Option<usize> {
+        let all = self.known.places.get_or_init(|| {
+            let mut out = std::collections::HashMap::new();
+            for (i, m) in self.methods.iter().enumerate() {
+                out.entry(m.name.to_lowercase()).or_insert(i);
+            }
+            out
+        });
+        all.get(low).copied()
     }
 
     /// Комментарий над методом.
@@ -288,7 +303,7 @@ impl<'a> Scope<'a> {
             line -= 1;
         }
         let (mut out, first) = (vec![], line);
-        for (a, b, l) in self.notes.iter().rev().skip_while(|n| n.2 >= first) {
+        for (a, b, l) in self.notes[..self.notes.partition_point(|n| n.2 < first)].iter().rev() {
             if *l + 1 != line {
                 break;
             }
@@ -474,7 +489,7 @@ impl<'a> Scope<'a> {
     /// Вызов своей или глобальной функции.
     fn call(&self, i: usize, depth: u8) -> Ty {
         let low = &self.toks[i].low;
-        if let Some(m) = self.methods.iter().find(|m| m.name.to_lowercase() == *low) {
+        if let Some(m) = self.method_named(low).map(|i| &self.methods[i]) {
             return if m.function { self.returns(m, depth + 1) } else { Ty::default() };
         }
         self.help.global(low).map(|g| Ty::of(&g.types)).unwrap_or_default()
@@ -659,7 +674,8 @@ impl<'a> Scope<'a> {
     /// Пояснение типа в стиле EDT: // Таблица - ТаблицаЗначений
     fn commented(&self, low: &str, from: usize, to: usize) -> Option<Ty> {
         let (a, b) = (self.toks.get(from.saturating_sub(1)).map_or(0, |t| t.at), self.toks.get(to).map_or(self.text.len(), |t| t.at));
-        self.notes.iter().rev().filter(|n| n.0 >= a && n.1 <= b).find_map(|n| {
+        let (first, last) = (self.notes.partition_point(|n| n.0 < a), self.notes.partition_point(|n| n.1 <= b));
+        self.notes.get(first..last)?.iter().rev().find_map(|n| {
             let (name, ty) = self.text[n.0..n.1].trim_start_matches('/').split_once(" - ")?;
             let types = meta::doc_types(ty);
             (name.trim().to_lowercase() == low && !types.is_empty()).then(|| Ty::of(&types))
@@ -1434,7 +1450,7 @@ impl<'a> Scope<'a> {
             }
         }
         // Метод уже написан в открытом коде, а выгрузка ещё старая.
-        if self.methods.iter().any(|m| m.name.to_lowercase() == *low) {
+        if self.method_named(low).is_some() {
             return None;
         }
         let (_, p) = self.module_of(&format!("ОбщийМодуль.{module}"))?;

@@ -50,7 +50,6 @@ pub struct Report {
 
 /// Что выполняет метод: одно место в коде.
 struct Hit {
-    line: usize,
     depth: usize,
 }
 
@@ -110,8 +109,8 @@ pub fn report(s: &Scope) -> Report {
     let whole = [Method { name: String::new(), function: false, from: 0, to: s.toks.len(), body: 0, line: 0, end_line: s.toks.last().map_or(0, |t| t.line), params: vec![], directive: String::new() }];
     let methods = if s.methods.is_empty() { &whole[..] } else { &s.methods[..] };
     // Какие свои методы сами ходят в базу: вызов такого метода в цикле тоже дорог.
-    let mut heavy: Vec<Vec<Hit>> = methods.iter().map(|m| direct(s, m).0).collect();
-    let calls: Vec<Vec<(usize, usize)>> = methods.iter().map(|m| own_calls(s, m, methods)).collect();
+    let (mut heavy, mut found): (Vec<Vec<Hit>>, Vec<Vec<Advice>>) = methods.iter().map(|m| direct(s, m)).unzip();
+    let calls: Vec<Vec<(usize, usize)>> = methods.iter().map(|m| own_calls(s, m)).collect();
     let mut deep = heavy.iter().map(|h| !h.is_empty()).collect::<Vec<_>>();
     for _ in 0..methods.len().min(12) {
         for i in 0..methods.len() {
@@ -119,7 +118,7 @@ pub fn report(s: &Scope) -> Report {
         }
     }
     for (i, m) in methods.iter().enumerate() {
-        let (_, mut list) = direct(s, m);
+        let mut list = std::mem::take(&mut found[i]);
         let ls = loops(s, (m.body, m.to));
         for (tok, k) in &calls[i] {
             let depth = ls.iter().filter(|l| l.from < *tok && *tok < l.to).count();
@@ -132,14 +131,14 @@ pub fn report(s: &Scope) -> Report {
                 if depth > 0 {
                     list.push(Advice::new(line, 1, "p-call-loop", format!("{} обращается к базе и вызывается в цикле", methods[*k].name), "Внутри этого метода есть запрос, он выполнится на каждом шаге.", format!("Получите данные для всех строк одним запросом до цикла, а в {} передавайте готовое значение.", methods[*k].name)));
                 }
-                heavy[i].push(Hit { line, depth });
+                heavy[i].push(Hit { depth });
             }
         }
         for f in query::in_code(&s.text[s.toks.get(m.from).map_or(0, |t| t.at)..s.toks.get(m.to).map_or(s.text.len(), |t| t.end)]) {
             let line = s.toks.get(m.from).map_or(0, |t| t.line) + f.line;
             // Часть склеенного запроса сама по себе может быть неполной.
             if !f.joined {
-                list.extend(query::advise(&f.text, Dialect::guess(&f.text)).into_iter().map(|mut a| {
+                list.extend(query::advised(&f.text, Dialect::guess(&f.text)).into_iter().map(|mut a| {
                     a.line += line;
                     a
                 }));
@@ -174,9 +173,9 @@ fn formula(h: &[Hit]) -> String {
 }
 
 /// Вызовы своих методов: лексема и номер метода.
-fn own_calls(s: &Scope, m: &Method, all: &[Method]) -> Vec<(usize, usize)> {
+fn own_calls(s: &Scope, m: &Method) -> Vec<(usize, usize)> {
     (m.body..m.to.min(s.toks.len())).filter(|i| s.toks[*i].k == K::Word && s.toks.get(i + 1).is_some_and(|t| t.low == "(") && (*i == 0 || s.toks[i - 1].low != "."))
-        .filter_map(|i| Some((i, all.iter().position(|x| !x.name.is_empty() && x.name.to_lowercase() == s.toks[i].low)?)))
+        .filter_map(|i| Some((i, s.method_named(&s.toks[i].low)?)))
         .collect()
 }
 
@@ -204,7 +203,7 @@ fn direct(s: &Scope, m: &Method) -> (Vec<Hit>, Vec<Advice>) {
             let name = name.filter(|_| !matches!(low, "остатки" | "обороты" | "срезпоследних" | "срезпервых" | "получитьпоследнее" | "получитьпервое") || owner().names.iter().any(|n| n.starts_with("Регистр")));
             let write = matches!(low, "записать" | "удалить" | "прочитать") && owner().names.iter().any(|n| { let h = n.split('.').next().unwrap_or(""); h.ends_with("Объект") && h != "ЭтотОбъект" || h.ends_with("НаборЗаписей") || h.ends_with("МенеджерЗаписи") });
             if let Some(n) = name {
-                hits.push(Hit { line, depth });
+                hits.push(Hit { depth });
                 if let Some(l) = around.last() {
                     let mut a = if query || low == "выполнитьпакет" {
                         Advice::new(line, 1, "p-query-loop", "Запрос в цикле", format!("Запрос уходит в базу на каждом шаге. Для 1000 строк это 1000 запросов вместо одного{}.", if depth > 1 { ", а циклы ещё и вложены" } else { "" }), "Соберите ключи до цикла, выполните один запрос с условием В (&Ключи), в цикле ищите в готовой таблице.")
@@ -221,7 +220,7 @@ fn direct(s: &Scope, m: &Method) -> (Vec<Hit>, Vec<Advice>) {
                     }
                 }
             } else if write {
-                hits.push(Hit { line, depth });
+                hits.push(Hit { depth });
                 if depth > 0 && low == "записать" && !begins(s, m) {
                     list.push(Advice::new(line, 3, "p-write-loop", "Запись в цикле без транзакции", "Каждая запись открывает и закрывает свою транзакцию.", "Оберните порцию записей в НачатьТранзакцию() и ЗафиксироватьТранзакцию() с отменой при ошибке."));
                 }
@@ -243,7 +242,7 @@ fn direct(s: &Scope, m: &Method) -> (Vec<Hit>, Vec<Advice>) {
             let ty = s.chain(start(s, i - 1), i - 1, 0).0;
             let low = word(i);
             if ty.is_ref() && !["ссылка", "пустая"].contains(&low) && !ty.names.iter().any(|n| n.starts_with("Перечисление")) {
-                hits.push(Hit { line, depth });
+                hits.push(Hit { depth });
                 let path = s.text[t[start(s, i - 1)].at..t[i].end].to_owned();
                 if !dots.iter().any(|d| d.1 == path) {
                     dots.push((line, path));
@@ -279,7 +278,6 @@ fn direct(s: &Scope, m: &Method) -> (Vec<Hit>, Vec<Advice>) {
             list.push(Advice::new(l.line, 2, "p-nested", format!("Полный перебор {} внутри {}", l.over, o.over), "Число шагов равно произведению числа строк: 1000 на 1000 это миллион.", "Замените внутренний цикл поиском по индексу, Соответствием или соединением в запросе."));
         }
     }
-    let _ = hits.iter().map(|h: &Hit| h.line).max();
     (hits, list)
 }
 

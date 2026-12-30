@@ -285,6 +285,11 @@ impl App {
             self.compact = false;
             self.lay_out();
         }
+        self.tell_names();
+    }
+
+    /// Имена объектов конфигурации для подсказок редактора.
+    pub(super) fn tell_names(&self) {
         if let Some(root) = project_dir(&self.sh.cfg.lock().unwrap())
             && let Some(h) = self.page.as_ref().map(|p| p.handle.clone())
         {

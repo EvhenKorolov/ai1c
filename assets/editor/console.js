@@ -6,14 +6,14 @@ const Base = (() => {
   const tell = () => heard.forEach(f => f());
   async function poll() {
     clearTimeout(timer);
-    const was = now.state, my = turn, v = await call('con.state').catch(() => ({ state: 'none' }));
+    const was = now.state + now.working, my = turn, v = await call('con.state').catch(() => ({ state: 'none' }));
     // Пока ждали ответ, подключение отменили или выбрали другую базу.
     if (my !== turn) return;
     now = v;
     if (now.lost) keep = false;
     if (now.failed) { then = null; alarm(`Не удалось открыть базу «${short(now.failed)}». ${now.why}`); }
     // Пока ждём, меняем только надпись: перерисовка мешала бы работать дальше.
-    if (now.state !== was) tell(); else if (now.state === 'wait') document.querySelectorAll('.basewait > span').forEach(s => { s.textContent = waits(); });
+    if (now.state + now.working !== was) tell(); else if (now.state === 'wait') document.querySelectorAll('.basewait > span').forEach(s => { s.textContent = waits(); });
     if (now.state === 'on' && then) { const f = then; then = null; f(); }
     if (now.state !== 'none') timer = setTimeout(poll, now.state === 'wait' ? 700 : 2500);
   }
@@ -39,8 +39,8 @@ const Base = (() => {
   const short = n => String(n || '').split('\\').filter(Boolean).at(-1) || '';
   function chip() {
     const on = now.state === 'on', wait = now.state === 'wait';
-    const b = el('button.chip.base', { title: on ? `${now.about.config} ${now.about.release}\nПользователь: ${now.about.user || 'без имени'}\nПлатформа ${now.about.platform}\n${now.about.base}` : wait ? 'Нажмите, чтобы отменить. В первый раз это занимает до минуты. Войдите в базу, когда откроется окно 1С. Если 1С спросит про внешнюю обработку помощника, разрешите её' : 'Код и запросы выполняются в открытой базе 1С' }, icon('plug', 14), el('span', { text: on ? short(now.base) : wait ? `Открываю ${short(now.base)}` : 'Подключить базу' }));
-    b.dataset.state = now.state;
+    const b = el('button.chip.base', { title: on ? `${now.working ? '1С ещё выполняет прошлый код. Прервать его можно в окне 1С\n' : ''}${now.about.config} ${now.about.release}\nПользователь: ${now.about.user || 'без имени'}\nПлатформа ${now.about.platform}\n${now.about.base}` : wait ? 'Нажмите, чтобы отменить. В первый раз это занимает до минуты. Войдите в базу, когда откроется окно 1С. Если 1С спросит про внешнюю обработку помощника, разрешите её' : 'Код и запросы выполняются в открытой базе 1С' }, icon('plug', 14), el('span', { text: on ? short(now.base) + (now.working ? ': занята' : '') : wait ? `Открываю ${short(now.base)}` : 'Подключить базу' }));
+    b.dataset.state = on && now.working ? 'busy' : now.state;
     if (wait) b.append(icon('close', 13));
     b.onclick = () => wait ? drop() : now.state === 'none' ? choose(b) : openMenu(b, [`${now.about.config}, ${now.about.user || 'без имени'}`, ['swap', 'Другая база', 'Эта отключится', () => setTimeout(() => choose(b), 150)], ['close', 'Отключить', 'Сама 1С останется открытой', drop]]);
     return b;
@@ -64,7 +64,7 @@ const Base = (() => {
     el('button.tool', { title: 'Открыть файл', 'aria-label': 'Открыть файл', onclick: () => call('load').then(t => { if (t !== null) put(t); }).catch(e => say(e.message, true)) }, icon('folder', 17)),
     el('button.tool', { title: 'Сохранить в файл', 'aria-label': 'Сохранить в файл', onclick: () => call('save', { text: get(), name: kind === 'code' ? 'Код.bsl' : 'Запрос.sdbl' }).then(n => { if (n) say('Сохранено: ' + n); }).catch(e => say(e.message, true)) }, icon('save', 17))];
   return {
-    server, chip, guard, question, waiting, lim, past, files, remember, choose, on: () => now.state === 'on', name: () => short(now.base), error: () => now.error, keep: () => keep, limit: () => limit,
+    server, chip, guard, question, waiting, lim, past, files, remember, choose, on: () => now.state === 'on', working: () => now.state === 'on' && now.working, name: () => short(now.base), error: () => now.error, keep: () => keep, limit: () => limit,
     heard: f => heard.push(f),
     // Выполнить, когда база подключена. Если нет, сначала предложить её выбрать.
     need(btn, f) { if (now.state === 'on') f(); else if (now.state === 'wait') then = f; else choose(btn, f); },
@@ -122,7 +122,7 @@ function valueView(v, open) {
 
 // ---------- запуск кода ----------
 const Runner = (() => {
-  let state = 'idle', began = 0, result = null, form = null, risk = null, ran = null, tick, side = null, timed = localStorage.getItem('timed') === 'yes', agreed = '';
+  let state = 'idle', began = 0, result = null, form = null, risk = null, ran = null, tick, side = null, timed = localStorage.getItem('timed') === 'yes', agreed = '', hot = false, warming;
   const atClient = plan => side === null ? plan.client : side;
   const show = () => Code.panel('run');
   const cell = v => el('span', { text: v });
@@ -162,9 +162,24 @@ const Runner = (() => {
     catch (e) { trouble(e.message, 'run'); result = { error: { text: e.message, line: null } }; }
     clearInterval(tick);
     state = 'idle';
+    hot = true;
     if (result.lines) { result.lines = result.lines.map(l => ({ ...l, line: l.line + c.from })).sort((a, b) => b.ms - a.ms || b.count - a.count); Code.times(result.lines); }
     if (result.error && result.error.line !== null) Code.fault({ line: result.error.line + c.from, col: result.error.col, text: result.error.text });
     show();
+  }
+  // После первого запуска собираем обработку, пока человек пишет: следующий запуск начнётся сразу.
+  function warm() {
+    clearTimeout(warming);
+    if (!hot || !Base.on()) return;
+    warming = setTimeout(async () => {
+      if (state === 'run' || !Base.on()) return;
+      const c = Code.piece1();
+      if (!c.text.trim()) return;
+      try {
+        const plan = await call('con.plan', { text: c.text, line: c.at }), saved = JSON.parse(localStorage.getItem('args') || '{}');
+        await call('con.warm', { text: c.text, line: c.at, args: plan.params.map(p => saved[p.name.toLowerCase()] ?? p.value), timed, client: side });
+      } catch { /* Код ещё не дописан. */ }
+    }, 1500);
   }
   // Самые долгие строки. Время вызова включает всё, что сделал вызванный метод.
   function times(list) {
@@ -183,7 +198,7 @@ const Runner = (() => {
       const f = form, submit = () => { const saved = JSON.parse(localStorage.getItem('args') || '{}'); f.plan.params.forEach((p, i) => { saved[p.name.toLowerCase()] = f.values[i]; }); localStorage.setItem('args', JSON.stringify(saved)); form = null; check(f.c, f.plan, f.values); };
       out.push(el('form.args', { onsubmit: e => { e.preventDefault(); submit(); } }, el('h4', { text: `Параметры метода ${f.plan.name}` }), ...f.plan.params.map((p, i) => el('label', {}, el('span', { text: p.name + (p.optional ? ', не обязательно' : '') }), el('input', { value: f.values[i], spellcheck: 'false', placeholder: 'Выражение 1С: 10, "текст", ТекущаяДата()', oninput: e => { f.values[i] = e.target.value; } }))), el('div.row', {}, el('button.small.primary', { type: 'submit' }, icon('play', 14), 'Выполнить'), el('button.small', { type: 'button', onclick: () => { form = null; show(); } }, 'Отмена'))));
     }
-    if (state === 'run') out.push(el('div.running', {}, el('i.pulse', {}), cell(`Выполняется ${Math.floor((Date.now() - began) / 1000)} с`), el('button.small', { onclick: () => call('con.stop') }, 'Не ждать')));
+    if (state === 'run') out.push(el('div.running', {}, el('i.pulse', {}), cell(`${Base.working() ? '1С заканчивает прошлый код, жду' : 'Выполняется'} ${Math.floor((Date.now() - began) / 1000)} с`), el('button.small', { onclick: () => call('con.stop') }, 'Не ждать')));
     else if (result) {
       const r = result, line = r.error?.line;
       if (r.error) out.push(el('div.fail', {}, icon('error', 16), el('pre', { text: r.error.text }), line !== null && line !== undefined && el('button.small', { onclick: () => Code.goto(line + (ran?.from || 0) + 1, (r.error.col || 0) + 1) }, `Строка ${line + (ran?.from || 0) + 1}`)));
@@ -195,5 +210,5 @@ const Runner = (() => {
     return out.filter(Boolean);
   }
   Base.heard(() => Code.rerun());
-  return { start, body, busy: () => state === 'run', head: () => [Base.chip(), Base.guard(), sides(), meter(), Base.lim(() => Code.refresh()), Base.past('code', t => Code.put(t))] };
+  return { start, warm, body, busy: () => state === 'run', head: () => [Base.chip(), Base.guard(), sides(), meter(), Base.lim(() => Code.refresh()), Base.past('code', t => Code.put(t))] };
 })();

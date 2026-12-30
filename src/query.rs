@@ -895,6 +895,37 @@ pub fn extract(text: &str, line: usize) -> Result<String, String> {
 }
 
 // ---------- замечания ----------
+/// Замечания к запросу зависят только от его текста, поэтому прежние запросы модуля второй раз не разбираем.
+pub fn advised(text: &str, d: Dialect) -> Vec<Advice> {
+    static KEPT: Kept<Vec<Advice>> = Kept::new(None);
+    kept(&KEPT, d as u8, text, || advise(text, d))
+}
+
+/// Разбор запроса из памяти.
+pub fn parsed(text: &str) -> std::sync::Arc<Vec<Query>> {
+    static KEPT: Kept<std::sync::Arc<Vec<Query>>> = Kept::new(None);
+    kept(&KEPT, 0, text, || parse(text).into())
+}
+
+type Kept<T> = std::sync::Mutex<Option<std::collections::HashMap<(u8, String), T>>>;
+
+fn kept<T: Clone>(all: &Kept<T>, kind: u8, text: &str, make: impl FnOnce() -> T) -> T {
+    let key = (kind, text.to_owned());
+    let lock = || all.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = lock().get_or_insert_default().get(&key) {
+        return v.clone();
+    }
+    let v = make();
+    let mut slot = lock();
+    let map = slot.get_or_insert_default();
+    // Больше бывает только при проверке всей выгрузки, там повторов почти нет.
+    if map.len() >= 2000 {
+        map.clear();
+    }
+    map.insert(key, v.clone());
+    v
+}
+
 /// Что в запросе работает медленно или опасно. Строки с нуля от начала запроса.
 pub fn advise(text: &str, dialect: Dialect) -> Vec<Advice> {
     let mut out = vec![];

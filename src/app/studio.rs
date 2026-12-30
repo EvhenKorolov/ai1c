@@ -141,7 +141,7 @@ impl Shared {
             }
             "con.planlog" => reply(Ok(crate::plan::settings(&text("name")).into())),
             "con.plan" => reply(crate::console::describe(&text("text"), arg["line"].as_u64().unwrap_or(0) as usize)),
-            "con.code" | "con.query" | "con.types" | "con.find" => {
+            "con.code" | "con.warm" | "con.query" | "con.types" | "con.find" => {
                 let limit = arg["limit"].as_u64().unwrap_or(1000).clamp(1, 100_000);
                 self.rt.spawn(async move {
                     let t = arg["text"].as_str().unwrap_or("").to_owned();
@@ -151,11 +151,12 @@ impl Shared {
                             me.console.planned(&t, arg["params"].clone(), limit, logs).await
                         }
                         "con.query" => me.console.query(&t, arg["params"].clone(), limit).await,
-                        "con.code" => {
+                        "con.code" | "con.warm" => {
                             let args = arg["args"].as_array().into_iter().flatten().map(|a| a.as_str().unwrap_or("").to_owned()).collect();
                             // Без явного выключения изменения всегда откатываются.
                             let run = crate::console::Run { text: t, at: arg["line"].as_u64().unwrap_or(0) as usize, args, rollback: arg["rollback"].as_bool().unwrap_or(true), limit, timed: arg["timed"] == true, client: arg["client"].as_bool() };
-                            me.console.code(crate::onec::platform(me.dock.host().and_then(win::exe)), run).await
+                            let exe = crate::onec::platform(me.dock.host().and_then(win::exe));
+                            if what == "con.warm" { me.console.warm(exe, run).await } else { me.console.code(exe, run).await }
                         }
                         w => me.console.run(&json!({"what": &w[4..], "text": t, "name": arg["name"]}), None).await,
                     });

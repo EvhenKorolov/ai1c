@@ -37,6 +37,8 @@ pub fn call(what: &str, a: &Arg, root: Option<&Path>, help: &Help) -> Result<Val
     let need = || root.ok_or_else(|| "Укажите в настройках папку с выгрузкой конфигурации в файлы".to_owned());
     Ok(match what {
         "audit" => crate::audit::run(need()?, help, &a.name)?,
+        // В окно вернулись: выгрузку за это время могли обновить.
+        "fresh" => json!(root.is_some_and(|r| crate::project::ready(r).is_some())),
         "audit.progress" => crate::audit::progress(),
         "audit.stop" => json!(crate::audit::stop()),
         "audit.open" => crate::audit::open(need()?, &a.name)?,
@@ -45,14 +47,18 @@ pub fn call(what: &str, a: &Arg, root: Option<&Path>, help: &Help) -> Result<Val
         "signature" => scope().signature(at()),
         "definition" => scope().definition(at())?,
         "look" => {
-            let s = scope();
-            let mut slips = s.slips();
+            // Имена со скоростью и запросы проверяются независимо, в большом модуле это заметно быстрее вместе.
+            let (mut slips, perf, queries) = std::thread::scope(|t| {
+                let q = t.spawn(|| translate::slips(&a.text, root));
+                let s = scope();
+                (s.slips(), perf::report(&s), q.join().unwrap_or_default())
+            });
             // Ошибки в запросах: строка, колонка и длина слова в знаках редактора.
-            slips.extend(translate::slips(&a.text, root).into_iter().map(|x| {
+            slips.extend(queries.into_iter().map(|x| {
                 let col = a.text.lines().nth(x.line).and_then(|l| l.find(&x.word).map(|c| l[..c].encode_utf16().count())).unwrap_or(0);
                 (x.line, col, x.word.encode_utf16().count(), x.text)
             }));
-            json!({"perf": perf::report(&s), "slips": slips})
+            json!({"perf": perf, "slips": slips})
         }
         "query.look" => look(&a.text, dialect(), root),
         "query.format" => json!(query::format(&a.text, dialect())),

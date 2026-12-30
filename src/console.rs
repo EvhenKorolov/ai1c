@@ -7,10 +7,10 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const MODULE: &str = include_str!("../assets/console/Module.bsl");
-const VERSION: &str = "6";
+const VERSION: &str = "7";
 /// Код человека стоит в попытке, чтобы после ошибки показать, до чего дошли переменные.
 const TRY: &str = "Попытка ";
 const CATCH: &str = ";Исключение ИИ_Итог.Вставить(\"ИИ_Ошибка\", ПодробноеПредставлениеОшибки(ИнформацияОбОшибке())); КонецПопытки;\n";
@@ -48,7 +48,16 @@ pub struct Console {
     planning: AtomicBool,
     /// Номер подключения: отменённое не должно открыть базу позже.
     turn: AtomicU64,
+    /// Когда перестали ждать код, который 1С ещё выполняет.
+    late: Mutex<Option<SystemTime>>,
+    /// Обработки собираем по одной: вторая просьба о той же возьмёт готовую.
+    making: tokio::sync::Mutex<()>,
+    /// Номер последней просьбы собрать заранее.
+    warm: AtomicU64,
 }
+
+/// Пока код выполняется, посредник не отмечается. Старая отметка значит «занята», а не «закрыта».
+const QUIET: Duration = Duration::from_secs(12);
 
 fn age(p: &Path) -> Option<Duration> {
     std::fs::metadata(p).ok()?.modified().ok()?.elapsed().ok()
@@ -91,18 +100,39 @@ impl Console {
     pub fn state(&self) -> Value {
         let mut link = self.link.lock().unwrap();
         let Some(l) = link.as_mut() else { return json!({"state": "none"}) };
-        let gone = l.dir.join("closed.txt").exists() || !self.busy.load(SeqCst) && age(&l.dir.join("beat.txt")).is_some_and(|a| a > Duration::from_secs(12));
-        if gone {
+        let beat = l.dir.join("beat.txt");
+        let mark = l.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let quiet = age(&beat).is_some_and(|a| a > QUIET);
+        let mut dead = false;
+        if quiet && l.looked.elapsed() > Duration::from_secs(1) {
+            l.looked = Instant::now();
+            dead = !crate::win::started_with(&mark);
+        }
+        if dead || l.dir.join("closed.txt").exists() {
             let _ = std::fs::remove_dir_all(&l.dir);
             let base = link.take().unwrap().base;
             self.planning.store(false, SeqCst);
+            *self.late.lock().unwrap() = None;
             dbms::disable();
             return json!({"state": "none", "lost": base});
         }
+        // Новая отметка появляется, только когда прошлый код закончился.
+        let mut late = self.late.lock().unwrap();
+        if let Some(t) = *late
+            && std::fs::metadata(&beat).and_then(|m| m.modified()).is_ok_and(|m| m > t)
+        {
+            *late = None;
+            // Ответ, которого уже не ждут, с данными базы не оставляем. Ответ на новый запуск не трогаем.
+            let wanted = if self.busy.load(SeqCst) { format!("out-{}.json", self.n.load(SeqCst)) } else { String::new() };
+            for f in std::fs::read_dir(&l.dir).into_iter().flatten().flatten().filter(|f| { let n = f.file_name(); let n = n.to_string_lossy(); n.starts_with("out-") && n != wanted }) {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+        let working = late.is_some() || quiet && !self.busy.load(SeqCst);
+        drop(late);
         let about: Option<Value> = std::fs::read(l.dir.join("alive.json")).ok().and_then(|b| serde_json::from_str(&onec::decode(&b)).ok());
         if about.is_none() && l.looked.elapsed() > Duration::from_secs(1) {
             l.looked = Instant::now();
-            let mark = l.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             if crate::win::started_with(&mark) {
                 (l.ran, l.gone) = (true, None);
             } else {
@@ -115,7 +145,7 @@ impl Console {
             }
         }
         match about {
-            Some(a) => json!({"state": "on", "base": l.base, "about": a, "fresh": !std::mem::replace(&mut l.seen, true)}),
+            Some(a) => json!({"state": "on", "base": l.base, "about": a, "working": working, "fresh": !std::mem::replace(&mut l.seen, true)}),
             None => json!({"state": "wait", "base": l.base, "seconds": l.since.elapsed().as_secs()}),
         }
     }
@@ -125,6 +155,7 @@ impl Console {
         self.stop.store(true, SeqCst);
         self.turn.fetch_add(1, SeqCst);
         self.planning.store(false, SeqCst);
+        *self.late.lock().unwrap() = None;
         dbms::disable();
         let link = self.link.lock().unwrap().take();
         if let Some(l) = link {
@@ -172,7 +203,10 @@ impl Console {
                 return Err("Базу закрыли, ответа нет".into());
             }
             if self.stop.load(SeqCst) {
-                return Err("Ожидание остановлено. В самой 1С код может ещё выполняться: дождитесь его или закройте сеанс".into());
+                // Если 1С задание ещё не взяла, оно уже и не начнётся.
+                let _ = std::fs::remove_file(dir.join("job.txt"));
+                *self.late.lock().unwrap() = Some(SystemTime::now());
+                return Err("Ожидание остановлено. В самой 1С код может ещё выполняться: новый запуск начнётся после него. Прервать его можно в окне 1С".into());
             }
         }
     }
@@ -260,21 +294,66 @@ fn names(code: &str) -> Vec<String> {
     out
 }
 
-/// Что в коде меняет данные или действует за пределами базы.
-fn writes(code: &str) -> Vec<&'static str> {
-    const RISKY: [(&str, &str); 11] = [("записать(", "Записать"), ("удалить(", "Удалить"), ("установитьпометкуудаления(", "УстановитьПометкуУдаления"), ("провести", "проведение документов"), ("удалитьфайлы(", "УдалитьФайлы"), ("httpсоединение", "HTTPСоединение"), ("интернетпочта", "ИнтернетПочта"), ("запуститьприложение(", "ЗапуститьПриложение"), ("командасистемы(", "КомандаСистемы"), ("фоновыезадания", "ФоновыеЗадания"), ("константы.", "Константы")];
-    let low = code.to_lowercase();
-    RISKY.iter().filter(|r| low.contains(r.0)).map(|r| r.1).collect()
+/// Что запуск меняет в данных или делает за пределами базы: сам код и свои методы, до которых он доходит.
+fn writes(text: &str, kind: &Kind) -> Vec<&'static str> {
+    let all = patch::methods(text);
+    let t: Vec<query::Token> = query::tokens(text).into_iter().filter(|t| t.kind != query::Kind::Comment).collect();
+    let mut todo: Vec<(usize, usize)> = match kind {
+        Kind::Text => vec![(0, usize::MAX)],
+        Kind::Body(i) => vec![(*i, usize::MAX)],
+        Kind::Method(m) => vec![(m.from, m.to)],
+    };
+    let mut done = std::collections::HashSet::new();
+    let mut out = vec![];
+    while let Some((from, to)) = todo.pop() {
+        if !done.insert(from) {
+            continue;
+        }
+        let a = t.partition_point(|x| x.line < from);
+        let b = t.partition_point(|x| x.line < to);
+        for i in a..b {
+            if t[i].kind != query::Kind::Word {
+                continue;
+            }
+            let next = |s: &str| t.get(i + 1).is_some_and(|n| n.text == s);
+            let own = i == 0 || t[i - 1].text != ".";
+            if own && next("(")
+                && let Some(m) = all.iter().find(|m| m.name.to_lowercase() == t[i].low)
+            {
+                todo.push((m.from, m.to));
+                continue;
+            }
+            let what = match t[i].low.as_str() {
+                "записать" | "write" if next("(") => "Записать",
+                "удалить" | "delete" if next("(") => "Удалить",
+                "установитьпометкуудаления" | "setdeletionmark" if next("(") => "УстановитьПометкуУдаления",
+                "удалитьфайлы" | "deletefiles" if next("(") => "УдалитьФайлы",
+                "запуститьприложение" | "runapp" | "начатьзапускприложения" if next("(") => "ЗапуститьПриложение",
+                "командасистемы" | "system" if own && next("(") => "КомандаСистемы",
+                // Что внутри строки с кодом, заранее не видно.
+                "выполнить" | "execute" if own && next("(") => "Выполнить",
+                "httpсоединение" | "httpconnection" => "HTTPСоединение",
+                "интернетпочта" | "internetmail" => "ИнтернетПочта",
+                "фоновыезадания" | "backgroundjobs" => "ФоновыеЗадания",
+                "установить" | "set" if next("(") && (i.saturating_sub(6)..i).any(|k| matches!(t[k].low.as_str(), "константы" | "constants") && t[k].line == t[i].line) => "Константы",
+                _ => continue,
+            };
+            if !out.contains(&what) {
+                out.push(what);
+            }
+        }
+    }
+    out
 }
 
 pub fn describe(text: &str, at: usize) -> Result<Value, String> {
     let kind = plan(text, at)?;
-    let (name, params, code) = match &kind {
-        Kind::Text => (String::new(), vec![], text.to_owned()),
-        Kind::Body(_) => ("код модуля".into(), vec![], text.to_owned()),
-        Kind::Method(m) => (m.name.clone(), tidy::params(&m.head).into_iter().map(|p| json!({"name": p.name, "optional": p.optional, "value": query::value_for(&p.name)})).collect(), text.to_owned()),
+    let (name, params) = match &kind {
+        Kind::Text => (String::new(), vec![]),
+        Kind::Body(_) => ("код модуля".into(), vec![]),
+        Kind::Method(m) => (m.name.clone(), tidy::params(&m.head).into_iter().map(|p| json!({"name": p.name, "optional": p.optional, "value": query::value_for(&p.name)})).collect()),
     };
-    Ok(json!({"client": client(text, &kind), "name": name, "params": params, "writes": writes(&code), "build": kind != Kind::Text}))
+    Ok(json!({"client": client(text, &kind), "name": name, "params": params, "writes": writes(text, &kind), "build": kind != Kind::Text}))
 }
 
 fn keep(vars: &[(String, String)]) -> String {
@@ -335,12 +414,12 @@ fn ready(text: &str, kind: &Kind, client: bool, timed: bool) -> String {
 
 fn said(text: &str, all: &[patch::Method]) -> String {
     let t = query::tokens(text);
+    let servers: Vec<(usize, usize)> = all.iter().filter(|m| !at_client(text, m)).map(|m| (m.from, m.to)).collect();
     let mut out = String::new();
     let mut at = 0;
     for (i, k) in t.iter().enumerate() {
         let call = matches!(k.low.as_str(), "сообщить" | "message") && t.get(i + 1).is_some_and(|n| n.text == "(") && (i == 0 || t[i - 1].text != ".");
-        let server = all.iter().any(|m| (m.from..m.to).contains(&k.line) && !at_client(text, m));
-        if call && !server {
+        if call && !servers.iter().any(|m| (m.0..m.1).contains(&k.line)) {
             out.push_str(&text[at..k.at]);
             out.push_str("ИИ_Сообщить");
             at = k.end();
@@ -436,7 +515,14 @@ pub struct Run {
 }
 
 impl Console {
-    pub async fn code(&self, exe: Option<PathBuf>, r: Run) -> Result<Value, String> {
+    /// Собрать обработку заранее, пока человек ещё пишет: запуск возьмёт готовую.
+    pub async fn warm(&self, exe: Option<PathBuf>, r: Run) -> Result<Value, String> {
+        let turn = self.warm.fetch_add(1, SeqCst) + 1;
+        self.prepare(exe, &r, Some(turn)).await.map(|p| json!(p.1.is_some()))
+    }
+
+    /// Что запускать, готовая обработка для этого и клиент ли это.
+    async fn prepare(&self, exe: Option<PathBuf>, r: &Run, turn: Option<u64>) -> Result<(Kind, Option<PathBuf>, bool), String> {
         let mut kind = plan(&r.text, r.at)?;
         let client = r.client.unwrap_or_else(|| client(&r.text, &kind));
         if let (true, Kind::Text) = (client || r.timed, &kind) {
@@ -453,6 +539,11 @@ impl Console {
             };
             let dir = self.dir().ok_or("База не подключена")?;
             let out = dir.join(format!("{mark}.epf"));
+            let _one = self.making.lock().await;
+            // Пока ждали очереди, текст могли поменять.
+            if turn.is_some_and(|t| t != self.warm.load(SeqCst)) {
+                return Ok((kind, None, client));
+            }
             if !out.is_file() {
                 let to = out.clone();
                 tokio::task::spawn_blocking(move || {
@@ -474,6 +565,18 @@ impl Console {
                 .map_err(|e| e.to_string())??;
             }
             file = Some(out);
+        }
+        Ok((kind, file, client))
+    }
+
+    pub async fn code(&self, exe: Option<PathBuf>, r: Run) -> Result<Value, String> {
+        // Заготовки, которые ещё ждут очереди, больше не нужны.
+        self.warm.fetch_add(1, SeqCst);
+        self.stop.store(false, SeqCst);
+        let (kind, file, client) = self.prepare(exe, &r, None).await?;
+        // Остановили, пока обработка собиралась: в базу ничего не передано.
+        if self.stop.load(SeqCst) {
+            return Err("Запуск отменён, код не выполнялся".into());
         }
         let job = json!({"what": "code", "text": if kind == Kind::Text { wrapped(&r.text) } else { String::new() }, "args": r.args, "rollback": r.rollback, "limit": r.limit});
         let mut v = self.send(&job, file.as_deref(), client).await?;
@@ -500,12 +603,14 @@ impl Console {
                 dbms::enable(&to)?;
             }
             // Настройку журнала платформа перечитывает раз в минуту.
+            let mut log = dbms::Log::open(&to).await;
             let t = Instant::now();
             loop {
                 let mark = self.n.fetch_add(1, SeqCst) * 1000 + 7_000_000_000;
                 self.run(&json!({"what": "query", "parts": [], "params": [], "limit": 1, "rollback": false, "mark": mark}), None).await?;
                 tokio::time::sleep(Duration::from_millis(2500)).await;
-                if dbms::reached(&to, mark) {
+                log = log.more().await;
+                if log.reached(mark) {
                     break;
                 }
                 if self.stop.load(SeqCst) {
@@ -517,16 +622,21 @@ impl Console {
             }
             self.planning.store(true, SeqCst);
         }
+        let mut log = dbms::Log::open(&to).await;
         let mut v = self.ask(text, params, limit, true).await?;
         let mark = v["mark"].as_u64().unwrap_or(0);
         let count = split(text).len();
         // После ошибки последняя отметка стоит раньше.
         let done = v["parts"].as_array().map_or(0, |p| p.len()).min(count);
         let t = Instant::now();
-        while !dbms::reached(&to, mark + done as u64) && t.elapsed() < Duration::from_secs(12) {
+        loop {
+            log = log.more().await;
+            if log.reached(mark + done as u64) || t.elapsed() > QUIET {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
-        let mut plans = dbms::collect(&to, mark, done);
+        let mut plans = log.collect(mark, done);
         let used = dbms::tables(&plans);
         if !used.is_empty()
             && let Ok(n) = self.run(&json!({"what": "names", "tables": used}), None).await
@@ -608,7 +718,12 @@ mod tests {
         assert!(matches!(plan(CODE, 2), Ok(Kind::Method(m)) if m.name == "Сумма"));
         assert!(plan("// только слова\n", 0).is_err());
         assert_eq!(names("Если А = 1 Тогда Б = 2; КонецЕсли;\nРезультат = Б;\nДля Сч = 1 По 3 Цикл В = Сч;"), ["Результат", "Б", "Сч", "В"]);
-        assert_eq!(writes("Товар.Записать();"), ["Записать"]);
+        assert_eq!(writes("Товар.Записать();", &Kind::Text), ["Записать"]);
+        // Комментарии, строки и методы, которые не вызываются, не считаются.
+        let text = "Процедура А()\n\tБ(); // Записать()\n\tС = \"Удалить()\";\nКонецПроцедуры\nПроцедура Б()\n\tКонстанты.Валюта.Установить(1);\nКонецПроцедуры\nПроцедура В()\n\tО.Записать();\nКонецПроцедуры";
+        assert_eq!(writes(text, &plan(text, 1).unwrap()), ["Константы"]);
+        assert_eq!(writes(text, &plan(text, 8).unwrap()), ["Записать"]);
+        assert!(writes("З = Константы.Валюта.Получить(); Р = Запрос.Выполнить();", &Kind::Text).is_empty());
     }
 
     #[test]
@@ -705,5 +820,57 @@ mod tests {
         c.close();
         tokio::time::sleep(Duration::from_secs(4)).await;
         assert!(!dir.exists());
+    }
+
+    /// «Не ждать» на долгом коде: база остаётся подключённой, следующий запуск дожидается своей очереди.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "нужны 1С и файловая база в AI1C_BASE"]
+    async fn real_stop() {
+        let exe = onec::platform(None).unwrap();
+        let c = std::sync::Arc::new(Console::default());
+        c.open(&exe, &std::env::var("AI1C_BASE").unwrap()).unwrap();
+        let t = Instant::now();
+        while c.state()["state"] != "on" {
+            assert!(t.elapsed() < Duration::from_secs(60), "{}", c.state());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let run = |text: &str, timed: bool| Run { text: text.into(), at: 0, args: vec![], rollback: true, limit: 100, timed, client: None };
+        let long = tokio::spawn({
+            let (c, r) = (c.clone(), run("К = ТекущаяДата() + 22;\nПока ТекущаяДата() < К Цикл\nКонецЦикла;", false));
+            async move { c.code(None, r).await }
+        });
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        c.stop_waiting();
+        assert!(long.await.unwrap().is_err());
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(16) {
+            let s = c.state();
+            assert!(s["state"] == "on" && s["working"] == true, "{:?} {s}", t.elapsed());
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        // Пока 1С занята, следующий запуск уже собирается.
+        let next = "Х = 6 * 7;";
+        let b = Instant::now();
+        assert_eq!(c.warm(Some(exe.clone()), run(next, true)).await, Ok(json!(true)));
+        println!("сборка заранее {:.1?}", b.elapsed());
+        let v = c.code(Some(exe.clone()), run(next, true)).await.unwrap();
+        assert!(v.to_string().contains("42"), "{v}");
+        println!("ответ через {:.1?} после остановки", t.elapsed());
+        // Остановка во время сборки: до базы дело не доходит.
+        let early = tokio::spawn({
+            let (c, exe) = (c.clone(), exe.clone());
+            let r = run("Х = 6 * 8;", true);
+            async move { c.code(Some(exe), r).await }
+        });
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        c.stop_waiting();
+        assert!(early.await.unwrap().unwrap_err().contains("не выполнялся"));
+        assert_eq!(c.state()["working"], false);
+        let b = Instant::now();
+        c.code(Some(exe.clone()), run(next, true)).await.unwrap();
+        println!("запуск готового {:.1?}", b.elapsed());
+        assert_eq!(c.state()["working"], false);
+        c.close();
+        tokio::time::sleep(Duration::from_secs(4)).await;
     }
 }

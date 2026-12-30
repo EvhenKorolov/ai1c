@@ -453,7 +453,7 @@ fn strangers(text: &str, root: Option<&Path>) -> Vec<(String, usize)> {
     if text.contains("%1") || text.contains("//#") {
         return vec![];
     }
-    for q in &query::parse(text) {
+    for q in query::parsed(text).iter() {
         names.push(q.temp.to_lowercase());
         query::walk(q, &mut |q| for s in &q.selects {
             // После УПОРЯДОЧИТЬ и ИТОГИ можно писать имена полей результата.
@@ -527,16 +527,19 @@ pub fn slips(code: &str, root: Option<&Path>) -> Vec<Slip> {
     let small = code.to_lowercase();
     // В модуле параметры смотрим внутри метода, в отдельном куске кода по всему куску.
     let parts = methods(code);
-    let part = |at: usize| match parts.iter().find(|p| (p.0..p.1).contains(&at)) {
+    // В методе бывают десятки запросов, поэтому каждый метод судим один раз.
+    let mut lows: std::collections::HashMap<usize, Option<String>> = Default::default();
+    let mut judge = |p: (usize, usize)| lows.entry(p.0).or_insert_with(|| Some(code[p.0..p.1].to_lowercase()).filter(|low| whole(low) && !all.iter().any(|q| q.joined && (p.0..p.1).contains(&q.from)))).clone();
+    let mut part = |at: usize| match parts.get(parts.partition_point(|p| p.1 <= at)).filter(|p| p.0 <= at) {
         None if !parts.is_empty() => None,
         None => Some(small.clone()),
-        Some(p) => Some(code[p.0..p.1].to_lowercase()).filter(|low| whole(low) && !all.iter().any(|q| q.joined && (p.0..p.1).contains(&q.from))),
+        Some(p) => judge(*p),
     };
     // Текст, склеенный из частей, по одной части не проверить.
     for q in all.iter().filter(|q| !q.joined && Dialect::guess(&q.text) == OneC) {
         let line = |at: usize| q.line + q.text[..at].matches('\n').count();
         let mut tables: Vec<String> = vec![];
-        for q in &query::parse(&q.text) {
+        for q in query::parsed(&q.text).iter() {
             query::walk(q, &mut |q| tables.extend(q.selects.iter().flat_map(|s| &s.sources).map(|x| x.table.clone()).filter(|t| t.contains('.') && !t.ends_with('.'))));
         }
         tables.sort();
@@ -743,14 +746,14 @@ pub fn differs(a: &str, b: &str) -> Vec<String> {
 
 /// Параметры, которые код передаёт, а запрос не использует.
 pub fn idle(code: &str) -> Vec<String> {
-    let re = regex::Regex::new(r#"(?i)(?:УстановитьПараметр|SetParameter)\s*\(\s*"([^"]+)""#).unwrap();
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"(?i)(?:УстановитьПараметр|SetParameter)\s*\(\s*"([^"]+)""#).unwrap());
     let low = code.to_lowercase();
     let used = |n: &str| low.match_indices(&format!("&{}", n.to_lowercase())).any(|(i, m)| !low[i + m.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_'));
     // Текст запроса может лежать в другом месте: без него судить не о чем.
     if !low.contains("выбрать") {
         return vec![];
     }
-    let mut out: Vec<String> = re.captures_iter(code).map(|c| c[1].to_owned()).filter(|n| !used(n)).collect();
+    let mut out: Vec<String> = RE.captures_iter(code).map(|c| c[1].to_owned()).filter(|n| !used(n)).collect();
     out.dedup();
     out
 }
