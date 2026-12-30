@@ -275,7 +275,7 @@ body.running article:last-child.bot > .deeds { visibility:hidden; }
 @container (max-width:430px) { #problems .head .seg button, #qhead .seg button { padding-inline:5px; font-size:12px; } #problems .head { gap:2px; } #problems .head .grow { min-width:0; } }
 #chat .cap { flex-wrap:wrap; } .editing .row { flex-wrap:wrap; justify-content:flex-end; } .editing .row small:empty { display:none; } .editing .row small { flex:1 0 100%; }
 #empty { overflow:auto; place-content:safe center; }
-@media (max-width:359px) { #tools button.tool { width:23px; } }
+@media (max-width:374px) { #tools button.tool { width:22px; } }
 .chip.opt[aria-pressed=true] { box-shadow:inset 0 0 0 1.5px var(--edge); font-weight:600; }
 .times { display:grid; gap:1px; padding:4px 0 6px; } .times > button:not(.small) { position:relative; display:flex; gap:10px; align-items:baseline; width:100%; padding:3px 9px; background:transparent; border-radius:6px; text-align:left; font-size:12.5px; overflow:hidden; } .times > button:not(.small):hover { background:var(--raised); } .times i { position:absolute; left:0; top:0; bottom:0; background:var(--accent); opacity:.13; } .times .n { color:var(--muted); min-width:30px; text-align:right; } .times code { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .times small { color:var(--muted); } .times b { min-width:72px; text-align:right; font-weight:600; } .times > .small { justify-self:start; margin:4px 9px; }
 .took { color:var(--muted); font-style:italic; opacity:.8; } .took.hot { color:var(--bad); opacity:1; }

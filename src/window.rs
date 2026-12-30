@@ -81,6 +81,8 @@ pub enum From {
     /// Ответ на предложение: auto или model.
     Offer { id: String, yes: bool },
     Minimize,
+    /// Развернуть на весь экран или вернуть.
+    Full { on: bool },
     /// Тянут за заголовок.
     Drag,
     Bsl,

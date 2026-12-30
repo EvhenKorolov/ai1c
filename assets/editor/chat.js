@@ -41,6 +41,7 @@ const SERVER = {
 };
 $('bsl').onclick = () => S.bsl === 'disabled' ? send({ type: 'settings' }) : send({ type: 'bsl' });
 $('top').addEventListener('mousedown', e => { if (e.button === 0 && !e.target.closest('button')) send({ type: 'drag' }); });
+$('top').addEventListener('dblclick', e => { if (!e.target.closest('button') && !S.screens) send({ type: 'full', on: !S.full }); });
 
 let own = null; // сообщение самой страницы, живёт до кнопки «Скрыть»
 function drawTop() {
@@ -60,9 +61,11 @@ function drawTop() {
     tool(S.free ? 'pin' : 'dock', S.free ? 'Прижать к конфигуратору' : S.screens ? 'Помощник занимает отдельный экран. Нажмите, чтобы сделать обычным окном' : 'Прижато к конфигуратору. Нажмите, чтобы открепить окно', () => send({ type: 'pin', on: S.free }), !S.free),
     clear, tool('clock', 'Прошлые разговоры', Past.toggle, Past.on()),
     !S.screens && tool('compact', 'Свернуть в полоску', () => send({ type: 'compact', on: true })) || '',
-    (S.loose || S.screens) && tool('minimize', 'Свернуть', () => send({ type: 'minimize' })) || '',
     tool(S.dark ? 'sun' : 'moon', S.dark ? 'Светлая тема' : 'Тёмная тема', () => send({ type: 'theme' })),
-    tool('gear', 'Настройки', () => send({ type: 'settings' })), tool('close', 'Закрыть помощника', () => send({ type: 'close' })));
+    tool('gear', 'Настройки', () => send({ type: 'settings' })),
+    (S.loose || S.screens || S.full) && tool('minimize', 'Свернуть', () => send({ type: 'minimize' })) || '',
+    !S.screens && tool(S.full ? 'restore' : 'maximize', S.full ? 'Вернуть прежний размер' : 'Развернуть на весь экран', () => send({ type: 'full', on: !S.full })) || '',
+    tool('close', 'Закрыть помощника', () => send({ type: 'close' })));
   const n = $('notice');
   n.hidden = !S.notice && !own;
   if (!n.hidden) swap(n, icon('warn', 17), el('span', { text: own || S.notice }), tool('close', 'Скрыть', () => { if (own) { own = null; drawTop(); } else send({ type: 'hide' }); }));

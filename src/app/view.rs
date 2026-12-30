@@ -106,13 +106,13 @@ impl App {
         dock.width.store(width, SeqCst);
         *dock.names.lock().unwrap() = (c.host_screen, c.panel_screen);
         dock.set_mode(c.dock);
-        win::round_corners(dock.panel(), !dock.split() && (c.dock == DockMode::Free || self.host_title.is_none()));
+        win::round_corners(dock.panel(), !dock.split() && !dock.full() && (c.dock == DockMode::Free || self.host_title.is_none()));
     }
 
     /// Запомнить ширину, которую выбрали мышью.
     pub(super) fn keep_width(&mut self) {
         // На своём мониторе панель занимает его весь, прижатой эта ширина не нужна.
-        if self.compact || self.sh.dock.split() {
+        if self.compact || self.sh.dock.split() || self.sh.dock.full() {
             return;
         }
         let (wide, w) = (self.wide(), self.sh.dock.width.load(SeqCst));
@@ -164,7 +164,7 @@ impl App {
     /// Поставить страницу в окно.
     pub(super) fn place_page(&mut self, r: egui::Rect, ctx: &egui::Context) {
         let free = self.sh.dock.loose();
-        let e = if self.sh.dock.split() { 0.0 } else if self.compact { 1.0 } else { EDGE };
+        let e = if self.sh.dock.split() || self.sh.dock.full() { 0.0 } else if self.compact { 1.0 } else { EDGE };
         let r = if free && !self.compact { r.shrink(e) } else { egui::Rect::from_min_max(egui::pos2(r.min.x + e, r.min.y), r.max) };
         let k = ctx.pixels_per_point();
         let px = |v: f32| (v * k).round() as i32;
@@ -245,7 +245,7 @@ impl App {
         json!({
             "type": "state",
             "dark": ctx.global_style().visuals.dark_mode,
-            "view": c.view, "compact": self.compact, "free": c.dock == DockMode::Free, "loose": !self.sh.dock.split() && (c.dock == DockMode::Free || self.host_title.is_none()), "screens": self.sh.dock.split(), "monitors": self.sh.dock.count.load(SeqCst) > 1, "launch": c.launch,
+            "view": c.view, "compact": self.compact, "free": c.dock == DockMode::Free, "loose": !self.sh.dock.split() && (c.dock == DockMode::Free || self.host_title.is_none()), "screens": self.sh.dock.split(), "full": self.sh.dock.full(), "monitors": self.sh.dock.count.load(SeqCst) > 1, "launch": c.launch,
             "bsl": bsl, "local": local, "model": look::model_name(id), "modelId": id,
             "models": if local { self.models.iter().map(|m| json!([m, look::model_name(m)])).collect::<Vec<_>>() } else { vec![] },
             "host": self.host_title.as_deref().map(short), "hostId": self.sh.dock.host().map(|h| h.0), "platform": self.version,
@@ -559,11 +559,13 @@ impl App {
             From::Compact { on } => {
                 // На отдельном экране полоска не нужна.
                 self.compact = on && !self.sh.dock.split();
+                self.sh.dock.set_full(false);
                 self.lay_out();
             }
             From::Pin { on } => {
                 let mut c = self.sh.cfg.lock().unwrap().clone();
                 c.dock = if on { DockMode::Beside } else { DockMode::Free };
+                self.sh.dock.set_full(false);
                 self.apply(&ctx, c);
             }
             From::Screens => {
@@ -671,8 +673,15 @@ impl App {
             }
             From::Trouble { text, kind } => self.voice(crate::voice::about(&kind, &text)),
             From::Hide => self.notice = None,
+            From::Full { on } => {
+                if on && self.compact {
+                    self.compact = false;
+                }
+                self.sh.dock.set_full(on);
+                self.lay_out();
+            }
             From::Minimize => win::minimize(self.sh.dock.panel()),
-            From::Drag if self.sh.dock.loose() => win::follow_mouse(self.sh.dock.panel(), [false; 4], |_| ()),
+            From::Drag if self.sh.dock.loose() && !self.sh.dock.full() => win::follow_mouse(self.sh.dock.panel(), [false; 4], |_| ()),
             From::Bsl => {
                 if self.sh.checker.state() == bsl::State::Off {
                     sh.wake_checker();

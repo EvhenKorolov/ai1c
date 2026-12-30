@@ -395,6 +395,8 @@ pub struct Dock {
     pub now: std::sync::Mutex<(String, String)>,
     /// Поставить конфигуратор на его экран ещё раз.
     pub again: AtomicBool,
+    /// Панель развёрнута на весь экран. Внутри место, куда её вернуть.
+    full: std::sync::Mutex<Option<RECT>>,
 }
 
 /// Что поток стыковки помнит о режиме двух экранов.
@@ -437,6 +439,28 @@ impl Dock {
     /// Окно двигает человек: отдельный режим или конфигуратора ещё нет.
     pub fn loose(&self) -> bool {
         !self.split() && (self.mode() == DockMode::Free || self.host().is_none())
+    }
+
+    pub fn full(&self) -> bool {
+        self.full.lock().unwrap().is_some()
+    }
+
+    /// Развернуть панель на весь экран или вернуть прежний размер. Прижатую панель вернёт на место поток слежения.
+    pub fn set_full(&self, on: bool) {
+        let panel = self.panel();
+        if on {
+            if !self.split() {
+                self.full.lock().unwrap().get_or_insert(panel.rect());
+            }
+            return;
+        }
+        // Замок отпускаем до смены размера: её ждёт поток окна, а он сам спрашивает full().
+        let back = self.full.lock().unwrap().take();
+        if let Some(r) = back
+            && self.loose()
+        {
+            let _ = unsafe { SetWindowPos(panel.h(), None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE) };
+        }
     }
 
     pub fn split(&self) -> bool {
@@ -623,8 +647,31 @@ impl Dock {
                 // Откреплённое окно остаётся там, где стояло.
                 free_width = Some(self.width.load(SeqCst));
             }
+            if split {
+                *self.full.lock().unwrap() = None;
+            }
             if flipped || self.count.load(SeqCst) != count {
                 changed(host);
+            }
+            if self.full() {
+                if host.is_none() && self.host.swap(0, SeqCst) != 0 {
+                    changed(None);
+                }
+                if on_taskbar != Some(true) {
+                    taskbar(panel, true);
+                    on_taskbar = Some(true);
+                }
+                let (minimized, work) = (unsafe { IsIconic(panel.h()) }.as_bool(), work_area(panel));
+                // Вернулись в конфигуратор: развёрнутая панель закрывала бы его.
+                if !minimized && host.is_some_and(|h| fg == h && last_fg != h) {
+                    self.set_full(false);
+                    changed(host);
+                } else if !minimized && panel.rect() != work {
+                    let _ = unsafe { SetWindowPos(panel.h(), None, work.left, work.top, work.right - work.left, work.bottom - work.top, SWP_NOZORDER | SWP_NOACTIVATE) };
+                }
+                last = None;
+                last_fg = fg;
+                continue;
             }
             if split {
                 if host.is_none() && self.host.swap(0, SeqCst) != 0 {

@@ -1931,7 +1931,7 @@ impl App {
 
     /// Кромки окна меняют его размер: у прижатой панели левая, у свободного окна все.
     fn edges(&mut self, ui: &mut egui::Ui) {
-        if self.compact || self.sh.dock.split() {
+        if self.compact || self.sh.dock.split() || self.sh.dock.full() {
             return;
         }
         let r = ui.max_rect();
