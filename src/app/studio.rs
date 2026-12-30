@@ -217,6 +217,9 @@ impl Shared {
         if cfg.backend == Backend::Claude {
             return ai::complete(ai::client()?, cfg.completion_model, self.dock.host().and_then(win::platform_version), ctx).await;
         }
+        if by_chat(&cfg) {
+            return local::complete_by_chat(self.engine.talk(&cfg, |_| ()).await?, self.dock.host().and_then(win::platform_version).as_deref(), ctx).await;
+        }
         let link = self.engine.link(Role::Fim, &cfg.local_completion, cfg.gpu, |_| ()).await?;
         local::complete(link, project_dir(&cfg).as_deref(), ctx, |_| ()).await
     }
@@ -330,7 +333,7 @@ impl App {
 impl Asker {
     async fn facts(&self, text: &str) -> String {
         let Some(root) = project_dir(&self.cfg) else { return String::new() };
-        let (q, limit) = (text.to_owned(), if self.client.is_none() { 2500 } else { 20_000 });
+        let (q, limit) = (text.to_owned(), if self.client.is_none() { self.cfg.room(2500) } else { 20_000 });
         let (names, facts) = tokio::task::spawn_blocking(move || project::related(&root, &q, limit)).await.unwrap_or_default();
         if !names.is_empty() {
             self.progress(Progress::Tool(format!("Из выгрузки: {names}")));
@@ -348,14 +351,14 @@ impl Asker {
         let local = self.client.is_none();
         let mut background = self.facts(&format!("{request}\n{}", code.text)).await;
         if self.cfg.style {
-            background.push_str(&samples::library().style(request, if local { 1500 } else { 12_000 }).1);
+            background.push_str(&samples::library().style(request, if local { self.cfg.room(1500) } else { 12_000 }).1);
         }
         let inside = patch::method_at(&code.text, code.at).filter(|m| code.at > m.from && code.at + 1 < m.to);
         let place = match &inside {
             Some(m) => format!("Курсор стоит внутри метода {}: верни только строки, которые нужно туда вставить, без заголовка метода.", m.name),
             None => "Верни готовую процедуру или функцию целиком, с описанием в комментарии над ней.".to_owned(),
         };
-        let shown = patch::focus(&code.text, request, if local { 5000 } else { 100_000 });
+        let shown = patch::focus(&code.text, request, if local { self.cfg.room(5000) } else { 100_000 });
         let shown = if shown.trim().is_empty() { String::new() } else { format!("Уже написано:\n```bsl\n{shown}\n```\n\n") };
         self.progress(Progress::Status("Пишу код".into()));
         let system = local::chat_system(version.as_deref());

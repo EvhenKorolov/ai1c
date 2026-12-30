@@ -32,6 +32,8 @@ pub enum From {
     Intent { v: String },
     /// Быстрое действие с кодом редактора панели, а без него с кодом конфигуратора.
     Action { i: usize, code: Option<Code> },
+    /// Команда из поля ввода. `need`: ей нужен код, из редактора или из конфигуратора.
+    Order { name: String, text: String, edit: bool, need: bool, code: Option<Code> },
     /// Взять код из конфигуратора: module, auto, selection. `open`: показать в редакторе, иначе приложить к вопросу.
     Grab { what: String, open: bool },
     Detach { i: usize },
@@ -133,6 +135,8 @@ pub fn file(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/" => f!("text/html; charset=utf-8", "editor/index.html"),
         "/past.js" => f!("text/javascript; charset=utf-8", "editor/past.js"),
         "/audit.js" => f!("text/javascript; charset=utf-8", "editor/audit.js"),
+        "/find.js" => f!("text/javascript; charset=utf-8", "editor/find.js"),
+        "/slash.js" => f!("text/javascript; charset=utf-8", "editor/slash.js"),
         "/palette.js" => f!("text/javascript; charset=utf-8", "editor/palette.js"),
         "/style.css" => f!("text/css; charset=utf-8", "editor/style.css"),
         "/icons.js" => f!("text/javascript; charset=utf-8", "editor/icons.js"),
@@ -239,7 +243,7 @@ mod tests {
     #[test]
     fn page_sends_known_types() {
         let known = include_str!("window.rs").to_lowercase();
-        for js in ["/chat.js", "/code.js", "/bsl.js", "/query.js", "/console.js", "/scheme.js", "/tools.js", "/past.js", "/audit.js", "/palette.js"] {
+        for js in ["/chat.js", "/code.js", "/bsl.js", "/query.js", "/console.js", "/scheme.js", "/tools.js", "/past.js", "/audit.js", "/palette.js", "/find.js", "/slash.js"] {
             let text = String::from_utf8_lossy(file(js).unwrap().1).into_owned();
             for m in regex::Regex::new(r"send\(\{ type: '([a-z]+)'").unwrap().captures_iter(&text) {
                 assert!(regex::Regex::new(&format!(r"(?m)^    {}(,| \{{)", &m[1])).unwrap().is_match(&known), "{js}: {}", &m[1]);

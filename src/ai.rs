@@ -233,7 +233,8 @@ pub fn strip_fence(s: &str) -> String {
     s.trim_end().trim_start_matches('\r').to_owned()
 }
 
-pub async fn complete(client: Client, model: String, version: Option<String>, ctx: Context) -> Result<String, String> {
+/// Задание на дополнение: указания и код с меткой.
+pub fn completion(version: Option<&str>, ctx: &Context) -> (String, String) {
     let system = format!(
         "Ты дополняешь код на встроенном языке 1С в месте метки <КАРЕТКА/>.\n{}\n\
          Верни только текст, который нужно вставить вместо метки: без пояснений, без ``` и без повторения кода до и после неё. \
@@ -241,9 +242,13 @@ pub async fn complete(client: Client, model: String, version: Option<String>, ct
          Дополняй до логического конца: выражение, оператор, блок или тело процедуры, если она пустая, но не больше 40 строк. \
          Сохраняй отступы табуляцией и стиль модуля. Комментарий прямо над меткой считай описанием нужного кода. \
          Если дополнять нечего, верни пустой ответ.",
-        platform_note(version.as_deref())
+        platform_note(version)
     );
-    let text = format!("<модуль>\n{}<КАРЕТКА/>{}\n</модуль>", last_lines(&ctx.prefix, PREFIX_LINES), first_lines(&ctx.suffix, SUFFIX_LINES));
+    (system, format!("<модуль>\n{}<КАРЕТКА/>{}\n</модуль>", last_lines(&ctx.prefix, PREFIX_LINES), first_lines(&ctx.suffix, SUFFIX_LINES)))
+}
+
+pub async fn complete(client: Client, model: String, version: Option<String>, ctx: Context) -> Result<String, String> {
+    let (system, text) = completion(version.as_deref(), &ctx);
     let params = base(&model, vec![BetaMessageParam::user(text)], 8000, BetaEffortLevel::Low).system(system);
     let reply = client.beta().messages().create(params).await.map_err(explain)?;
     match reply.stop_reason {

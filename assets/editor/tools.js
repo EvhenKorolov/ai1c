@@ -74,7 +74,7 @@ const Meta = (() => {
     ].filter(Boolean));
     box.scrollTop = 0;
   }
-  return { shown() { if (!built) build(); if (stale) find(); $('mfind').focus(); }, open: (k, name) => show(k, name), reset() { stale = true; if (built && tab === 'meta') find(); } };
+  return { shown() { if (!built) build(); if (stale) find(); $('mfind').focus(); }, open: (k, name) => show(k, name), seek(q) { if (!built) build(); $('mfind').value = q; kind = sub = ''; find().then(() => { const b = $('mlist').querySelectorAll('button.row'); if (b.length && (b.length === 1 || b[0].querySelector('b').textContent.toLowerCase() === q.split('.').at(-1).trim().toLowerCase())) b[0].click(); }); }, reset() { stale = true; if (built && tab === 'meta') find(); } };
 })();
 
 const Syntax = (() => {

@@ -5,7 +5,7 @@ use crate::fetch::Step;
 use crate::hw::{self, Fit};
 use crate::look::{self, FIELD, icon, small};
 use crate::update::{self, State};
-use crate::{ai, bsl, config, engine, patch, project, rules, samples, screens, start, win};
+use crate::{ai, bsl, config, engine, patch, project, rules, samples, screens, secret, server, start, win};
 use eframe::egui::{self, FontId, Frame, Margin, RichText, Sense, Ui};
 use std::path::Path;
 
@@ -16,18 +16,20 @@ pub enum Tab {
     Project,
     Samples,
     Rules,
+    Commands,
     Edits,
     View,
     Keys,
     Update,
 }
 
-const TABS: [(Tab, &str, &str, &str); 9] = [
+const TABS: [(Tab, &str, &str, &str); 10] = [
     (Tab::Model, icon::DEVICE, "Модели", "Кто отвечает на вопросы и что потянет этот компьютер"),
     (Tab::Start, icon::PLAY, "Запуск", "Как открываются помощник и конфигуратор 1С"),
     (Tab::Project, icon::FOLDER, "Конфигурация", "Объекты, реквизиты и методы вашей базы для подсказок и ответов"),
     (Tab::Samples, icon::LIBRARY, "Образцы", "Ваши обработки и отчёты как пример стиля"),
     (Tab::Rules, icon::DOCUMENT, "Правила", "Стандарты команды: модель соблюдает их в каждом ответе и правке"),
+    (Tab::Commands, icon::CHAT, "Команды", "Свои команды для поля ввода: наберите / и имя"),
     (Tab::Edits, icon::EDIT, "Правки", "Комментарии у изменённого кода"),
     (Tab::View, icon::PALETTE, "Вид", "Оформление и место панели"),
     (Tab::Keys, icon::KEYBOARD, "Клавиши", "Сочетания в конфигураторе и в панели"),
@@ -46,6 +48,23 @@ pub struct Window {
     auto: bool,
     /// Файл правил на экране: откуда он, что в нём и что записано на диске.
     rules: Option<Sheet>,
+    /// Подключение к серверу модели, пока его не сохранили.
+    link: Option<Link>,
+    /// Чем кончился перенос настроек: получилось ли и пояснение.
+    moved: Option<(bool, String)>,
+}
+
+/// Ответ сервера модели: список моделей или ошибка.
+type Reply = std::sync::Arc<std::sync::Mutex<Option<Result<Vec<String>, String>>>>;
+
+struct Link {
+    url: String,
+    key: String,
+    /// Для какого адреса ключ уже записан.
+    known: String,
+    asked: Option<(String, Reply)>,
+    found: Vec<String>,
+    error: Option<String>,
 }
 
 struct Sheet {
@@ -57,7 +76,7 @@ struct Sheet {
 
 impl Default for Window {
     fn default() -> Self {
-        Self { open: false, tab: Tab::Model, pos: None, title: None, auto: false, rules: None }
+        Self { open: false, tab: Tab::Model, pos: None, title: None, auto: false, rules: None, link: None, moved: None }
     }
 }
 
@@ -103,6 +122,193 @@ fn edits_tab(ui: &mut Ui, c: &mut Config) {
     }
 }
 
+/// Сохранить настройки в файл. None: передумали.
+fn export(c: &Config) -> Option<(bool, String)> {
+    let p = rfd::FileDialog::new().set_title("Сохранить настройки").set_file_name("Настройки ИИшницы.toml").add_filter("Настройки", &["toml"]).save_file()?;
+    let r = rules::read(c).and_then(|t| c.export(&t.unwrap_or_default())).and_then(|t| std::fs::write(&p, t).map_err(|e| format!("Файл не записан: {e}")));
+    Some(match r {
+        Ok(()) => (true, "Настройки сохранены".into()),
+        Err(e) => (false, e),
+    })
+}
+
+fn import(c: &mut Config) -> Option<(bool, String)> {
+    let p = rfd::FileDialog::new().set_title("Загрузить настройки").add_filter("Настройки", &["toml"]).pick_file()?;
+    let r = std::fs::read(&p).map_err(|e| format!("Файл не прочитан: {e}")).and_then(|b| c.import(&crate::onec::decode(&b)));
+    Some(match r {
+        Ok((new, text)) => {
+            *c = new;
+            let mine = rules::read(c).ok().flatten().unwrap_or_default();
+            // Свои правила не затираем: их могли писать всей командой.
+            let note = if text.trim().is_empty() || text.trim() == mine.trim() {
+                ""
+            } else if !mine.trim().is_empty() || !c.rules_file.trim().is_empty() {
+                ". Правила команды из файла не взяты: у вас уже есть свои"
+            } else if let Err(e) = rules::write(c, &text) {
+                return Some((false, e));
+            } else {
+                ", правила команды тоже"
+            };
+            (true, format!("Настройки загружены{note}"))
+        }
+        Err(e) => (false, e),
+    })
+}
+
+/// Адрес, ключ и модель своего сервера.
+fn server_fields(ui: &mut Ui, c: &mut Config, slot: &mut Option<Link>, rt: &tokio::runtime::Runtime, idle: bool) {
+    let p = look::pal(ui);
+    let l = slot.get_or_insert_with(|| {
+        let o = server::origin(&c.server_url);
+        let known = if secret::read(&o).is_some() { o } else { String::new() };
+        Link { url: c.server_url.clone(), key: String::new(), known, asked: None, found: vec![], error: None }
+    });
+    look::setting(ui, "Адрес сервера", "Протокол чата OpenAI, обычно заканчивается на /v1", |ui| look::field(ui, &mut l.url, "http://localhost:11434/v1"));
+    look::setting(ui, "Готовые адреса", "Если сервер стоит на этом компьютере", |ui| {
+        for (name, url) in server::PRESETS {
+            if look::pill(ui, "", name, idle).clicked() {
+                l.url = url.into();
+            }
+        }
+    });
+    let url = server::tidy(&l.url);
+    let at = url.as_ref().map(|u| server::origin(u)).unwrap_or_default();
+    let saved = !at.is_empty() && l.known == at;
+    look::setting(ui, "Ключ доступа", "Своему серверу обычно не нужен. Windows хранит его зашифрованным", |ui| {
+        ui.add(egui::TextEdit::singleline(&mut l.key).password(true).desired_width(FIELD - 20.0).margin(Margin::symmetric(10, 7)).hint_text(if saved { "Сохранён" } else { "Без ключа" }));
+        if saved && look::icon_button(ui, icon::CLOSE, "Удалить сохранённый ключ", idle).clicked() {
+            l.error = secret::write("", "").err();
+            l.known.clear();
+        }
+    });
+    let done = l.asked.as_ref().and_then(|(u, r)| Some((u.clone(), r.lock().unwrap().take()?)));
+    if let Some((u, r)) = done {
+        l.asked = None;
+        match r {
+            Ok(list) => {
+                // Адрес и ключ начинают работать только после удачной проверки.
+                let o = server::origin(&u);
+                let kept = if l.key.trim().is_empty() { Ok(()) } else { secret::write(&o, l.key.trim()).map(|()| { l.known = o; l.key.clear(); }) };
+                l.error = kept.err().or_else(|| list.is_empty().then(|| "Сервер отвечает, но моделей на нём нет".into()));
+                if !list.contains(&c.server_model) {
+                    c.server_model = list.first().cloned().unwrap_or_default();
+                }
+                (c.server_url, l.url, l.found) = (u.clone(), u, list);
+            }
+            Err(e) => l.error = Some(e),
+        }
+    }
+    let busy = l.asked.is_some();
+    look::setting(ui, "Подключение", &if c.server_url.is_empty() { "Проверит адрес и ключ и покажет модели".to_owned() } else { format!("Подключено: {}", c.server_url) }, |ui| {
+        if look::primary(ui, icon::CHECK, if busy { "Проверяю" } else { "Подключить" }, idle && !busy && !l.url.trim().is_empty()).clicked() {
+            match &url {
+                Err(e) => l.error = Some(e.clone()),
+                Ok(u) => {
+                    let (u, reply, ctx) = (u.clone(), Reply::default(), ui.ctx().clone());
+                    let key = if l.key.trim().is_empty() { secret::read(&server::origin(&u)).unwrap_or_default() } else { l.key.trim().to_owned() };
+                    l.asked = Some((u.clone(), reply.clone()));
+                    l.error = None;
+                    rt.spawn(async move {
+                        let r = server::models(&u, &key).await;
+                        *reply.lock().unwrap() = Some(r);
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    });
+                }
+            }
+        }
+    });
+    if busy {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+    }
+    if let Some(e) = &l.error {
+        look::full(ui, |ui| ui.label(RichText::new(e).color(p.error)));
+    }
+    let open = url.as_ref().is_ok_and(|u| u.starts_with("http://") && !server::near(u));
+    if open {
+        look::full(ui, |ui| ui.label(RichText::new("Адрес без https: код и ключ пойдут по сети незашифрованными. Так можно только внутри своей сети.").color(p.error)));
+    }
+    if c.server_url.is_empty() {
+        return;
+    }
+    look::setting(ui, "Модель для чата", "Отвечает на вопросы и правит код", |ui| {
+        ui.spacing_mut().interact_size.y = 32.0;
+        ui.add_enabled_ui(idle, |ui| {
+            egui::ComboBox::from_id_salt("server model").width(FIELD - 8.0).truncate().selected_text(if c.server_model.is_empty() { "Не выбрана" } else { &c.server_model }).show_ui(ui, |ui| {
+                for m in &l.found {
+                    ui.selectable_value(&mut c.server_model, m.clone(), m);
+                }
+                if l.found.is_empty() {
+                    ui.label(small("Нажмите «Подключить», чтобы увидеть список", &p));
+                }
+            });
+        });
+    });
+    look::setting(ui, "Память модели", "Сколько токенов она помещает. Больше, чем настроено на сервере, не ставьте: начало вопроса пропадёт", |ui| {
+        look::segmented(ui, &mut c.server_ctx, &[(8192, "8 тыс."), (16_384, "16 тыс."), (32_768, "32 тыс."), (131_072, "128 тыс.")]);
+    });
+}
+
+/// Свои команды для поля ввода.
+fn commands_tab(ui: &mut Ui, c: &mut Config) {
+    let p = look::pal(ui);
+    let (mut drop, all) = (None, c.commands.iter().map(|m| m.name.to_lowercase()).collect::<Vec<_>>());
+    for (i, m) in c.commands.iter_mut().enumerate() {
+        ui.push_id(i, |ui| look::group(ui, &if m.name.is_empty() { "Новая команда".to_owned() } else { format!("/{}", m.name) }, |ui| {
+            look::setting(ui, "Имя", "Одно слово, его пишут после /", |ui| {
+                if look::field(ui, &mut m.name, "тесты").changed() {
+                    m.name = m.name.chars().filter(|c| c.is_alphanumeric() || matches!(c, '_' | '-')).take(30).collect::<String>().to_lowercase();
+                }
+            });
+            let low = m.name.to_lowercase();
+            let clash = if BUILT_IN.contains(&low.as_str()) { "Такая команда уже есть в помощнике, ваша работать не будет" } else if !low.is_empty() && all[..i].contains(&low) { "Команда с таким именем уже есть выше" } else { "" };
+            if !clash.is_empty() {
+                look::full(ui, |ui| ui.label(RichText::new(clash).color(p.error)));
+            }
+            look::setting(ui, "Пояснение", "Видно в списке команд", |ui| look::field(ui, &mut m.about, "Написать тесты к методу"));
+            look::full(ui, |ui| {
+                ui.label("Что просить у модели");
+                ui.add(egui::TextEdit::multiline(&mut m.text).desired_rows(4).desired_width(f32::INFINITY).margin(Margin::symmetric(10, 8)).background_color(p.bg).hint_text(RichText::new("Напиши тесты к методу из {code}. Особое внимание: {query}").color(p.muted)));
+                ui.horizontal_wrapped(|ui| {
+                    for (v, what) in [("{code}", "приложить код из редактора или конфигуратора"), ("{query}", "слова, которые вы напишете после команды"), ("{diagnostics}", "замечания проверки открытого кода")] {
+                        if look::pill(ui, "", v, true).on_hover_text(what).clicked() {
+                            m.text.push_str(&format!("{}{v}", if m.text.is_empty() || m.text.ends_with([' ', '\n']) { "" } else { " " }));
+                        }
+                    }
+                });
+            });
+            look::switch(ui, "Ответ меняет код", "Предложит правки в редакторе вместо пояснения в чате", &mut m.edit, true);
+            look::setting(ui, "", "", |ui| {
+                if look::pill(ui, icon::CLOSE, "Удалить команду", true).clicked() {
+                    drop = Some(i);
+                }
+            });
+        }));
+    }
+    if let Some(i) = drop {
+        c.commands.remove(i);
+    }
+    ui.add_space(4.0);
+    if look::primary(ui, icon::ADD, "Добавить команду", c.commands.len() < 50).clicked() {
+        c.commands.push(config::Command::default());
+    }
+    ui.add_space(8.0);
+    ui.label(small(format!("Уже есть: /{}.", BUILT_IN.join(", /")), &p));
+}
+
+/// Имена команд со страницы, их занять нельзя.
+const BUILT_IN: [&str; 14] = ["объясни", "ошибки", "улучши", "описание", "запрос", "ревью", "стандарты", "исправь", "найти", "где", "объект", "справка", "проверка", "новый"];
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn knows_page_commands() {
+        let js = include_str!("../assets/editor/slash.js");
+        for n in super::BUILT_IN {
+            assert!(js.contains(&format!("'{n}'")), "{n}");
+        }
+    }
+}
+
 impl App {
     pub fn open_settings(&mut self, ctx: &egui::Context) {
         self.models = engine::models();
@@ -121,7 +327,7 @@ impl App {
             egui::pos2(left + ((w - SIZE.x) / 2.0).max(0.0), top + ((h - SIZE.y - 40.0) / 2.0).max(0.0))
         });
         self.settings.title = None;
-        self.settings.rules = None;
+        (self.settings.rules, self.settings.link, self.settings.moved) = (None, None, None);
         self.settings.open = true;
     }
 
@@ -197,6 +403,7 @@ impl App {
                         Tab::View => view_tab(ui, &mut c, &self.sh.dock),
                         Tab::Samples => self.samples_tab(ui, &mut c),
                         Tab::Rules => self.rules_tab(ui, &mut c),
+                        Tab::Commands => commands_tab(ui, &mut c),
                         Tab::Edits => edits_tab(ui, &mut c),
                         Tab::Update => self.update_tab(ui, &mut c),
                         Tab::Keys => keys_tab(ui, &mut c),
@@ -219,6 +426,21 @@ impl App {
             }
             look::switch(ui, "Кнопка запуска конфигуратора", "Показывать в панели кнопку со списком баз 1С, пока конфигуратор не открыт", &mut c.launch, true);
         });
+        let p = look::pal(ui);
+        look::group(ui, "Перенос на другой компьютер", |ui| {
+            look::setting(ui, "Настройки одним файлом", "Вид, правила, свои команды и адрес сервера модели. Ключи, папки и разговоры в файл не попадают", |ui| {
+                if look::pill(ui, icon::DOWNLOAD, "Загрузить", self.running.is_none()).clicked() {
+                    self.settings.moved = import(c);
+                    self.settings.rules = None;
+                }
+                if look::pill(ui, icon::DOCUMENT, "Сохранить", true).clicked() {
+                    self.settings.moved = export(c);
+                }
+            });
+            if let Some((ok, t)) = &self.settings.moved {
+                look::full(ui, |ui| ui.label(RichText::new(t).color(if *ok { p.ok } else { p.error })));
+            }
+        });
         look::group(ui, "", |ui| {
             look::setting(ui, "Открыть 1С сейчас", "Обычное окно запуска со списком баз", |ui| {
                 if look::pill(ui, icon::PLAY, "Окно запуска 1С", true).clicked() {
@@ -231,22 +453,32 @@ impl App {
     fn model_tab(&mut self, ui: &mut Ui, c: &mut Config) {
         let p = look::pal(ui);
         let idle = self.running.is_none();
-        let local = c.backend == Backend::Local;
+        let (local, server) = (c.backend == Backend::Local, c.backend == Backend::Server);
         look::group(ui, "", |ui| {
             let hint = if !idle {
                 "Переключить можно, когда модель закончит отвечать"
             } else if local {
                 "Код никуда не отправляется, интернет не нужен"
+            } else if c.backend == Backend::Server {
+                "Ollama, LM Studio, сервер компании или облако. Код уходит по адресу, который вы укажете"
             } else {
                 "Точнее и быстрее. Приложенный код уходит в интернет, нужен доступ к API"
             };
             look::setting(ui, "Где работает модель", hint, |ui| {
-                ui.add_enabled_ui(idle, |ui| look::segmented(ui, &mut c.backend, &[(Backend::Local, "Этот компьютер"), (Backend::Claude, "Claude API")]));
+                ui.add_enabled_ui(idle, |ui| look::segmented(ui, &mut c.backend, &[(Backend::Local, "Этот компьютер"), (Backend::Claude, "Claude API"), (Backend::Server, "Свой сервер")]));
             });
-            let fields = if local { [&mut c.local_chat, &mut c.local_completion] } else { [&mut c.chat_model, &mut c.completion_model] };
+            if c.backend == Backend::Server {
+                server_fields(ui, c, &mut self.settings.link, &self.sh.rt, idle);
+            }
+            let fields = if c.backend == Backend::Server { [&mut c.server_model, &mut c.local_completion] } else if local { [&mut c.local_chat, &mut c.local_completion] } else { [&mut c.chat_model, &mut c.completion_model] };
             for ((name, hint), value) in [("Модель для чата", "Отвечает на вопросы и правит код"), ("Модель для подсказок", "Дополняет код у каретки, важна скорость")].into_iter().zip(fields) {
-                look::setting(ui, name, hint, |ui| {
-                    if !local {
+                // Подсказки у каретки сервер пишет, только когда своей модели для них нет.
+                let own = server && name == "Модель для подсказок";
+                if server && !own {
+                    continue;
+                }
+                look::setting(ui, name, if own { "Работает на этом компьютере. Если её нет, подсказки пишет сервер" } else { hint }, |ui| {
+                    if !local && !own {
                         look::field(ui, value, "");
                         return;
                     }
@@ -265,6 +497,7 @@ impl App {
             }
             if local {
                 look::switch(ui, "Использовать видеокарту", "Или встроенное видеоядро. Если оно не подойдёт, модель сама перейдёт на процессор", &mut c.gpu, true);
+            } else if server {
             } else if let Err(e) = ai::client() {
                 look::full(ui, |ui| ui.label(RichText::new(e).color(p.error)));
             }
@@ -473,8 +706,8 @@ impl App {
                     }
                 });
                 let n = s.text.trim().chars().count();
-                if c.backend == Backend::Local && n > rules::LOCAL {
-                    ui.label(RichText::new(format!("Локальная модель увидит первые {} знаков из {n}. Самое важное поставьте в начало.", rules::LOCAL)).color(p.error));
+                if c.backend != Backend::Claude && n > rules::LOCAL {
+                    ui.label(RichText::new(format!("Модель увидит первые {} знаков из {n}. Самое важное поставьте в начало.", rules::LOCAL)).color(p.error));
                 } else if n > 0 {
                     ui.label(small(format!("Знаков: {n}"), &p));
                 }
@@ -519,6 +752,14 @@ impl App {
                 }
             }
         });
+        look::group(ui, "Другие программы с AI", |ui| look::full(ui, |ui| {
+            ui.label("Claude Code, Cursor, VS Code и другие могут читать эту выгрузку и справку платформы через ИИшницу по протоколу MCP: искать код, смотреть реквизиты, проверять методы.");
+            ui.label(small("Файлы только читаются, сеть не используется. Но та программа отправит найденный код своей модели, поэтому подключайте её осознанно. Скопированное вставьте в её файл настроек MCP.", &p));
+            if look::pill(ui, icon::CODE, "Скопировать настройку MCP", true).clicked() {
+                ui.ctx().copy_text(crate::mcp::setup());
+                self.notice = Some("Настройка MCP скопирована".into());
+            }
+        }));
         look::group(ui, "Как выгрузить", |ui| look::full(ui, |ui| {
             ui.label("В конфигураторе: меню «Конфигурация», «Выгрузить конфигурацию в файлы».");
             ui.label(small("Помощник только читает файлы. После изменений в конфигурации повторите выгрузку, помощник заметит её сам.", &p));

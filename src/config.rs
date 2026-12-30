@@ -31,6 +31,8 @@ pub enum Backend {
     Local,
     /// Claude API через интернет.
     Claude,
+    /// Модель по адресу: Ollama, LM Studio, сервер компании или облако.
+    Server,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -50,6 +52,18 @@ pub enum Accent {
     Green,
     Violet,
     Coral,
+}
+
+/// Своя команда для поля ввода: /имя.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Command {
+    pub name: String,
+    pub about: String,
+    /// Текст просьбы. {code}: приложить код, {query}: слова после команды, {diagnostics}: замечания проверки.
+    pub text: String,
+    /// Ответ это правка кода, а не пояснение.
+    pub edit: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -111,6 +125,11 @@ pub struct Config {
     pub accent: Accent,
     /// Знакомство с панелью уже показано.
     pub toured: bool,
+    /// Сервер модели: адрес, модель и сколько токенов она помещает. Ключ лежит отдельно.
+    pub server_url: String,
+    pub server_model: String,
+    pub server_ctx: u32,
+    pub commands: Vec<Command>,
 }
 
 /// Самые мелкие и самые крупные буквы.
@@ -153,11 +172,76 @@ impl Default for Config {
             code_font: 14,
             accent: Accent::Yellow,
             toured: false,
+            server_url: String::new(),
+            server_model: String::new(),
+            server_ctx: 8192,
+            commands: vec![],
         }
     }
 }
 
+/// Что переносят на другой компьютер. Пути, экраны, ключ и выбор, куда уходит код, остаются своими.
+const SHARED: [&str; 16] = ["chat_model", "completion_model", "theme", "accent", "check", "mark", "mark_template", "style", "menu", "voice", "launch", "rules", "chat_font", "code_font", "commands", "server_ctx"];
+const SERVER: [&str; 2] = ["server_url", "server_model"];
+
+#[derive(Serialize, Deserialize)]
+struct Pack {
+    /// По этому слову узнаём свой файл.
+    ai1c: String,
+    /// Текст правил команды.
+    #[serde(default)]
+    rules_text: String,
+    settings: toml::Table,
+}
+
 impl Config {
+    fn clamp(&mut self) {
+        self.panel_width = self.panel_width.clamp(340, 1200);
+        self.wide_width = self.wide_width.clamp(640, 3000);
+        self.chat_font = self.chat_font.clamp(FONTS.0, FONTS.1);
+        self.code_font = self.code_font.clamp(FONTS.0, FONTS.1);
+        self.server_ctx = self.server_ctx.clamp(4096, 1_000_000);
+    }
+
+    /// Модель, которая отвечает в чате.
+    pub fn model(&self) -> &str {
+        match self.backend {
+            Backend::Local => &self.local_chat,
+            Backend::Claude => &self.chat_model,
+            Backend::Server => &self.server_model,
+        }
+    }
+
+    /// Предел для небольшой модели, пересчитанный на память подключённого сервера.
+    pub fn room(&self, n: usize) -> usize {
+        if self.backend == Backend::Server { n * self.server_ctx as usize / 8192 } else { n }
+    }
+
+    /// Настройки одним файлом, без путей и ключа.
+    pub fn export(&self, rules: &str) -> Result<String, String> {
+        let mut all = toml::Table::try_from(self).map_err(|e| e.to_string())?;
+        all.retain(|k, _| SHARED.contains(&k) || SERVER.contains(&k));
+        toml::to_string_pretty(&Pack { ai1c: env!("CARGO_PKG_VERSION").into(), rules_text: rules.into(), settings: all }).map_err(|e| e.to_string())
+    }
+
+    /// Прочитать такой файл поверх своих настроек. Второе значение: текст правил из него.
+    pub fn import(&self, text: &str) -> Result<(Self, String), String> {
+        let p: Pack = toml::from_str(text.trim_start_matches('\u{feff}')).map_err(|_| "Это не файл настроек ИИшницы 1С".to_owned())?;
+        let mut all = toml::Table::try_from(self).map_err(|e| e.to_string())?;
+        for (k, v) in p.settings {
+            // Чужой файл не должен незаметно сменить сервер, на который уже уходит код.
+            if SHARED.contains(&k.as_str()) || SERVER.contains(&k.as_str()) && self.backend != Backend::Server {
+                all.insert(k, v);
+            }
+        }
+        let mut c: Config = all.try_into().map_err(|e| format!("В файле настроек ошибка: {e}"))?;
+        // Свои команды остаются, одноимённые заменяются.
+        let kept: Vec<Command> = self.commands.iter().filter(|m| !c.commands.iter().any(|n| n.name == m.name)).cloned().collect();
+        c.commands.extend(kept);
+        c.clamp();
+        Ok((c, p.rules_text))
+    }
+
     /// Разнести окна по экранам. На целом экране место есть и чату, и коду.
     pub fn use_screens(&mut self) {
         self.dock = DockMode::Screens;
@@ -176,10 +260,7 @@ impl Config {
         match std::fs::read_to_string(Self::path()) {
             Ok(text) => match toml::from_str::<Config>(&text) {
                 Ok(mut c) => {
-                    c.panel_width = c.panel_width.clamp(340, 1200);
-                    c.wide_width = c.wide_width.clamp(640, 3000);
-                    c.chat_font = c.chat_font.clamp(FONTS.0, FONTS.1);
-                    c.code_font = c.code_font.clamp(FONTS.0, FONTS.1);
+                    c.clamp();
                     (c, None)
                 }
                 Err(e) => (Self::default(), Some(format!("Ошибка в config.toml, взяты настройки по умолчанию: {e}"))),
@@ -208,6 +289,25 @@ mod tests {
         c.use_screens();
         assert_eq!((c.dock, c.view), (DockMode::Screens, View::Split));
         assert!(toml::to_string(&c).unwrap().contains("dock = \"screens\""));
+    }
+    #[test]
+    fn moves_settings() {
+        let cmd = |n: &str, t: &str| Command { name: n.into(), text: t.into(), ..Default::default() };
+        let from = Config { backend: Backend::Server, server_url: "https://a.example/v1".into(), project_dir: "C:\\Секрет".into(), code_font: 18, commands: vec![cmd("а", "новая"), cmd("б", "б")], ..Default::default() };
+        let text = from.export("Правило").unwrap();
+        assert!(!text.contains("Секрет") && !text.contains("backend"));
+        let mine = Config { project_dir: "D:\\Моя".into(), commands: vec![cmd("а", "прежняя"), cmd("в", "в")], ..Default::default() };
+        let (c, rules) = mine.import(&text).unwrap();
+        assert_eq!((c.code_font, c.project_dir.as_str(), c.backend, rules.as_str()), (18, "D:\\Моя", Backend::Local, "Правило"));
+        assert_eq!(c.server_url, "https://a.example/v1");
+        assert_eq!(c.commands.iter().map(|m| (m.name.as_str(), m.text.as_str())).collect::<Vec<_>>(), [("а", "новая"), ("б", "б"), ("в", "в")]);
+        // Подключённый сервер чужой файл не меняет.
+        let busy = Config { backend: Backend::Server, server_url: "http://localhost:1/v1".into(), ..Default::default() };
+        assert_eq!(busy.import(&text).unwrap().0.server_url, "http://localhost:1/v1");
+        assert!(mine.import("theme = \"dark\"").is_err());
+        let evil = text.replace("[settings]", "[settings]\nproject_dir = \"X\"\nbackend = \"claude\"");
+        let c = mine.import(&evil).unwrap().0;
+        assert_eq!((c.project_dir.as_str(), c.backend), ("D:\\Моя", Backend::Local));
     }
     #[test]
     fn roundtrip_and_partial() {

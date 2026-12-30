@@ -1,14 +1,15 @@
 //! Чат и дополнение на локальной модели.
 use crate::ai::{Progress, first_lines, last_lines};
 use crate::editor::Context;
-use crate::engine::{Link, Role};
+#[cfg(test)]
+use crate::engine::Role;
+use crate::engine::Link;
 use crate::{lint, project};
 use serde_json::json;
 use std::path::Path;
 
 /// Образец правильного кода: без него маленькие модели путают 1С с SQL и Python.
 const PRIMER: &str = include_str!("primer.bsl");
-const ANSWER_TOKENS: usize = 2048;
 
 #[derive(Clone, PartialEq)]
 pub struct Turn {
@@ -47,12 +48,12 @@ fn looped(answer: &str) -> bool {
 /// Отдельное поручение без истории. `on` получает написанное к этому времени.
 pub async fn once(link: Link, q: crate::make::Query, on: impl Fn(&str)) -> Result<String, String> {
     let need = link.tokens(&q.system).await? + link.tokens(&q.prompt).await? + 100;
-    let room = Role::Chat.ctx().saturating_sub(need);
+    let room = link.ctx.saturating_sub(need);
     if room < 700 {
         return Err("Задание не помещается в память локальной модели. Опишите короче или уберите приложенный код.".into());
     }
     let mut body = json!({"messages": [{"role": "system", "content": q.system}, {"role": "user", "content": q.prompt}],
-        "stream": true, "temperature": 0.1, "top_p": 0.9, "max_tokens": room.min(ANSWER_TOKENS), "cache_prompt": true});
+        "stream": true, "temperature": 0.1, "top_p": 0.9, "max_tokens": room.min(link.answer()), "cache_prompt": true});
     if q.schema.is_none() {
         // Без штрафа маленькая модель может зациклиться на одной строке. JSON он портит: там повторы нормальны.
         body["repeat_penalty"] = json!(1.05);
@@ -104,7 +105,7 @@ pub async fn chat(
     progress: impl Fn(Progress),
 ) -> Result<Vec<Turn>, String> {
     let system = chat_system(version.as_deref()) + &crate::rules::system(rules);
-    let mut budget = Role::Chat.ctx() - ANSWER_TOKENS - 200;
+    let mut budget = link.ctx.saturating_sub(link.answer() + 200);
     let mut need = link.tokens(&system).await? + link.tokens(&question).await?;
     if need > budget {
         return Err("Приложенный код не помещается в память локальной модели. Выделите одну процедуру вместо всего модуля.".into());
@@ -186,7 +187,7 @@ pub async fn chat(
     messages.push(json!({"role": "user", "content": sent}));
     progress(Progress::Status("Читаю вопрос".into()));
     let body = json!({"messages": messages, "stream": true, "temperature": 0.2, "top_p": 0.9, "repeat_penalty": 1.05,
-        "max_tokens": ANSWER_TOKENS, "cache_prompt": true});
+        "max_tokens": link.answer(), "cache_prompt": true});
     let (mut answer, mut finish) = (String::new(), String::new());
     link.stream("/v1/chat/completions", &body, |v| {
         let c = &v["choices"][0];
@@ -319,6 +320,13 @@ pub async fn complete(link: Link, project: Option<&Path>, ctx: Context, partial:
         Some(root) => project::settle(root, prefix, &text, &suffix),
         None => text,
     })
+}
+
+/// Дополнение моделью чата: у чужого сервера нет вставки в середину кода.
+pub async fn complete_by_chat(link: Link, version: Option<&str>, ctx: Context) -> Result<String, String> {
+    let (system, prompt) = crate::ai::completion(version, &ctx);
+    let said = once(link, crate::make::Query { system, prompt, schema: None, one_block: false }, |_| ()).await?;
+    Ok(crate::ai::strip_fence(&said).to_owned())
 }
 
 /// Прочитать образец заранее, чтобы первое дополнение не ждало.

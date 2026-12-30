@@ -114,6 +114,7 @@ pub mod icon {
     pub const CLOSE: &str = "\u{E711}";
     pub const UP: &str = "\u{E74A}";
     pub const COPY: &str = "\u{E8C8}";
+    pub const CHAT: &str = "\u{E8BD}";
     pub const INSERT: &str = "\u{E77F}";
     pub const CHECK: &str = "\u{E73E}";
     pub const CODE: &str = "\u{E943}";

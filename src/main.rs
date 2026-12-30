@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![recursion_limit = "256"]
 mod ai;
 mod app;
 mod audit;
@@ -9,6 +10,7 @@ mod edit;
 mod editor;
 mod engine;
 mod fetch;
+mod find;
 mod help;
 mod hw;
 mod lint;
@@ -16,6 +18,7 @@ mod local;
 mod look;
 mod make;
 mod markup;
+mod mcp;
 mod measure;
 mod menu;
 mod meta;
@@ -30,9 +33,12 @@ mod project;
 mod query;
 mod recall;
 mod refine;
+mod risk;
 mod rules;
 mod samples;
 mod screens;
+mod secret;
+mod server;
 mod settings;
 mod skd;
 mod spec;
@@ -92,6 +98,10 @@ fn main() -> eframe::Result {
     {
         let ok = hw::assess_to(out, dir).is_ok();
         std::process::exit(!ok as i32);
+    }
+    if args.first().is_some_and(|a| a == "--mcp") {
+        mcp::run();
+        return Ok(());
     }
     if args.first().is_some_and(|a| a == "--watch") {
         start::watch();

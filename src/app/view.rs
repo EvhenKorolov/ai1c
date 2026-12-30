@@ -225,7 +225,7 @@ impl App {
     fn state(&self, ctx: &egui::Context) -> Value {
         let c = self.sh.cfg.lock().unwrap().clone();
         let local = c.backend == Backend::Local;
-        let id = if local { &c.local_chat } else { &c.chat_model };
+        let id = c.model();
         let short = |t: &str| win::base_title(t).unwrap_or(t).to_owned();
         let bsl = match self.sh.checker.state() {
             _ if !bsl::installed() => "none",
@@ -246,7 +246,7 @@ impl App {
             "type": "state",
             "dark": ctx.global_style().visuals.dark_mode,
             "view": c.view, "compact": self.compact, "free": c.dock == DockMode::Free, "loose": !self.sh.dock.split() && (c.dock == DockMode::Free || self.host_title.is_none()), "screens": self.sh.dock.split(), "full": self.sh.dock.full(), "monitors": self.sh.dock.count.load(SeqCst) > 1, "launch": c.launch,
-            "bsl": bsl, "local": local, "model": look::model_name(id), "modelId": id,
+            "bsl": bsl, "local": c.backend != Backend::Claude, "limit": c.room(9000), "server": (c.backend == Backend::Server).then(|| if crate::server::near(&c.server_url) { "на этом компьютере".to_owned() } else { crate::server::origin(&c.server_url) }), "model": look::model_name(id), "modelId": id,
             "models": if local { self.models.iter().map(|m| json!([m, look::model_name(m)])).collect::<Vec<_>>() } else { vec![] },
             "host": self.host_title.as_deref().map(short), "hostId": self.sh.dock.host().map(|h| h.0), "platform": self.version,
             "hosts": self.hosts.iter().map(|h| json!([h.0, short(&h.title())])).collect::<Vec<_>>(),
@@ -256,9 +256,10 @@ impl App {
             "load": self.load.as_ref().map(|(m, _, s)| json!({"name": m.name, "text": crate::settings::step(s)})),
             "chat": self.chat, "history": c.history,
             "fonts": [c.chat_font, c.code_font], "accent": c.accent, "tour": !c.toured,
+            "commands": c.commands,
             "intent": intent, "version": env!("CARGO_PKG_VERSION"),
             "attached": self.attached.iter().map(|a| json!({"title": a.title, "lines": a.text.lines().count(), "chars": a.text.chars().count()})).collect::<Vec<_>>(),
-            "actions": ACTIONS.iter().map(|a| json!([a.name, a.about])).collect::<Vec<_>>(),
+            "actions": ACTIONS.iter().map(|a| json!([a.name, a.about, a.prompt, a.edit])).collect::<Vec<_>>(),
         })
     }
 
@@ -304,7 +305,7 @@ impl App {
         }
         let cfg = self.sh.cfg.lock().unwrap().clone();
         let client = match cfg.backend {
-            Backend::Local => None,
+            Backend::Local | Backend::Server => None,
             Backend::Claude => match ai::client() {
                 Ok(c) => Some(c),
                 Err(e) => {
@@ -366,7 +367,7 @@ impl App {
         let (sh, partial, what) = (self.sh.clone(), self.partial.clone(), what.to_owned());
         *partial.lock().unwrap() = None;
         let task = self.sh.rt.spawn(async move {
-            let limit = if asker.client.is_none() { 6500 } else { 100_000 };
+            let limit = if asker.client.is_none() { asker.cfg.room(6500) } else { 100_000 };
             let progress = |p: Progress| asker.progress(p);
             let ready = |new: String| *partial.lock().unwrap() = Some((text.clone(), new));
             let ask = |q: make::Query| asker.clone().ask(q);
@@ -514,6 +515,24 @@ impl App {
                         self.ask(a.prompt.to_owned(), Some(a.name));
                     }
                 }
+            }
+            From::Order { name, text, edit, need, code } => {
+                if self.running.is_some() || text.trim().is_empty() {
+                    return;
+                }
+                match code.filter(|_| need) {
+                    Some(c) if edit => self.desk_ask(text, Some(&name), c),
+                    None if need => self.sh.grab(Kind::Auto, move |r| Ev::Order(r, name, text, edit)),
+                    code => {
+                        self.mode = None;
+                        self.attached.clear();
+                        if let Some(c) = code {
+                            self.attach_code(c);
+                        }
+                        self.ask(text, Some(&name));
+                    }
+                }
+                self.tell(json!({"type": "sent"}));
             }
             From::Grab { what, open } => {
                 let kind = match what.as_str() {

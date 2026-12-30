@@ -35,6 +35,8 @@ enum Ev {
     Host(Option<Win>),
     Attach(Kind, Grab),
     Ask(Grab, &'static Action),
+    /// Команда из поля ввода, которой нужен код конфигуратора: название, просьба, правка ли это.
+    Order(Grab, String, String, bool),
     /// Приложить код и ждать, что с ним сделать.
     Edit(Grab),
     Pick(Pick),
@@ -94,6 +96,11 @@ struct Desk {
     draft: bool,
 }
 
+/// Подсказки у каретки просим у сервера, только если своей модели для них нет.
+fn by_chat(c: &Config) -> bool {
+    c.backend == Backend::Server && !crate::engine::models().contains(&c.local_completion)
+}
+
 /// Чем сейчас занят разговор. Без режима это обычные вопросы о коде.
 #[derive(Clone, PartialEq)]
 enum Mode {
@@ -115,7 +122,7 @@ impl Memory {
     fn new(b: Backend) -> Self {
         match b {
             Backend::Claude => Memory::Claude(vec![]),
-            Backend::Local => Memory::Local(vec![]),
+            Backend::Local | Backend::Server => Memory::Local(vec![]),
         }
     }
 }
@@ -175,7 +182,7 @@ enum Msg {
 
 pub struct Shared {
     pub dock: Arc<Dock>,
-    rt: Runtime,
+    pub rt: Runtime,
     tx: Sender<Ev>,
     ctx: egui::Context,
     pub cfg: Mutex<Config>,
@@ -234,6 +241,9 @@ impl Shared {
                 let status = |s: String| {
                     let _ = me.pop.send(Cmd::Status(s));
                 };
+                if by_chat(&cfg) {
+                    return local::complete_by_chat(me.engine.talk(&cfg, status).await?, win::platform_version(host).as_deref(), ctx).await;
+                }
                 let link = me.engine.link(Role::Fim, &cfg.local_completion, cfg.gpu, status).await?;
                 let first = std::sync::atomic::AtomicBool::new(true);
                 let r = local::complete(link, project_dir(&cfg).as_deref(), ctx, |t| {
@@ -266,7 +276,7 @@ impl Shared {
         let me = self.clone();
         self.rt.spawn(async move {
             let cfg = me.cfg.lock().unwrap().clone();
-            if cfg.backend != Backend::Local {
+            if cfg.backend == Backend::Claude || by_chat(&cfg) {
                 return;
             }
             let r = async { local::warm(me.engine.link(Role::Fim, &cfg.local_completion, cfg.gpu, |_| ()).await?).await }.await;
@@ -448,6 +458,8 @@ pub struct App {
     chats: PathBuf,
     /// Отпечаток записанного разговора.
     kept: u64,
+    /// Сервер, с которым идёт разговор. Пусто: этот компьютер или Claude.
+    place: String,
 }
 
 struct Action {
@@ -546,7 +558,7 @@ impl Asker {
         match &self.client {
             Some(c) => ai::once(c.clone(), self.cfg.chat_model.clone(), q, on).await,
             None => {
-                let link = self.sh.engine.link(Role::Chat, &self.cfg.local_chat, self.cfg.gpu, |s| self.show(Progress::Status(s))).await?;
+                let link = self.sh.engine.talk(&self.cfg, |s| self.show(Progress::Status(s))).await?;
                 local::once(link, q, on).await
             }
         }
@@ -563,7 +575,7 @@ impl Asker {
         let local = self.client.is_none();
         let mut background = String::new();
         if let Some(root) = project_dir(&self.cfg) {
-            let (q, limit) = (format!("{request}\n{code}"), if local { 2500 } else { 20_000 });
+            let (q, limit) = (format!("{request}\n{code}"), if local { self.cfg.room(2500) } else { 20_000 });
             let (names, facts) = tokio::task::spawn_blocking(move || crate::project::related(&root, &q, limit)).await.unwrap_or_default();
             if !facts.is_empty() {
                 background = format!("Сведения из конфигурации, имена бери отсюда:\n{facts}\n\n");
@@ -573,10 +585,10 @@ impl Asker {
             }
         }
         if self.cfg.style {
-            background.push_str(&samples::library().style(&format!("{request}\n{code}"), if local { 1500 } else { 12_000 }).1);
+            background.push_str(&samples::library().style(&format!("{request}\n{code}"), if local { self.cfg.room(1500) } else { 12_000 }).1);
         }
         let root = project_dir(&self.cfg).and_then(|r| crate::project::resolve(&r, "").ok());
-        let task = edit::Task { text: code, request, background: &background, limit: if local { 7500 } else { 200_000 }, root: root.as_deref() };
+        let task = edit::Task { text: code, request, background: &background, limit: if local { self.cfg.room(7500) } else { 200_000 }, root: root.as_deref() };
         let r = edit::run(task, check.then_some(&sh.checker), |p| self.progress(p), |q| self.clone().ask(q)).await;
         if check {
             let s = sh.clone();
@@ -595,7 +607,7 @@ impl App {
         }
         look::set_theme(&cc.egui_ctx, cfg.theme);
         look::set_accent(cfg.accent);
-        let backend = cfg.backend;
+        let (backend, place) = (cfg.backend, crate::server::place(&cfg));
         let dock = Arc::new(Dock::default());
         dock.width.store(if cfg.view == View::Chat { cfg.panel_width } else { cfg.wide_width }, SeqCst);
         *dock.names.lock().unwrap() = (cfg.host_screen.clone(), cfg.panel_screen.clone());
@@ -664,6 +676,7 @@ impl App {
             sh,
             rx,
             msgs: vec![],
+            place,
             history: Memory::new(backend),
             status: String::new(),
             models: engine::models(),
@@ -780,6 +793,20 @@ impl App {
                         if a.edit { self.edit(a.prompt.to_owned(), Some(a.name)) } else { self.ask(a.prompt.to_owned(), Some(a.name)) }
                     }
                 }
+                Ev::Order(Ok(Some(t)), name, prompt, edit) if self.running.is_none() => {
+                    self.notice = None;
+                    self.mode = None;
+                    if edit && self.wide() {
+                        self.open_editor(t.1, t.0.clone(), &t.0);
+                        self.desk_edit(prompt.clone(), Some(&name), window::Code { text: t.0, from: 0, to: 0, at: 0 });
+                        self.from_desk(&prompt);
+                    } else {
+                        self.attached.clear();
+                        self.attach(Kind::Auto, t);
+                        if edit { self.edit(prompt, Some(&name)) } else { self.ask(prompt, Some(&name)) }
+                    }
+                }
+                Ev::Order(Ok(Some(_)), ..) => {}
                 Ev::Edit(Ok(Some(t))) => {
                     self.notice = None;
                     self.attached.clear();
@@ -874,10 +901,10 @@ impl App {
                     self.sh.dock.width.store(w, SeqCst);
                     self.keep_width();
                 }
-                Ev::Attach(_, Ok(None)) | Ev::Ask(Ok(None), _) | Ev::Edit(Ok(None)) | Ev::Open(Ok(None)) => {
+                Ev::Attach(_, Ok(None)) | Ev::Ask(Ok(None), _) | Ev::Order(Ok(None), ..) | Ev::Edit(Ok(None)) | Ev::Open(Ok(None)) => {
                     self.notice = Some("Текст не получен. Откройте модуль и выделите в нём код".into());
                 }
-                Ev::Attach(_, Err(e)) | Ev::Ask(Err(e), _) | Ev::Edit(Err(e)) | Ev::Open(Err(e)) | Ev::Notice(e) => self.notice = Some(e),
+                Ev::Attach(_, Err(e)) | Ev::Ask(Err(e), _) | Ev::Order(Err(e), ..) | Ev::Edit(Err(e)) | Ev::Open(Err(e)) | Ev::Notice(e) => self.notice = Some(e),
                 Ev::Progress(id, p) if self.running.as_ref().is_some_and(|r| r.0 == id) => match p {
                     Progress::Text(t) => {
                         self.status = "Отвечаю".into();
@@ -955,7 +982,7 @@ impl App {
         }
         let cfg = self.sh.cfg.lock().unwrap().clone();
         let client = match cfg.backend {
-            Backend::Local => None,
+            Backend::Local | Backend::Server => None,
             Backend::Claude => match ai::client() {
                 Ok(c) => Some(c),
                 Err(e) => {
@@ -977,18 +1004,18 @@ impl App {
         for a in self.attached.drain(..) {
             let tag = if a.title == "выделение" { "выделенный_код" } else { "модуль" };
             // Большой модуль в память локальной модели не помещается: берём то, что относится к вопросу.
-            let code = if client.is_none() { patch::focus(&a.text, &text, 9000) } else { a.text.clone() };
+            let code = if client.is_none() { patch::focus(&a.text, &text, cfg.room(9000)) } else { a.text.clone() };
             question.push_str(&format!("<{tag}>\n{code}\n</{tag}>\n\n"));
             names.push(format!("{}, строк: {}", a.title, a.text.lines().count()));
         }
         let mut extra = String::new();
         if let Some(Mode::Sample(s)) = &self.mode {
             let found = self.msgs.iter().rev().find_map(|m| if let Msg::Sample(x, Some(f)) = m && x.name == s.name { Some(f.join("\n")) } else { None }).unwrap_or_default();
-            let limit = if client.is_none() { 6500 } else { 120_000 };
+            let limit = if client.is_none() { cfg.room(6500) } else { 120_000 };
             extra = format!("Вопрос о внешнем файле, который загрузил разработчик:\n<файл>\n{}\n</файл>\n{}", s.context(&text, limit), if found.is_empty() { String::new() } else { format!("Замечания автоматической проверки:\n{}\n", found.chars().take(1500).collect::<String>()) });
             names.push(s.name.clone());
         } else if cfg.style {
-            let limit = if client.is_none() { 2000 } else { 12_000 };
+            let limit = if client.is_none() { cfg.room(2000) } else { 12_000 };
             extra = samples::library().style(&question, limit).1;
         }
         question.push_str(&text);
@@ -1028,7 +1055,7 @@ impl App {
                 }
                 (None, h) => {
                     let h = if let Memory::Local(h) = h { h } else { vec![] };
-                    match sh.engine.link(Role::Chat, &cfg.local_chat, cfg.gpu, |s| progress(Progress::Status(s))).await {
+                    match sh.engine.talk(&cfg, |s| progress(Progress::Status(s))).await {
                         Ok(link) => local::chat(link, version, &rules, project.as_deref(), h, question, extra, progress).await.map(Memory::Local),
                         Err(e) => Err(e),
                     }
@@ -1049,7 +1076,7 @@ impl App {
                         match client {
                             Some(c) => drop(ai::chat(c, model, version, None, vec![], q, keep).await?),
                             None => {
-                                let link = sh.engine.link(Role::Chat, &cfg.local_chat, cfg.gpu, |_| ()).await?;
+                                let link = sh.engine.talk(&cfg, |_| ()).await?;
                                 local::chat(link, version, "", None, vec![], q, String::new(), keep).await?;
                             }
                         }
@@ -1074,7 +1101,7 @@ impl App {
         }
         let cfg = self.sh.cfg.lock().unwrap().clone();
         let client = match cfg.backend {
-            Backend::Local => None,
+            Backend::Local | Backend::Server => None,
             Backend::Claude => match ai::client() {
                 Ok(c) => Some(c),
                 Err(e) => {
@@ -1145,7 +1172,7 @@ impl App {
         self.attached.clear();
         let cfg = self.sh.cfg.lock().unwrap().clone();
         let client = match cfg.backend {
-            Backend::Local => None,
+            Backend::Local | Backend::Server => None,
             Backend::Claude => match ai::client() {
                 Ok(c) => Some(c),
                 Err(e) => {
@@ -1297,8 +1324,8 @@ impl App {
 
     /// Применить и сохранить изменённые настройки.
     pub fn apply(&mut self, ctx: &egui::Context, c: Config) {
-        let local = c.backend == Backend::Local;
-        let switched = c.backend != self.sh.cfg.lock().unwrap().backend;
+        let (backend, place) = (c.backend, crate::server::place(&c));
+        let switched = backend != self.sh.cfg.lock().unwrap().backend || place != self.place;
         look::set_theme(ctx, c.theme);
         look::set_accent(c.accent);
         if let Err(e) = c.save() {
@@ -1307,18 +1334,16 @@ impl App {
         *self.sh.cfg.lock().unwrap() = c;
         self.lay_out();
         if switched {
-            self.history = Memory::new(if local { Backend::Local } else { Backend::Claude });
+            (self.place, self.history) = (place, Memory::new(backend));
             self.forget_memory();
-            self.notice = if local { None } else { ai::client().err() };
+            self.notice = if backend == Backend::Claude { ai::client().err() } else { None };
             if !self.msgs.is_empty() {
                 self.msgs.push(Msg::Tool("Модель сменилась, прежний разговор она не видит".into()));
             }
             let sh = self.sh.clone();
             self.sh.rt.spawn(async move {
                 sh.engine.stop().await;
-                if local {
-                    sh.warm_up();
-                }
+                sh.warm_up();
             });
         }
         ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -1538,7 +1563,7 @@ impl App {
         let p = look::pal(ui);
         let cfg = self.sh.cfg.lock().unwrap().clone();
         let local = cfg.backend == Backend::Local;
-        let name = look::model_name(if local { &cfg.local_chat } else { &cfg.chat_model });
+        let name = look::model_name(cfg.model());
         let button = egui::Button::new((RichText::new(name).size(12.5).color(p.muted), look::glyph(icon::DOWN, 9.0, p.muted))).frame_when_inactive(false);
         let idle = self.running.is_none();
         ui.add_enabled_ui(idle, |ui| {
@@ -1602,6 +1627,7 @@ impl App {
         });
         let note = match self.sh.cfg.lock().unwrap().backend {
             Backend::Local => "Модель работает на этом компьютере, код никуда не отправляется. Проверяйте её ответы.",
+            Backend::Server => "Приложенный код отправляется на сервер модели из настроек. Проверяйте её ответы.",
             Backend::Claude => "Приложенный код и найденные файлы выгрузки отправляются в Claude API.",
         };
         ui.label(small(note, &p));

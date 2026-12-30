@@ -309,7 +309,7 @@ function hint() {
   if (v === 'report') return S.intent.name ? 'Что изменить в отчёте?' : 'Какие данные, из каких регистров или документов, группировки и отборы';
   if (v === 'sample') return 'Спросите об этой обработке';
   if (v === 'edit') return 'Что изменить в коде?';
-  return Code.on() && useCode ? 'Спросите о коде или попросите его изменить' : 'Спросите о коде или опишите, что написать';
+  return Code.on() && useCode ? 'Спросите о коде или попросите его изменить, / для команд' : 'Спросите о коде или опишите, что написать, / для команд';
 }
 const usesCode = () => Code.on() && useCode && !['processing', 'report', 'sample'].includes(S.intent.v);
 const codeNow = () => usesCode() ? Code.now() : null;
@@ -329,8 +329,8 @@ function drawContext() {
   } else if (Code.on() && !useCode) list.push(el('button.tag.add', { onclick: () => { useCode = true; drawContext(); } }, icon('code', 14), 'Добавить код из редактора'));
   swap($('context'), ...list);
   $('size').textContent = size ? `${nf.format(size)} зн.` : '';
-  $('size').title = S.local && size > 9000 ? 'Локальная модель увидит подходящие к вопросу методы и список остальных' : 'Сколько кода увидит модель';
-  $('size').classList.toggle('big', Boolean(S.local && size > 9000));
+  $('size').title = S.local && size > S.limit ? 'Модель увидит подходящие к вопросу методы и список остальных' : 'Сколько кода увидит модель';
+  $('size').classList.toggle('big', Boolean(S.local && size > S.limit));
   $('input').placeholder = hint();
 }
 // Действия, которым не хватило ширины, уходят под кнопку «Ещё».
@@ -352,7 +352,7 @@ function drawComposer() {
   swap($('intent'), icon(it[0], 15), el('span', { text: it[1] }), icon('down', 13));
   $('intent').title = it[2];
   swap($('model'), el('span', { text: S.model }), icon('down', 13));
-  $('model').title = S.local ? 'Модель на этом компьютере, код никуда не отправляется' : 'Код отправляется в Claude API';
+  $('model').title = S.server ? `Код отправляется на сервер модели: ${S.server}` : S.local ? 'Модель на этом компьютере, код никуда не отправляется' : 'Код отправляется в Claude API';
   const start = S.host === null && S.launch;
   $('host').classList.toggle('start', start);
   if (start) swap($('host'), icon('play', 14), el('span', { text: 'Запустить конфигуратор' }));
@@ -402,13 +402,14 @@ function grow() { const t = $('input'); t.style.height = 'auto'; t.style.height 
 function submit() {
   if (S.running) return send({ type: 'stop' });
   const text = $('input').value.trim();
-  if (!text) return;
+  if (!text || Slash.run(text)) return;
   if (Code.offers() && usesCode()) return Code.say('Сначала примите или отклоните прошлые правки', true);
   send({ type: 'send', text, code: codeNow() });
 }
 $('composer').addEventListener('submit', e => { e.preventDefault(); submit(); });
-$('input').addEventListener('input', grow);
+$('input').addEventListener('input', () => { grow(); Slash.typed(); });
 $('input').addEventListener('keydown', e => {
+  if (Slash.key(e)) return;
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!S.running) submit(); }
   if (e.key === 'Escape' && S.running) send({ type: 'stop' });
   // Внутри длинного вопроса стрелки двигают каретку как обычно.

@@ -39,6 +39,7 @@ pub fn call(what: &str, a: &Arg, root: Option<&Path>, help: &Help) -> Result<Val
         "audit" => crate::audit::run(need()?, help, &a.name)?,
         // В окно вернулись: выгрузку за это время могли обновить.
         "fresh" => json!(root.is_some_and(|r| crate::project::ready(r).is_some())),
+        "find" => crate::find::page(need()?, &a.text, &a.name, crate::find::How::parse(&a.kind))?,
         "audit.progress" => crate::audit::progress(),
         "audit.stop" => json!(crate::audit::stop()),
         "audit.open" => crate::audit::open(need()?, &a.name)?,

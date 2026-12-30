@@ -3,6 +3,8 @@
 //! Сервер слушает только 127.0.0.1 на случайном порту и требует одноразовый ключ.
 //! Процессы привязаны к Job Object: Windows завершит их вместе с помощником,
 //! даже если он упадёт.
+use crate::config::{Backend, Config};
+use crate::server;
 use serde_json::Value;
 use std::hash::{BuildHasher, Hasher};
 use std::os::windows::io::AsRawHandle;
@@ -97,6 +99,10 @@ pub struct Link {
     base: String,
     key: String,
     http: reqwest::Client,
+    /// Модель чужого сервера. None: это наш движок.
+    model: Option<String>,
+    /// Сколько токенов помещает модель.
+    pub ctx: usize,
 }
 
 /// Задание Windows: при закрытии завершает все свои процессы.
@@ -182,6 +188,18 @@ impl Engine {
         Ok(link)
     }
 
+    /// Модель для разговора: на этом компьютере или на сервере из настроек.
+    pub async fn talk(&self, c: &Config, status: impl Fn(String)) -> Result<Link, String> {
+        if c.backend != Backend::Server {
+            return self.link(Role::Chat, &c.local_chat, c.gpu, status).await;
+        }
+        if c.server_url.is_empty() || c.server_model.is_empty() {
+            return Err("Сервер модели не подключён. Укажите его адрес и модель в настройках, раздел «Модели»".into());
+        }
+        let key = crate::secret::read(&server::origin(&c.server_url)).unwrap_or_default();
+        Ok(Link { base: c.server_url.clone(), key, http: server::client(&c.server_url)?, model: Some(c.server_model.clone()), ctx: c.server_ctx as usize })
+    }
+
     async fn start(&self, role: Role, model: &str, gpu: bool) -> Result<Server, String> {
         let dir = home().join("engine");
         let exe = dir.join("llama-server.exe");
@@ -220,7 +238,7 @@ impl Engine {
         }
         // Прокси из настроек Windows к своему компьютеру не применяем.
         let http = reqwest::Client::builder().no_proxy().build().map_err(|e| e.to_string())?;
-        let link = Link { base: format!("http://127.0.0.1:{port}"), key, http };
+        let link = Link { base: format!("http://127.0.0.1:{port}"), key, http, model: None, ctx: role.ctx() };
         let mut server = Server { child, model: model.into(), gpu, link };
         let begin = Instant::now();
         loop {
@@ -245,7 +263,40 @@ impl Engine {
 }
 
 impl Link {
+    /// Запрос к чужому серверу. Чего он не понимает, убираем и спрашиваем снова.
+    async fn foreign(&self, model: &str, body: &Value) -> Result<reqwest::Response, String> {
+        let mut body = body.clone();
+        if let Some(o) = body.as_object_mut() {
+            o.remove("repeat_penalty");
+            o.remove("cache_prompt");
+            o.insert("model".into(), model.into());
+        }
+        loop {
+            let mut q = self.http.post(format!("{}/chat/completions", self.base)).header("Content-Type", "application/json").body(body.to_string());
+            if !self.key.is_empty() {
+                q = q.bearer_auth(&self.key);
+            }
+            let r = q.send().await.map_err(|e| server::lost(&self.base, e))?;
+            if r.status().is_success() {
+                return Ok(r);
+            }
+            let code = r.status().as_u16();
+            let said = r.text().await.unwrap_or_default();
+            if !matches!(code, 400 | 422) || !server::relax(&mut body, &said) {
+                return Err(server::explain(code, &said, model));
+            }
+        }
+    }
+
+    /// Самый длинный ответ в токенах. Рассуждающим моделям на большом сервере нужно больше.
+    pub fn answer(&self) -> usize {
+        (self.ctx / 4).clamp(2048, 16_384)
+    }
+
     async fn send(&self, path: &str, body: &Value) -> Result<reqwest::Response, String> {
+        if let Some(m) = &self.model {
+            return self.foreign(m, body).await;
+        }
         let r = self
             .http
             .post(format!("{}{path}", self.base))
@@ -263,6 +314,10 @@ impl Link {
     }
 
     pub async fn tokens(&self, text: &str) -> Result<usize, String> {
+        if self.model.is_some() {
+            // Своего счётчика у чужого сервера нет. В русском тексте на токен приходится больше двух знаков.
+            return Ok(text.chars().count() / 2 + 1);
+        }
         let r = self.send("/tokenize", &serde_json::json!({ "content": text })).await?;
         let v: Value = serde_json::from_slice(&r.bytes().await.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         v["tokens"].as_array().map(Vec::len).ok_or_else(|| "Неожиданный ответ движка".into())
@@ -272,14 +327,21 @@ impl Link {
     pub async fn stream(&self, path: &str, body: &Value, mut on: impl FnMut(&Value) -> bool) -> Result<(), String> {
         let mut r = self.send(path, body).await?;
         let mut buf: Vec<u8> = vec![];
+        let mut quiet = self.model.as_ref().map(|_| server::Quiet::default());
         while let Some(chunk) = r.chunk().await.map_err(|e| format!("Ответ прервался: {e}"))? {
             buf.extend_from_slice(&chunk);
             while let Some(i) = buf.iter().position(|b| *b == b'\n') {
                 let line: Vec<u8> = buf.drain(..=i).collect();
                 let line = String::from_utf8_lossy(&line);
                 let Some(data) = line.trim().strip_prefix("data:") else { continue };
-                let Ok(v) = serde_json::from_str::<Value>(data.trim()) else { continue };
-                if let Some(e) = v.get("error") {
+                let Ok(mut v) = serde_json::from_str::<Value>(data.trim()) else { continue };
+                if let Some(q) = &mut quiet {
+                    let c = &mut v["choices"][0];
+                    let last = !c["finish_reason"].is_null();
+                    let t = q.feed(c["delta"]["content"].as_str().unwrap_or(""));
+                    c["delta"] = serde_json::json!({ "content": if last { t + &q.rest() } else { t } });
+                }
+                if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
                     return Err(format!("Локальная модель вернула ошибку: {e}"));
                 }
                 if !on(&v) {

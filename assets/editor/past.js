@@ -26,7 +26,7 @@ const Past = (() => {
   const fresh = () => { if (!S.running) send({ type: 'clear' }); };
   const pick = id => { if (S.running) return alarm('Дождитесь ответа модели или остановите её'); hide(); if (id !== S.chat) send({ type: 'chat', id }); };
   function row(c) {
-    const about = [when(c.at), `вопросов: ${c.asked}`, c.local ? '' : 'Claude'].filter(Boolean).join(' · ');
+    const about = [when(c.at), `вопросов: ${c.asked}`, c.local ? c.place.replace(/^\w+:\/\//, '') : 'Claude'].filter(Boolean).join(' · ');
     const main = el('button.talk', { title: c.title, onclick: () => pick(c.id) }, el('b', { text: c.title || 'Без названия' }), el('small', { text: about }), c.found && el('small.found', { text: c.found }));
     const line = el('div.past' + (c.id === S.chat ? '.on' : ''), { role: 'listitem' }, main,
       tool('save', 'Сохранить в файл', () => call('chat.save', { name: c.id }).catch(e => alarm(e.message))),

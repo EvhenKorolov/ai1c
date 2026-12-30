@@ -1,7 +1,7 @@
 //! Проверка всей выгрузки: ошибки, медленные места и методы, которые нигде не упоминаются.
 use crate::help::Help;
 use crate::types::{K, Scope};
-use crate::{perf, project, translate};
+use crate::{perf, project, risk, translate};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -103,6 +103,7 @@ fn module(root: &Path, rel: &str, help: &Help, f: &mut Found) -> Result<(), Stri
     let mut rows: Vec<Row> = s.slips().into_iter().map(|x| row("error", x.0, 1, x.3)).collect();
     rows.extend(translate::slips(&text, Some(root)).into_iter().map(|x| row("error", x.line, 1, x.text)));
     rows.extend(perf::report(&s).list.into_iter().filter(|a| a.level < 3).map(|a| row("slow", a.line, a.level, a.title)));
+    rows.extend(risk::find(&s).into_iter().map(|(line, level, text)| row("risk", line, level, text)));
     // Слова считаем вместе с объявлениями: у забытого метода имя встречается один раз.
     let mut own: HashMap<&str, u32> = HashMap::new();
     let mut texts = HashSet::new();
@@ -220,7 +221,7 @@ pub fn run(root: &Path, help: &Help, only: &str) -> Result<Value, String> {
     rows.dedup();
     let count = |k: &str| rows.iter().filter(|r| r.kind == k).count();
     let shown = |k: &str| rows.iter().filter(|r| r.kind == k).take(MAX).map(|r| json!([r.title, r.path, r.line, r.level, r.text, r.method])).collect::<Vec<_>>();
-    let kinds = ["error", "slow", "unused"].map(|k| json!({"id": k, "total": count(k), "list": shown(k)}));
+    let kinds = ["error", "risk", "slow", "unused"].map(|k| json!({"id": k, "total": count(k), "list": shown(k)}));
     let out = json!({
         "modules": modules, "failed": f.failed, "seconds": begun.elapsed().as_secs(), "only": only, "kinds": kinds,
     });
@@ -236,6 +237,7 @@ pub fn save(p: &PathBuf) -> Result<(), String> {
     for r in LAST.lock().unwrap().iter() {
         let kind = match r.kind {
             "error" => "Ошибка",
+            "risk" => "Опасно",
             "slow" => "Медленно",
             _ => "Не используется",
         };
@@ -272,20 +274,21 @@ mod tests {
             std::fs::create_dir_all(root.join(p).parent().unwrap()).unwrap();
             std::fs::write(root.join(p), t).unwrap();
         };
-        put("CommonModules/Общий/Ext/Module.bsl", "\u{FEFF}// Забытая упомянута только здесь.\nПроцедура Забытая() Экспорт\nКонецПроцедуры\nПроцедура Нужная() Экспорт\nКонецПроцедуры\nПроцедура ПоРасписанию() Экспорт\nКонецПроцедуры\nПроцедура ИзСтроки() Экспорт\nКонецПроцедуры\nПроцедура Рекурсия()\n\tРекурсия();\nКонецПроцедуры\n");
+        put("CommonModules/Общий/Ext/Module.bsl", "\u{FEFF}// Забытая упомянута только здесь.\nПроцедура Забытая() Экспорт\nКонецПроцедуры\nПроцедура Нужная() Экспорт\nКонецПроцедуры\nПроцедура ПоРасписанию() Экспорт\nКонецПроцедуры\nПроцедура ИзСтроки() Экспорт\nКонецПроцедуры\nПроцедура Рекурсия()\n\tРекурсия();\n\tНачатьТранзакцию();\nКонецПроцедуры\n");
         put("ScheduledJobs/Ночью.xml", "<ScheduledJob><Properties><MethodName>CommonModule.Общий.ПоРасписанию</MethodName></Properties></ScheduledJob>");
         put("Documents/Заказ/Forms/Ф/Ext/Form.xml", "<Form><Events><Event name=\"OnOpen\">ПриОткрытииФ</Event></Events></Form>");
         put("Documents/Заказ/Forms/Ф/Ext/Form/Module.bsl", "&НаКлиенте\nПроцедура ПриОткрытииФ(Отказ)\n\tОбщий.Нужная();\n\tВыполнить(\"Общий.ИзСтроки()\");\nКонецПроцедуры\n&НаСервере\nФункция Лишняя()\n\tДля Каждого С Из М Цикл\n\t\tЗапрос = Новый Запрос(\"ВЫБРАТЬ 1\");\n\t\tР = Запрос.Выполнить();\n\tКонецЦикла;\nКонецФункции\n");
         let v = run(&root, &Help::default(), "").unwrap();
         let list = |k: usize| v["kinds"][k]["list"].as_array().unwrap().iter().map(|r| (r[5].as_str().unwrap().to_owned(), r[2].as_u64().unwrap())).collect::<Vec<_>>();
-        let unused: Vec<_> = list(2).into_iter().filter(|r| !["Получить", "Своя"].contains(&r.0.as_str())).collect();
+        let unused: Vec<_> = list(3).into_iter().filter(|r| !["Получить", "Своя"].contains(&r.0.as_str())).collect();
         assert_eq!(unused, [("Лишняя".into(), 6), ("Забытая".into(), 1)], "{v}");
-        assert!(list(1).contains(&("Лишняя".into(), 9)), "{v}");
+        assert!(list(2).contains(&("Лишняя".into(), 9)), "{v}");
+        assert_eq!(list(1), [("Рекурсия".into(), 11)], "{v}");
         assert_eq!((v["modules"].as_u64(), v["failed"].as_u64()), (Some(3), Some(0)));
         assert_eq!(progress()[2], false);
         // Фильтр оставляет строки одного объекта, но имена ищет везде.
         let v = run(&root, &Help::default(), "общий модуль общий").unwrap();
-        assert_eq!((v["kinds"][2]["total"].as_u64(), v["kinds"][1]["total"].as_u64()), (Some(1), Some(0)));
+        assert_eq!((v["kinds"][3]["total"].as_u64(), v["kinds"][2]["total"].as_u64()), (Some(1), Some(0)));
         let csv = root.join("отчёт.csv");
         save(&csv).unwrap();
         let t = std::fs::read_to_string(&csv).unwrap();

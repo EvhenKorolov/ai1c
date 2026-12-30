@@ -17,6 +17,8 @@ pub struct Head {
     pub asked: usize,
     /// Отвечала модель на этом компьютере.
     pub local: bool,
+    /// Адрес чужого сервера модели. Пусто: разговор не покидал этот компьютер, если `local`.
+    pub place: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -139,7 +141,7 @@ impl Memory {
         use anthropic::types::beta::messages::BetaMessageParam as P;
         match b {
             Backend::Claude => Memory::Claude(list.into_iter().map(|(r, t)| if r == "assistant" { P::assistant(t) } else { P::user(t) }).collect()),
-            Backend::Local => Memory::Local(list.into_iter().map(|(r, text)| Turn { role: if r == "assistant" { "assistant" } else { "user" }, text }).collect()),
+            Backend::Local | Backend::Server => Memory::Local(list.into_iter().map(|(r, text)| Turn { role: if r == "assistant" { "assistant" } else { "user" }, text }).collect()),
         }
     }
 }
@@ -200,7 +202,7 @@ pub fn list(dir: &Path, find: &str, limit: usize) -> Value {
         out.push((head, found));
     }
     out.sort_by(|a, b| b.0.at.cmp(&a.0.at));
-    json!({"total": out.len(), "list": out.iter().take(limit).map(|(h, f)| json!({"id": h.id, "title": h.title, "at": h.at, "asked": h.asked, "local": h.local, "found": f})).collect::<Vec<_>>()})
+    json!({"total": out.len(), "list": out.iter().take(limit).map(|(h, f)| json!({"id": h.id, "title": h.title, "at": h.at, "asked": h.asked, "local": h.local, "place": h.place, "found": f})).collect::<Vec<_>>()})
 }
 
 /// Кусок строки вокруг найденного слова.
@@ -261,7 +263,7 @@ impl App {
             }
             m => m.clone(),
         });
-        let head = Head { id: self.chat.clone(), title: title(&self.msgs), at: now(), asked, local: matches!(self.history, Memory::Local(_)) };
+        let head = Head { id: self.chat.clone(), title: title(&self.msgs), at: now(), asked, local: matches!(self.history, Memory::Local(_)), place: self.place.clone() };
         let c = Chat { head, msgs: msgs.collect(), memory: self.history.plain() };
         self.kept = mark;
         if let Err(e) = save(&self.chats, &c) {
@@ -280,13 +282,13 @@ impl App {
             Err(e) => return self.notice = Some(e),
         };
         self.clear();
-        let backend = self.sh.cfg.lock().unwrap().backend;
+        let (backend, place) = { let c = self.sh.cfg.lock().unwrap(); (c.backend, crate::server::place(&c)) };
         (self.chat, self.msgs) = (id.to_owned(), c.msgs);
         self.made = self.msgs.iter().rev().find_map(|m| if let Msg::Made(m) = m { Some(m.clone()) } else { None });
-        // Сказанное локальной модели в интернет само не уходит.
-        if c.head.local && backend == Backend::Claude {
+        // Сказанное одной модели другому серверу само не уходит. На этот компьютер вернуть можно всё.
+        if c.head.local && backend == Backend::Claude || !place.is_empty() && c.head.place != place {
             self.forget_memory();
-            self.msgs.push(Msg::Tool("Этот разговор вели с моделью на вашем компьютере. Claude его не видит: прежние вопросы и код в интернет не отправлены".into()));
+            self.msgs.push(Msg::Tool("Этот разговор вели с другой моделью. Нынешняя его не видит: прежние вопросы и код ей не отправлены".into()));
         } else {
             self.history = Memory::restore(backend, c.memory);
         }
@@ -402,7 +404,7 @@ mod tests {
     fn keeps_and_finds_chats() {
         let dir = std::env::temp_dir().join(format!("ai1c-chats-{}", new_id()));
         assert_eq!(list(&dir, "", 9)["total"], 0);
-        let head = |id: &str, title: &str, at| Head { id: id.into(), title: title.into(), at, asked: 1, local: true };
+        let head = |id: &str, title: &str, at| Head { id: id.into(), title: title.into(), at, asked: 1, local: true, place: String::new() };
         let review = Review::new("метод А".into(), "А\nБ".into(), "А\nВ", None);
         let msgs = vec![user("Ошибки", "Найди ошибки", 0), Msg::Bot("Здесь запрос \"в цикле\" лишний\nвторая строка".into()), Msg::Check(false, "строка 3".into()), Msg::Review(Box::new(review)), Msg::Sample(Box::default(), Some(vec!["а".into()]))];
         assert_eq!(title(&msgs), "Ошибки: модуль, строк: 3");

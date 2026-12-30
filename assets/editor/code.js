@@ -11,8 +11,8 @@ const wait = f => new Promise((ok, no) => { waits.set(++calls, [ok, no]); f(call
 const call = (what, arg = {}) => wait(n => send({ type: 'call', n, what, arg }));
 function replied(m) { const w = waits.get(m.n); waits.delete(m.n); if (w) m.error === undefined ? w[0](m.value) : w[1](new Error(m.error)); }
 
-// Вкладки справа: код, запрос, метаданные, справка.
-const TABS = [['code', 'Код'], ['query', 'Запрос'], ['meta', 'Метаданные'], ['audit', 'Проверка'], ['help', 'Справка']];
+// Вкладки справа.
+const TABS = [['code', 'Код'], ['query', 'Запрос'], ['find', 'Поиск'], ['meta', 'Метаданные'], ['audit', 'Проверка'], ['help', 'Справка']];
 let tab = 'code';
 function showTab(t) {
   tab = t;
@@ -20,6 +20,7 @@ function showTab(t) {
   $('tabs').replaceChildren(...TABS.map(([id, name]) => el('button', { role: 'tab', 'aria-selected': String(id === t), text: name, onclick: () => { showTab(id); if (S.view === 'chat') send({ type: 'view', v: 'split' }); } })));
   $('tabs').querySelector('[aria-selected=true]').scrollIntoView({ block: 'nearest', inline: 'nearest' });
   if (t === 'query') Query.shown();
+  if (t === 'find') Finder.shown();
   if (t === 'meta') Meta.shown();
   if (t === 'audit') Audit.shown();
   if (t === 'help') Syntax.shown();
@@ -731,7 +732,7 @@ const Code = (() => {
       editor.revealLineInCenter(from[0] + 1);
       return true;
     },
-    piece: (from, to) => model.getValueInRange(new monaco.Range(from[0] + 1, from[1] + 1, to[0] + 1, to[1] + 1), 1), on: () => open && Boolean(editor), offers: () => hunks.length > 0,
+    piece: (from, to) => model.getValueInRange(new monaco.Range(from[0] + 1, from[1] + 1, to[0] + 1, to[1] + 1), 1), on: () => open && Boolean(editor), told: () => notes.map(n => `строка ${n.line}: ${n.text}`), offers: () => hunks.length > 0,
     now() {
       const s = editor.getSelection();
       let to = s.endLineNumber;
