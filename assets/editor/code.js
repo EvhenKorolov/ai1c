@@ -12,10 +12,13 @@ const call = (what, arg = {}) => wait(n => send({ type: 'call', n, what, arg }))
 function replied(m) { const w = waits.get(m.n); waits.delete(m.n); if (w) m.error === undefined ? w[0](m.value) : w[1](new Error(m.error)); }
 
 // Вкладки справа.
-const TABS = [['code', 'Код'], ['query', 'Запрос'], ['find', 'Поиск'], ['meta', 'Метаданные'], ['audit', 'Проверка'], ['help', 'Справка']];
+// Все вкладки помещаются не всегда: ряд прокручивается колесом.
+$('tabs').addEventListener('wheel', e => { if (e.deltaY) { $('tabs').scrollLeft += e.deltaY; e.preventDefault(); } }, { passive: false });
+const TABS = [['code', 'Код'], ['query', 'Запрос'], ['find', 'Поиск'], ['meta', 'Метаданные'], ['audit', 'Проверка'], ['ext', 'Расширения'], ['log', 'Журнал'], ['help', 'Справка']];
 let tab = 'code';
 function showTab(t) {
   tab = t;
+  if (t !== 'code') Writing.shut();
   TABS.forEach(([id]) => { $('t-' + id).hidden = id !== t; });
   $('tabs').replaceChildren(...TABS.map(([id, name]) => el('button', { role: 'tab', 'aria-selected': String(id === t), text: name, onclick: () => { showTab(id); if (S.view === 'chat') send({ type: 'view', v: 'split' }); } })));
   $('tabs').querySelector('[aria-selected=true]').scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -23,6 +26,8 @@ function showTab(t) {
   if (t === 'find') Finder.shown();
   if (t === 'meta') Meta.shown();
   if (t === 'audit') Audit.shown();
+  if (t === 'ext') Merge.shown();
+  if (t === 'log') Journal.shown();
   if (t === 'help') Syntax.shown();
 }
 
@@ -177,6 +182,8 @@ const Code = (() => {
     out.push(...lines.slice(i));
     Writing.keep();
     quiet = true;
+    // Предложение можно показать и поверх кода, открытого только для чтения.
+    editor.updateOptions({ readOnly: false });
     editor.pushUndoStop();
     editor.executeEdits('ai1c', [{ range: model.getFullModelRange(), text: out.join('\n') }]);
     editor.pushUndoStop();
@@ -456,7 +463,7 @@ const Code = (() => {
     openMenu(e.currentTarget, [
       ['chat', 'Список методов', 'Ctrl+Alt+P', () => run('editor.action.quickOutline')], ['data', 'Запрос под курсором', 'Открыть на вкладке «Запрос»', () => Query.fromCode()], ['help', 'Справка по слову', 'Ctrl+F1', () => Syntax.word(word())],
       free && ['doc', 'Добавить описания', 'Комментарии к процедурам и функциям', () => job('describe')], free && ['bolt', 'Ускорить весь код', 'AI перепишет медленные места', () => faster(null)], ['spark', 'Дополнить код', 'Alt+\\', () => run('editor.action.inlineSuggest.trigger')],
-      'Вид', ['bookmark', 'Закладка на этой строке', 'Alt+F2, или щелчок слева от номера строки', () => Writing.toggle()], ...Writing.list().slice(0, 12).map(([l, t, m]) => ['right', t.slice(0, 60), `${m ? m + ', ' : ''}строка ${l}`, () => go(l, 1)]),
+      'Вид', ['bookmark', 'Закладка на этой строке', 'Alt+F2, или щелчок слева от номера строки', () => Writing.toggle()], ['bookmark', 'Список закладок', 'Подписи, описания, переход', () => { panel = asked = true; ptab = 'marks'; refresh(); }],
       ['split', 'Карта кода справа', 'Видна, когда окно достаточно широкое', () => Writing.flip(), Writing.map()], ['minus', 'Свернуть методы', 'Видны только заголовки', () => Writing.folded()], ['plus', 'Развернуть всё', 'Ctrl+K, Ctrl+J', () => run('editor.unfoldAll')], 'Файл',
       ['folder', 'Открыть файл', 'Код .bsl попадёт к каретке', () => call('load').then(t => { if (t !== null) add(t); }).catch(e => say(e.message, true))], ['save', 'Сохранить в файл', '', () => call('save', { text: text(), name: 'Код.bsl' }).then(n => { if (n) say('Сохранено: ' + n); }).catch(e => say(e.message, true))],
       ['plus', 'Новая вкладка', 'Чистый лист рядом с открытым кодом', () => sheet()], idle() && (localStorage.getItem('draft') || '').trim() && ['undo', 'Открыть черновик', 'Код, который вы писали раньше', () => send({ type: 'draft' })], draft && ctx && ['close', 'Сбросить контекст', ctx, () => { localStorage.removeItem('draftctx'); check(); refresh(); }],
@@ -504,8 +511,8 @@ const Code = (() => {
     if (!asked) ptab = !notes.length && perf?.list.length ? 'speed' : 'notes';
     const f = (l, i, t) => el('button.lv' + l, { 'aria-pressed': String(levels.includes(l)), title: t, onclick: () => { levels = levels.includes(l) ? levels.filter(x => x !== l) : [...levels, l]; localStorage.setItem('levels', JSON.stringify(levels)); filter(); refresh(); } }, icon(i, 14), `${t}: ${count(l)}`);
     const t = (id, name) => el('button', { role: 'tab', 'aria-selected': String(ptab === id), text: name, onclick: () => { ptab = id; asked = true; refresh(); } });
-    $('problems').querySelector('.head').replaceChildren(el('div.seg', { role: 'tablist' }, t('notes', `Замечания ${notes.length || ''}`), t('speed', `Скорость ${perf?.list.length || ''}`), t('run', 'Запуск'), t('map', 'Схема')),
-      ...(ptab === 'map' ? Scheme.head(refresh) : ptab === 'run' ? Runner.head() : ptab === 'notes' ? [f(1, 'error', 'Ошибки'), f(2, 'warn', 'Предупреждения'), f(3, 'info', 'Советы')] : [el('small', { text: 'Оценка по коду, без замера времени' })]), el('span.grow'),
+    $('problems').querySelector('.head').replaceChildren(el('div.seg', { role: 'tablist' }, t('notes', `Замечания ${notes.length || ''}`), t('speed', `Скорость ${perf?.list.length || ''}`), t('run', 'Запуск'), t('map', 'Схема'), t('marks', `Закладки ${Writing.list().length || ''}`)),
+      ...(ptab === 'map' ? Scheme.head(refresh) : ptab === 'run' ? Runner.head() : ptab === 'marks' ? [el('small', { text: 'Alt+F2 ставит, F2 ведёт к следующей' })] : ptab === 'notes' ? [f(1, 'error', 'Ошибки'), f(2, 'warn', 'Предупреждения'), f(3, 'info', 'Советы')] : [el('small', { text: 'Оценка по коду, без замера времени' })]), el('span.grow'),
       ptab === 'speed' && perf?.list.length > 0 && el('button.small.primary', { disabled: locked() || hunks.length > 0 || S.running, onclick: () => faster(null) }, icon('bolt', 14), 'Ускорить с AI') || '',
       sizeBtn(whole, () => { whole = !whole; refresh(); }),
       el('button.tool', { title: 'Свернуть панель', 'aria-label': 'Свернуть панель', onclick: () => { whole = false; toggle(ptab); } }, icon('down', 16)));
@@ -526,6 +533,7 @@ const Code = (() => {
   function rows() {
     if (ptab === 'run') return drawRun();
     if (ptab === 'map') return drawMap();
+    if (ptab === 'marks') { $('problems').querySelector('.rows').dataset.of = 'marks'; return $('problems').querySelector('.rows').replaceChildren(...Writing.rows()); }
     if (ptab === 'speed') { $('problems').querySelector('.rows').dataset.of = 'speed'; return $('problems').querySelector('.rows').replaceChildren(...slow()); }
     const icons = ['', 'error', 'warn', 'info'];
     $('problems').querySelector('.rows').dataset.of = 'notes';
@@ -602,7 +610,7 @@ const Code = (() => {
       model = blank = leaf('');
       original = leaf('');
       editor = m.editor.create($('editor'), { ...options(), model, detectIndentation: false });
-      Writing.setup(m, editor, { quiet: () => quiet, locked, say, go: l => go(l, 1) });
+      Writing.setup(m, editor, { quiet: () => quiet, locked, say, go: l => go(l, 1), marks: () => { if (open) refresh(); } });
       editor.onDidChangeModelContent(() => { if (!quiet) { check(); refresh(); drawContext(); } });
       let sel;
       editor.onDidChangeCursorSelection(() => { clearTimeout(sel); sel = setTimeout(() => { drawContext(); if (ptab === 'map' && !$('problems').hidden) drawMap(); }, 120); });

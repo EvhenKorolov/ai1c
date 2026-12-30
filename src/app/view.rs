@@ -607,6 +607,7 @@ impl App {
                 let c = Config { local_chat: name, ..self.sh.cfg.lock().unwrap().clone() };
                 self.apply(&ctx, c);
             }
+            From::Skin { v, dark } => crate::look::set_skin(&ctx, dark, v.as_ref()),
             From::Theme => {
                 let dark = ctx.global_style().visuals.dark_mode;
                 let theme = if dark { crate::config::Theme::Light } else { crate::config::Theme::Dark };

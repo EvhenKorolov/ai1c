@@ -21,6 +21,12 @@ pub struct SearchInput {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct MeaningInput {
+    /// Что делает нужный код, обычными словами. Например: пересчёт суммы в другую валюту
+    pub question: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct ReadInput {
     /// Путь относительно папки выгрузки
     pub path: String,

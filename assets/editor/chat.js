@@ -51,7 +51,7 @@ function drawTop() {
   $('bsl').title = SERVER[S.bsl][1];
   $('views').dataset.at = S.view;
   [...$('views').querySelectorAll('button')].forEach((b, i) => b.setAttribute('aria-checked', String(VIEWS[i][0] === S.view)));
-  document.body.dataset.accent = S.accent;
+  if (document.body.dataset.accent !== S.accent) { document.body.dataset.accent = S.accent; Code.theme(S.dark); }
   document.body.style.setProperty('--chatf', S.fonts[0] + 'px');
   // С историей прежний разговор не пропадает, без неё это очистка.
   const clear = S.history ? tool('plus', 'Новый чат. Этот останется в истории', Past.fresh) : tool('trash', 'Очистить чат', () => send({ type: 'clear' }));

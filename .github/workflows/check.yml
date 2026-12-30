@@ -21,6 +21,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Страница панели
         shell: bash
-        run: for f in assets/editor/*.js; do node --check "$f"; done; node tests/blocks.js
+        run: for f in assets/editor/*.js; do node --check "$f"; done; node tests/blocks.js; node tests/themes.js
       - name: Тесты
         run: cargo test --locked

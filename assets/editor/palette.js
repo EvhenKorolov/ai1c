@@ -10,6 +10,7 @@ const Palette = (() => {
     ['plus', 'Новый чат', '', Past.fresh, S.running],
     ['clock', 'Прошлые разговоры', 'Найти и продолжить', Past.show],
     ['search', 'Найти в коде конфигурации', 'Текст во всех модулях выгрузки', right(() => showTab('find'))],
+    ['search', 'Найти метод по смыслу', 'Опишите словами, что делает код', () => Finder.near('')],
     ['shield', 'Проверить всю выгрузку', 'Ошибки, опасные и медленные места, забытые методы', right(Audit.run)],
     ...TABS.map(([id, n]) => ['code', `Вкладка «${n}»`, '', right(() => showTab(id))]),
     ...[['chat', 'Показать чат'], ['split', 'Показать чат и код'], ['code', 'Показать код']].map(([v, n]) => ['split', n, '', () => send({ type: 'view', v }), S.view === v]),
@@ -17,7 +18,7 @@ const Palette = (() => {
     ['chart', 'Создать отчёт', 'По описанию', () => { send({ type: 'intent', v: 'report' }); $('input').focus(); }, S.running],
     ['folder', 'Разобрать готовую .epf или .erf', '', () => send({ type: 'samples' }), S.running],
     [S.dark ? 'sun' : 'moon', S.dark ? 'Светлая тема' : 'Тёмная тема', '', () => send({ type: 'theme' })],
-    ['code', 'Цвета редактора', 'Выбрать схему подсветки', right(() => setTimeout(() => $('themes').click(), 60))],
+    ['palette', 'Тема редактора и окна', 'Светлые и тёмные', right(() => setTimeout(() => $('themes').click(), 60))],
     ...S.monitors ? [['screens', S.screens ? 'Вернуть помощника к конфигуратору' : 'Два экрана', S.screens ? 'Снова на одном экране' : 'Конфигуратор на одном мониторе, помощник на другом', () => send({ type: 'screens' })]] : [],
     ...S.screens ? [['swap', 'Поменять экраны местами', 'Конфигуратор и помощник', () => send({ type: 'swap' })]] : [['compact', 'Свернуть в полоску', '', () => send({ type: 'compact', on: true })]],
     ['gear', 'Настройки', 'Модель, правила команды, вид', () => send({ type: 'settings' })],
@@ -55,7 +56,7 @@ const Palette = (() => {
     const leaves = Code.leaves();
     if (leaves.length > 1) parts.push(['Открытый код', best(q, leaves.filter(t => !t.on).map(t => ['code', t.title, '', right(t.go)]), 8)]);
     const marks = Writing.list();
-    if (marks.length) parts.push(['Закладки', best(q, marks.map(([l, t, m]) => ['bookmark', t.slice(0, 70), `${m ? m + ', ' : ''}строка ${l}`, right(() => { showTab('code'); Code.go(l); })]), 10)]);
+    if (marks.length) parts.push(['Закладки', best(q, marks.map(x => ['bookmark', (x.name || x.text).slice(0, 70), [x.about, x.method, `строка ${x.line}`].filter(Boolean).join(', '), right(() => { showTab('code'); Code.go(x.line); })]), 10)]);
     if (q.startsWith('/')) parts.push(['Команды чата', best(q, S.running ? [] : Slash.items(), 20)]);
     if (q) parts.push(['Методы открытого кода', best(q, Code.outline().map(m => ['code', m.name, `строка ${m.line}`, right(() => { showTab('code'); Code.go(m.line); })]), 12)]);
     // Точное начало имени метода нужнее, чем слово в описании действия.

@@ -16,12 +16,16 @@ const MAX: usize = 40_000;
 
 /// Имя, описание, поля: имя, вид, пояснение, обязательно ли.
 type Field = (&'static str, &'static str, &'static str, bool);
-const TOOLS: [(&str, &str, &[Field]); 7] = [
+const TOOLS: [(&str, &str, &[Field]); 8] = [
     ("search_code", "Поиск по коду всех модулей выгруженной конфигурации 1С. Возвращает путь модуля, номер строки и саму строку", &[
         ("text", "string", "Что искать, регистр не учитывается", true),
         ("module", "string", "Слова из названия или пути модуля, например «Документ Заказ»", false),
         ("word", "boolean", "Только слово целиком и не в комментариях: удобно искать вызовы метода", false),
         ("regex", "boolean", "text это регулярное выражение", false),
+    ]),
+    ("find_by_meaning", "Найти процедуры и функции конфигурации по описанию того, что они делают, когда имя неизвестно. Первый вызов читает все модули и может занять до минуты", &[
+        ("question", "string", "Что делает нужный код, обычными словами", true),
+        ("module", "string", "Слова из названия или пути модуля", false),
     ]),
     ("read_module", "Прочитать строки модуля или описания из выгрузки, не больше 600 за раз", &[
         ("path", "string", "Путь из результатов поиска", true),
@@ -89,6 +93,7 @@ impl Server {
                 f.list.iter().for_each(|h| out.push_str(&format!("{}:{}: {}\n", h.path, h.line + 1, h.text)));
                 Ok(out)
             }
+            "find_by_meaning" => crate::sense::listing(&need()?, &text("question"), &text("module"), 30),
             "read_module" => {
                 let n = |k: &str| a[k].as_u64().unwrap_or(0) as usize;
                 project::read_lines(&need()?, &project::ReadInput { path: text("path"), start_line: n("start_line"), end_line: n("end_line") })

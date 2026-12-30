@@ -1,7 +1,20 @@
-// Темы оформления редактора кода. Для светлой и тёмной панели тема запоминается отдельно.
+// Темы редактора кода и всего окна. Для светлой и тёмной панели тема запоминается отдельно.
 'use strict';
 // Название, фон, текст, слова языка, комментарий, строка, число, директива, имя, знаки.
 const THEMES = {
+  kitchen: ['ИИшница', 'fffdf6', '2f2a22', 'b4381c', '7d766a', '4d7a1f', '9a5b00', '8a4fb0', '1d5fa8', '6d6558'],
+  latte: ['Капучино', 'eff1f5', '4c4f69', '8839ef', '7c7f93', '2f8a20', 'c2410c', 'b45f06', '1e66f5', '6c6f85'],
+  dawn: ['Розовый рассвет', 'faf4ed', '4f4970', 'b0446a', '8a8399', 'a05a00', 'b4553f', '7c6499', '286983', '797593'],
+  paper: ['Бумага', 'f7f6f2', '37352f', '9f2f2d', '84817a', '346538', '8a5a00', '6b4aa0', '1f5f8b', '6f6c65'],
+  ice: ['Лёд', 'f6fafe', '24364b', '0b63ce', '738296', '0f7f6d', 'b3420c', '7a3fc0', '15507f', '5a6b80'],
+  kitchend: ['ИИшница ночью', '1d1a17', 'f3ebdd', 'ffc83d', '978c7e', 'a9cf86', 'f5a462', 'ff8f73', '9ecbea', 'b9ad9c'],
+  mocha: ['Мокко', '1e1e2e', 'cdd6f4', 'cba6f7', '7f849c', 'a6e3a1', 'fab387', 'f9e2af', '89b4fa', '9399b2'],
+  pine: ['Розовая сосна', '191724', 'e0def4', 'eb8fa9', '8782a5', 'f6c177', 'ebbcba', 'c4a7e7', '9ccfd8', '908caa'],
+  kanagawa: ['Канагава', '1f1f28', 'dcd7ba', 'b49ad8', '8a887a', '98bb6c', 'd68aa6', 'e6c384', '8fb0ea', '9cabca'],
+  forest: ['Лес', '2b3339', 'd8ccb0', 'e68183', '8f9c93', 'a9c47f', 'd9a0be', 'ddbd7f', '83c0b8', 'a1aea4'],
+  mirage: ['Мираж', '1f2430', 'cfcdc5', 'ffae66', '808a99', 'c6ee85', 'd8b9ff', 'ffd580', '78d0f5', 'a8b0ba'],
+  graphite: ['Графит', '16181d', 'e4e7ec', '6ea8fe', '828a97', '7fd1a5', 'e8b26a', 'd59bf6', 'b9cdf2', '9aa3b2'],
+  neon: ['Неон', '0f1020', 'e8e9ff', 'ff6ac1', '7d80a8', '5af0b0', 'ffb454', 'b79cff', '6fd3ff', 'a0a4d0'],
   light: ['Конфигуратор', 'ffffff', '1f201d', 'c80000', '007a00', '33342f', '33342f', '8a4b00', '0000c0', 'c80000'],
   vs: ['Visual Studio', 'ffffff', '1b1b1b', '0000ff', '008000', 'a31515', '098658', '7a3e9d', '001080', '3b3b3b'],
   github: ['GitHub', 'ffffff', '1f2328', 'cf222e', '6e7781', '0a3069', '0550ae', '8250df', '1f2328', '57606a'],
@@ -21,7 +34,9 @@ const THEMES = {
   gruvd: ['Gruvbox', '282828', 'ebdbb2', 'fb4934', '9d8e7e', 'b8bb26', 'd3869b', 'fe8019', '83a598', 'ebdbb2'],
   hcd: ['Контрастная', '000000', 'ffffff', 'ffd700', '7ee787', 'ffb27a', 'ffb27a', 'ff9bff', '8fd3ff', 'ffffff', 'hc-black'],
 };
-const LIGHT = ['light', 'vs', 'github', 'one', 'solar', 'gruv', 'hcl'];
+// Темы, которые красят и окно: цвет вызова метода, слова запроса в строке, цвет кнопок.
+const FULL = { kitchen: ['8a5a00', 'b4381c', 'ffd43b'], latte: ['0b7285', '8839ef', 'a8c1ff'], dawn: ['2f7f86', 'b0446a', 'f3bfa8'], paper: ['7a4f00', '9f2f2d', 'e6d3a3'], ice: ['6a3fc0', '0b63ce', '8cc4ff'], kitchend: ['ffb08f', 'ffc83d', 'ffd43b'], mocha: ['94e2d5', 'cba6f7', 'cba6f7'], pine: ['ebbcba', 'eb8fa9', 'f6c177'], kanagawa: ['e6c384', 'b49ad8', 'e6c384'], forest: ['ddbd7f', 'e68183', 'a9c47f'], mirage: ['ffd580', 'ffae66', 'ffcc66'], graphite: ['8fdcff', '6ea8fe', '8ab8ff'], neon: ['7ff5ff', 'ff6ac1', 'ff8fd0'] };
+const LIGHT = ['kitchen', 'latte', 'dawn', 'paper', 'ice', 'light', 'vs', 'github', 'one', 'solar', 'gruv', 'hcl'];
 const mix = (a, b, k) => [0, 2, 4].map(i => Math.round(parseInt(a.slice(i, i + 2), 16) * (1 - k) + parseInt(b.slice(i, i + 2), 16) * k).toString(16).padStart(2, '0')).join('');
 // Яркость и контраст по WCAG. Цвет, который плохо виден на фоне, подтягиваем к цвету текста.
 const light1 = h => [0, 2, 4].map(i => parseInt(h.slice(i, i + 2), 16) / 255).map(v => v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4).reduce((s, v, i) => s + v * [.2126, .7152, .0722][i], 0);
@@ -30,6 +45,15 @@ function legible(color, back, text, least = 4.6) {
   const end = contrast(text, back) >= least ? text : light1(back) > .18 ? '000000' : 'ffffff';
   for (let k = 0; k < 1; k += .1) { const c = mix(color, end, k); if (contrast(c, back) >= least) return c; }
   return end;
+}
+// У новых тем слова кода читаются на своём фоне не хуже 4,6 к 1.
+for (const id of Object.keys(FULL)) { const t = THEMES[id]; for (let i = 3; i < 10; i++) t[i] = legible(t[i], t[1], t[2], i === 4 ? 4 : 4.6); FULL[id][0] = legible(FULL[id][0], t[1], t[2]); FULL[id][1] = legible(FULL[id][1], t[1], t[2]); }
+// Цвета всего окна из темы редактора.
+function windowOf(id) {
+  const [, bg, fg, k, c, s, , d, n] = THEMES[id], light = LIGHT.includes(id), to = (x, z) => mix(bg, x, z);
+  const accent = FULL[id]?.[2] || (light ? mix(k, 'ffffff', .55) : k), raised = to(fg, light ? .085 : .1), hover = to(fg, light ? .15 : .17), good = light ? '1f7a3c' : '83d398', bad = light ? 'b3261e' : 'ff9d93', warn = light ? '8a5a00' : 'f0bd57', info = light ? '2f62a8' : '8db9f2';
+  return { bg: light ? to(fg, .045) : mix(bg, '000000', .22), pane: bg, surface: light ? mix(bg, 'ffffff', .65) : to(fg, .05), raised, hover, line: to(fg, .15), ink: legible(fg, raised, fg, 7), muted: legible(to(fg, .62), raised, fg, 4.6), add: to(light ? '2fae5c' : '3fae68', light ? .17 : .24), del: to('e5534b', light ? .15 : .25),
+    ok: legible(good, raised, fg), bad: legible(bad, raised, fg), badbg: to('e5534b', light ? .1 : .18), warn: legible(warn, raised, fg), info: legible(info, raised, fg), accent, accent2: mix(accent, light ? '000000' : bg, .08), onaccent: [mix(accent, '000000', .84), 'ffffff', '000000'].reduce((a, b) => contrast(a, accent) >= 4.6 || contrast(a, accent) >= contrast(b, accent) ? a : b), edge: light ? legible(mix(accent, '000000', .25), bg, fg, 3) : accent, glow: accent + '3a', k, c, s, d, n };
 }
 // Списки подсказок, всплывающие окна и меню редактора: всё читается в любой теме.
 function popups(id) {
@@ -52,25 +76,45 @@ const Theme = (() => {
   let monaco = null, dark = false;
   const key = () => dark ? 'theme-dark' : 'theme-light';
   const chosen = () => { const t = localStorage.getItem(key()); return THEMES[t] ? t : dark ? 'dark' : 'light'; };
+  // Красит ли тема всё окно. Новые темы красят, пока человек не решил иначе.
+  const whole = id => (localStorage.getItem('whole') ?? (FULL[id] ? '1' : '0')) === '1' && LIGHT.includes(id) !== dark;
+  let sent = '';
+  function dress(id) {
+    const vars = whole(id) ? windowOf(id) : null, own = document.body.style, mine = S.accent && S.accent !== 'yellow';
+    for (const v of ['bg', 'pane', 'surface', 'raised', 'hover', 'line', 'ink', 'muted', 'add', 'del', 'ok', 'bad', 'badbg', 'warn', 'info', 'k', 'c', 's', 'd', 'n', 'accent', 'accent2', 'onaccent', 'edge', 'glow']) {
+      if (vars && !(mine && ['accent', 'accent2', 'onaccent', 'edge', 'glow'].includes(v))) own.setProperty('--' + v, '#' + vars[v]); else own.removeProperty('--' + v);
+    }
+    const sig = JSON.stringify([vars, dark]);
+    if (sig !== sent) { sent = sig; send({ type: 'skin', v: vars, dark }); }
+  }
   function paint(id) {
+    dress(id);
     const [, bg, fg, k, c, s, , d, n] = THEMES[id], light = LIGHT.includes(id);
     // Правки, старый текст и списки рядом с кодом берут цвета той же темы.
     const vars = { pane: bg, ink: fg, muted: mix(bg, fg, .62), raised: mix(bg, fg, .09), hover: mix(bg, fg, .17), line: mix(bg, fg, .15), add: mix(bg, light ? '2fae5c' : '3fae68', light ? .17 : .24), del: mix(bg, 'e5534b', light ? .15 : .25), k, c, s, d, n };
     document.querySelectorAll('.themed').forEach(e => Object.entries(vars).forEach(([v, x]) => e.style.setProperty('--' + v, '#' + x)));
     monaco?.editor.setTheme('ai1c-' + id);
   }
+  function take(id) {
+    // Тема другой яркости, которая красит окно, переключает и само окно.
+    const light = LIGHT.includes(id), full = (localStorage.getItem('whole') ?? (FULL[id] ? '1' : '0')) === '1';
+    if (full && light === dark) { localStorage.setItem(light ? 'theme-light' : 'theme-dark', id); return send({ type: 'theme' }); }
+    localStorage.setItem(key(), id);
+    paint(id);
+  }
   return {
+    take,
     setup(m) {
       monaco = m;
       for (const [id, [, bg, fg, keyword, comment, string, number, directive, identifier, delimiter, base]] of Object.entries(THEMES)) {
-        const light = LIGHT.includes(id), c = (k, to = fg) => '#' + mix(bg, to, k);
+        const light = LIGHT.includes(id), [call, query] = FULL[id] || [identifier, ['light', 'dark'].includes(id) || base ? string : keyword], c = (k, to = fg) => '#' + mix(bg, to, k);
         const colors = { 'editor.background': '#' + bg, 'editor.foreground': '#' + fg, 'editorLineNumber.foreground': c(.42), 'editorLineNumber.activeForeground': c(.85), 'editor.lineHighlightBackground': c(.045), 'editor.lineHighlightBorder': '#00000000', 'editorStickyScroll.background': c(.03), 'editorStickyScrollHover.background': c(.08),
           'editorCursor.foreground': '#' + fg, ...popups(id), 'editorGhostText.foreground': c(.5), 'editorIndentGuide.background1': c(.12), 'editorCodeLens.foreground': c(.55),
           'editorIndentGuide.activeBackground1': c(.34), 'editorGutter.background': '#' + bg, 'editorGutter.foldingControlForeground': c(.5), 'editor.foldBackground': c(.06), 'editorBracketMatch.background': c(.16), 'editorBracketMatch.border': '#00000000', 'editor.wordHighlightBackground': c(.12), 'editor.wordHighlightStrongBackground': c(.18), 'editorOverviewRuler.border': '#00000000',
           'minimap.background': c(.02), 'minimapSlider.background': c(.5) + '22', 'minimapSlider.hoverBackground': c(.5) + '3a', 'minimapSlider.activeBackground': c(.5) + '4a', 'scrollbar.shadow': '#00000000', 'scrollbarSlider.background': c(.5) + '3a', 'scrollbarSlider.hoverBackground': c(.5) + '66', 'scrollbarSlider.activeBackground': c(.5) + '88' };
         if (!base) colors['editor.selectionBackground'] = '#' + mix(bg, light ? '3b82f6' : '5b9bf0', light ? .24 : .36);
         monaco.editor.defineTheme('ai1c-' + id, { base: base || (light ? 'vs' : 'vs-dark'), inherit: true, colors,
-          rules: Object.entries({ keyword, comment, string, number, directive, identifier, delimiter }).map(([token, foreground]) => ({ token, foreground })) });
+          rules: Object.entries({ keyword, comment, string, number, directive, identifier, delimiter, call, 'string.query': query, 'string.param': directive }).map(([token, foreground]) => ({ token, foreground })) });
       }
       paint(chosen());
     },
@@ -78,9 +122,10 @@ const Theme = (() => {
     menu(btn) {
       const row = id => {
         const [name, bg, fg, k, c, , , d, n] = THEMES[id], dot = x => el('i', { style: `background:#${x}` });
-        return [el('span.swatch', { style: `background:#${bg};--b:#${mix(bg, fg, .25)}`, 'aria-hidden': 'true' }, dot(k), dot(n), dot(c), dot(d)), name, '', () => { localStorage.setItem(key(), id); paint(id); }, id === chosen(), () => paint(id)];
+        return [el('span.swatch', { style: `background:#${bg};--b:#${mix(bg, fg, .25)}`, 'aria-hidden': 'true' }, dot(k), dot(n), dot(c), dot(d)), name, '', () => take(id), id === chosen(), () => paint(id)];
       };
-      openMenu(btn, ['Светлые темы', ...LIGHT.map(row), 'Тёмные темы', ...Object.keys(THEMES).filter(t => !LIGHT.includes(t)).map(row)], () => paint(chosen()));
+      const on = whole(chosen());
+      openMenu(btn, [['palette', on ? 'Красить только редактор' : 'Красить всё окно', on ? 'Окно вернётся к обычным цветам' : 'Окно возьмёт цвета выбранной темы', () => { localStorage.setItem('whole', on ? '0' : '1'); paint(chosen()); }, false, () => paint(chosen())], 'Светлые темы', ...LIGHT.map(row), 'Тёмные темы', ...Object.keys(THEMES).filter(t => !LIGHT.includes(t)).map(row)], () => paint(chosen()));
     },
   };
 })();

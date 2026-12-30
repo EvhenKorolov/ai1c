@@ -777,7 +777,7 @@ fn view_tab(ui: &mut Ui, c: &mut Config, dock: &win::Dock) {
     let many = dock.count.load(std::sync::atomic::Ordering::SeqCst) > 1;
     let p = look::pal(ui);
     look::group(ui, "", |ui| {
-        look::setting(ui, "Тема", "Цвета редактора кода выбираются в самом редакторе", |ui| look::segmented(ui, &mut c.theme, &[(Theme::System, "Системная"), (Theme::Light, "Светлая"), (Theme::Dark, "Тёмная")]));
+        look::setting(ui, "Тема", "Готовые темы для кода и всего окна: значок палитры над редактором", |ui| look::segmented(ui, &mut c.theme, &[(Theme::System, "Системная"), (Theme::Light, "Светлая"), (Theme::Dark, "Тёмная")]));
         look::setting(ui, "Цвет кнопок", look::ACCENTS.iter().find(|a| a.0 == c.accent).map_or("", |a| a.1), |ui| {
             for (a, name) in look::ACCENTS.into_iter().rev() {
                 let (rect, r) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), Sense::click());

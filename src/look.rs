@@ -101,9 +101,53 @@ pub fn set_accent(a: Accent) {
     *ACCENT.lock().unwrap() = a;
 }
 
+/// Цвета из темы редактора, если она красит всё окно: для светлого и тёмного вида.
+static SKIN: std::sync::Mutex<[Option<Palette>; 2]> = std::sync::Mutex::new([None; 2]);
+
+fn colors(dark: bool) -> Palette {
+    let mine = *ACCENT.lock().unwrap();
+    let (accent, on_accent) = accent(mine);
+    match SKIN.lock().unwrap()[usize::from(dark)] {
+        // Выбранный человеком цвет кнопок важнее цвета темы.
+        Some(p) if mine == Accent::Yellow => p,
+        p => Palette { accent, on_accent, ..p.unwrap_or(if dark { DARK } else { LIGHT }) },
+    }
+}
+
 pub fn pal(ui: &Ui) -> Palette {
-    let (accent, on_accent) = accent(*ACCENT.lock().unwrap());
-    Palette { accent, on_accent, ..if ui.visuals().dark_mode { DARK } else { LIGHT } }
+    colors(ui.visuals().dark_mode)
+}
+
+pub fn set_skin(ctx: &egui::Context, dark: bool, v: Option<&std::collections::HashMap<String, String>>) {
+    let plain = if dark { DARK } else { LIGHT };
+    let skin = v.map(|v| {
+        let get = |k: &str, or: Color32| v.get(k).and_then(|h| u32::from_str_radix(h.trim_start_matches('#'), 16).ok()).map_or(or, c);
+        Palette {
+            bg: get("pane", plain.bg),
+            surface: get("surface", plain.surface),
+            raised: get("raised", plain.raised),
+            hover: get("hover", plain.hover),
+            line: get("line", plain.line),
+            ink: get("ink", plain.ink),
+            muted: get("muted", plain.muted),
+            accent: get("accent", plain.accent),
+            on_accent: get("onaccent", plain.on_accent),
+            error: get("bad", plain.error),
+            error_bg: get("badbg", plain.error_bg),
+            ok: get("ok", plain.ok),
+            code_bg: get("pane", plain.code_bg),
+            added: get("add", plain.added),
+            removed: get("del", plain.removed),
+            keyword: get("k", plain.keyword),
+            comment: get("c", plain.comment),
+            string: get("s", plain.string),
+            directive: get("d", plain.directive),
+            name: get("n", plain.name),
+        }
+    });
+    SKIN.lock().unwrap()[usize::from(dark)] = skin;
+    restyle(ctx);
+    ctx.request_repaint();
 }
 
 /// Значки шрифта Segoe Fluent Icons (Windows 11) или Segoe MDL2 Assets (Windows 10).
@@ -176,7 +220,11 @@ pub fn install(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
-    for (theme, p) in [(egui::Theme::Light, LIGHT), (egui::Theme::Dark, DARK)] {
+    restyle(ctx);
+}
+
+fn restyle(ctx: &egui::Context) {
+    for (theme, p) in [(egui::Theme::Light, colors(false)), (egui::Theme::Dark, colors(true))] {
         ctx.style_mut_of(theme, |s| {
             let v = &mut s.visuals;
             v.panel_fill = p.bg;
