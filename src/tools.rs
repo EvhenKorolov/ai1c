@@ -1,5 +1,6 @@
 //! Ответы на вопросы страницы редактора: подсказки, запросы, регистры, метаданные, справка.
 //! Всё считается на этом компьютере без модели.
+use crate::around;
 use crate::help::Help;
 use crate::meta::{self, Attr, Object};
 use crate::onec::Code;
@@ -21,6 +22,8 @@ use std::time::{Duration, Instant};
 pub struct Arg {
     pub text: String,
     pub title: String,
+    /// Прочитанная внешняя обработка, для которой пишут код.
+    pub file: String,
     pub line: usize,
     pub col: usize,
     pub kind: String,
@@ -31,11 +34,14 @@ pub struct Arg {
 }
 
 pub fn call(what: &str, a: &Arg, root: Option<&Path>, help: &Help) -> Result<Value, String> {
-    let scope = || Scope::new(&a.text, help, root, &a.title);
+    let scope = || Scope::new(&a.text, help, root, &a.title).within(if a.file.is_empty() { None } else { around::get(&around::folder(), &a.file, root) });
     let at = || Scope::offset(&a.text, a.line, a.col);
     let dialect = || a.dialect.unwrap_or_else(|| Dialect::guess(&a.text));
     let need = || root.ok_or_else(|| "Укажите в настройках папку с выгрузкой конфигурации в файлы".to_owned());
     Ok(match what {
+        "near" => around::about(&around::folder(), &a.title, &a.file, root),
+        "outer.list" => json!(around::list(&around::folder())),
+        "outer.remove" => around::remove(&around::folder(), &a.file).map(|_| Value::Null)?,
         "audit" => crate::audit::run(need()?, help, &a.name)?,
         // В окно вернулись: выгрузку за это время могли обновить.
         "fresh" => json!(root.is_some_and(|r| crate::project::ready(r).is_some())),
@@ -94,6 +100,28 @@ pub fn call(what: &str, a: &Arg, root: Option<&Path>, help: &Help) -> Result<Val
         }
         _ => return Err(format!("Неизвестная просьба страницы: {what}")),
     })
+}
+
+/// Объекты, о составе которых стоит спросить базу: чей это модуль и кто упомянут в коде.
+pub fn mentioned(title: &str, text: &str) -> Vec<(String, String)> {
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        let names: Vec<&str> = meta::MANAGERS.iter().flat_map(|m| [m.0, m.1]).collect();
+        regex::Regex::new(&format!(r"(?i)(?:^|[^\p{{L}}])({})(?:Ссылка|Объект)?[\s.]+([\p{{L}}_][\p{{L}}\p{{N}}_]*)", names.join("|"))).unwrap()
+    });
+    let mut out: Vec<(String, String)> = vec![];
+    let title = if title.starts_with("Внешн") { "" } else { title };
+    for c in RE.captures_iter(title).chain(RE.captures_iter(text)) {
+        let low = c[1].to_lowercase();
+        let Some(m) = meta::MANAGERS.iter().find(|m| m.0.to_lowercase() == low || m.1.to_lowercase() == low) else { continue };
+        let one = (m.1.to_owned(), c[2].to_owned());
+        if !out.iter().any(|x| x.0 == one.0 && x.1.to_lowercase() == one.1.to_lowercase()) {
+            out.push(one);
+        }
+        if out.len() == 12 {
+            break;
+        }
+    }
+    out
 }
 
 // ---------- запросы ----------
@@ -619,6 +647,15 @@ mod tests {
         let bsl: Vec<&Value> = u["list"].as_array().unwrap().iter().filter(|x| x[0].as_str().unwrap().ends_with(".bsl")).collect();
         assert_eq!(bsl.len(), 1, "{u}");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// О каких объектах спросить базу: свой и упомянутые в коде, каждый один раз.
+    #[test]
+    fn finds_mentioned() {
+        let m = |t: &str, c: &str| mentioned(t, c).into_iter().map(|x| format!("{}.{}", x.0, x.1)).collect::<Vec<_>>();
+        let code = "С = Справочники.Склады.ПустаяСсылка();\nЗ = \"ВЫБРАТЬ * ИЗ РегистрСведений.Цены КАК Ц, Справочник.Склады\";\nТ = Тип(\"ДокументСсылка.Заказ\");\nМоиСправочники.Нет;";
+        assert_eq!(m("Документ Заказ: Модуль объекта", code), ["Документ.Заказ", "Справочник.Склады", "РегистрСведений.Цены"]);
+        assert!(m("Внешняя обработка Пополнение", "").is_empty());
     }
 
     #[test]

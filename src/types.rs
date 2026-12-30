@@ -1,5 +1,6 @@
 //! Какого типа выражение в коде: по присваиваниям, циклам, описаниям методов, тексту запроса,
 //! справке платформы и метаданным конфигурации. На этом держатся подсказки редактора.
+use crate::around;
 use crate::help::{self, Help, Member};
 use crate::meta::{self, Attr, Export};
 use crate::query;
@@ -137,6 +138,16 @@ pub struct Scope<'a> {
     pub notes: Vec<(usize, usize, usize)>,
     pub methods: Vec<Method>,
     known: Known,
+    /// Внешняя обработка или отчёт, для которых пишут код.
+    outer: Option<std::sync::Arc<around::Outer>>,
+}
+
+/// Какой это модуль: от него зависит, к чему можно обратиться без точки.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Object,
+    Form,
+    Other,
 }
 
 type Known1<K, V> = std::cell::RefCell<std::collections::HashMap<K, V>>;
@@ -154,6 +165,8 @@ struct Known {
     exports: Known1<String, std::sync::Arc<Vec<Export>>>,
     index: std::cell::OnceCell<Option<std::sync::Arc<crate::project::Index>>>,
     owner: std::cell::OnceCell<Option<(&'static str, String)>>,
+    this: std::cell::OnceCell<Option<Ty>>,
+    form: std::cell::OnceCell<Option<std::sync::Arc<around::Form>>>,
     /// Переменные модуля: имя и место первого присваивания.
     globals: std::cell::OnceCell<std::collections::HashMap<String, usize>>,
     /// Свои методы: имя строчными буквами и номер.
@@ -185,9 +198,15 @@ const OPENERS: &[&str] = &["тогда", "цикл", "иначе", "попытк
 impl<'a> Scope<'a> {
     pub fn new(text: &'a str, help: &'a Help, root: Option<&'a Path>, title: &'a str) -> Self {
         let (toks, notes) = lex(text);
-        let mut s = Self { text, help, root, title, toks, notes, methods: vec![], known: Known::default() };
+        let mut s = Self { text, help, root, title, toks, notes, methods: vec![], known: Known::default(), outer: None };
         s.methods = s.find_methods();
         s
+    }
+
+    /// Код пишут для этой внешней обработки.
+    pub fn within(mut self, outer: Option<std::sync::Arc<around::Outer>>) -> Self {
+        self.outer = outer;
+        self
     }
 
     /// Указатель выгрузки, если он уже построен.
@@ -320,9 +339,138 @@ impl<'a> Scope<'a> {
     }
 
     fn find_owner(&self) -> Option<(&'static str, String)> {
-        let re = regex::Regex::new(r"(?i)(Справочник|Документ|Обработка|Отчет|Отчёт|ПланВидовХарактеристик|РегистрНакопления|РегистрСведений)[\s.]+([\p{L}_][\p{L}\p{N}_]*)").unwrap();
-        let c = re.captures(self.title)?;
+        if let Some(o) = &self.outer {
+            return Some((meta::kind_of(&o.object.kind)?, o.object.name.clone()));
+        }
+        // Внешний файл не прочитан: одноимённая обработка конфигурации тут ни при чём.
+        if self.title.starts_with("Внешн") {
+            return None;
+        }
+        static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            let kinds: Vec<&str> = meta::MANAGERS.iter().map(|m| m.1).collect();
+            regex::Regex::new(&format!(r"(?i)(?:^|[^\p{{L}}])({}|Отчёт)[\s.]+([\p{{L}}_][\p{{L}}\p{{N}}_]*)", kinds.join("|"))).unwrap()
+        });
+        let c = RE.captures(self.title)?;
         Some((meta::kind_of(&c[1].replace('ё', "е"))?, c[2].to_owned()))
+    }
+
+    /// Что это за модуль: по хвосту заголовка, а без него по директивам компиляции.
+    fn part(&self) -> Part {
+        let tail = self.title.rsplit_once(": ").map_or(String::new(), |x| x.1.to_lowercase());
+        match tail.as_str() {
+            "" if self.text.contains("&На") || self.text.contains("&At") => Part::Form,
+            "" | "модуль объекта" | "модуль набора записей" => Part::Object,
+            t if t.starts_with("форма ") || t == "модуль формы" => Part::Form,
+            _ => Part::Other,
+        }
+    }
+
+    /// Описание объекта: внешней обработки или из выгрузки.
+    fn object(&self, kind: &str, name: &str) -> Option<std::sync::Arc<meta::Object>> {
+        match &self.outer {
+            Some(o) if o.object.kind == kind && o.object.name.to_lowercase() == name.to_lowercase() => Some(o.object.clone()),
+            _ => meta::live(kind, name).or_else(|| meta::object(self.root?, kind, name)),
+        }
+    }
+
+    /// Объект, которому принадлежит модуль.
+    pub fn subject(&self) -> Option<std::sync::Arc<meta::Object>> {
+        let (kind, name) = self.owner()?;
+        self.object(kind, &name)
+    }
+
+    /// Форма, которой принадлежит модуль. Если она не названа, узнаём её по методам.
+    pub fn form(&self) -> Option<std::sync::Arc<around::Form>> {
+        self.known.form.get_or_init(|| self.find_form()).clone()
+    }
+
+    fn find_form(&self) -> Option<std::sync::Arc<around::Form>> {
+        let o = self.subject()?;
+        let tail = self.title.rsplit_once(": ").map_or("", |x| x.1);
+        let dir = match &self.outer {
+            Some(x) => x.dir.clone(),
+            None => self.root?.join(crate::project::dir_of(&o.kind)?).join(&o.name),
+        };
+        let read = |n: &str| around::form(&dir, n, self.root, self.outer.as_deref());
+        if let Some(n) = tail.strip_prefix("Форма ").or_else(|| tail.strip_prefix("форма ")) {
+            return o.forms.iter().find(|f| f.to_lowercase() == n.to_lowercase()).and_then(|f| read(f));
+        }
+        if self.part() == Part::Object && !tail.is_empty() {
+            return None;
+        }
+        if let [one] = &o.forms[..] {
+            return read(one);
+        }
+        let score = |f: &around::Form| self.methods.iter().filter(|m| f.methods.contains(&m.name.to_lowercase())).count();
+        o.forms.iter().filter_map(|f| read(f)).map(|f| (score(&f), f)).filter(|x| x.0 > 0).max_by_key(|x| x.0).map(|x| x.1)
+    }
+
+    /// Данные объекта в форме: реквизиты, табличные части и стандартные реквизиты, но не методы объекта.
+    fn data(&self, kind: &str, name: &str, how: &str, extra: &[(String, Vec<Attr>)], me: &str) -> Ty {
+        let mut keys: Vec<(String, Ty)> = vec![];
+        let full = format!("{kind}{how}.{name}");
+        if let Some(o) = self.object(kind, name) {
+            keys.extend(o.dims.iter().chain(&o.res).chain(&o.attrs).map(|a| (a.name.clone(), Ty::of(&a.types))));
+            for s in &o.sections {
+                let more = extra.iter().filter(|x| x.0.to_lowercase() == format!("{me}.{}", s.name).to_lowercase()).flat_map(|x| &x.1);
+                keys.push((s.name.clone(), Self::rows("ДанныеФормыКоллекция", s.attrs.iter().chain(more), true)));
+            }
+        }
+        const NOT: [&str; 5] = ["ЭтотОбъект", "ДополнительныеСвойства", "ОбменДанными", "Движения", "ПринадлежностьПоследовательностям"];
+        if let Some(k) = self.kind(&full) {
+            for m in k.members.iter().filter(|m| !m.method && !m.name.starts_with('<') && !NOT.contains(&m.name.as_str())) {
+                if !keys.iter().any(|x| x.0.to_lowercase() == m.name.to_lowercase()) {
+                    keys.push((m.name.clone(), Ty::of(&m.types.iter().map(|t| self.concrete(&full, t)).collect::<Vec<_>>())));
+                }
+            }
+        }
+        Ty { names: vec!["ДанныеФормыСтруктура".into()], keys, query: None }
+    }
+
+    fn rows<'x>(name: &str, columns: impl Iterator<Item = &'x Attr>, numbered: bool) -> Ty {
+        let mut keys: Vec<(String, Ty)> = columns.map(|a| (a.name.clone(), Ty::of(&a.types))).collect();
+        if numbered && !keys.iter().any(|k| k.0 == "НомерСтроки") {
+            keys.push(("НомерСтроки".into(), Ty::one("Число")));
+        }
+        Ty { names: vec![name.into()], keys, query: None }
+    }
+
+    /// Объект или форма, к которым модуль обращается без точки.
+    fn this(&self) -> Option<&Ty> {
+        self.known.this.get_or_init(|| self.find_this()).as_ref()
+    }
+
+    fn find_this(&self) -> Option<Ty> {
+        let (kind, name) = self.owner()?;
+        match self.part() {
+            Part::Other => None,
+            Part::Object => Some(Ty::one(if kind.starts_with("Регистр") { format!("{kind}НаборЗаписей.{name}") } else { format!("{kind}Объект.{name}") })),
+            Part::Form => {
+                let known = ["ФормаКлиентскогоПриложения", "УправляемаяФорма"].into_iter().find(|n| self.help.kind(n).is_some()).unwrap_or("УправляемаяФорма");
+                let mut ty = Ty::one(known);
+                if let Some(f) = self.form() {
+                    for x in &f.fields {
+                        let t = match &x.of {
+                            Some((k, n, how)) => self.data(k, n, how, &f.extra, &x.attr.name),
+                            None if x.columns.is_empty() => Ty::of(&x.attr.types),
+                            None => Self::rows(x.attr.types.first().map_or("", String::as_str), x.columns.iter(), false),
+                        };
+                        ty.keys.push((x.attr.name.clone(), t));
+                    }
+                    // Текущая строка таблицы формы знает колонки своих данных.
+                    let path = |p: &str| p.split('.').try_fold(&ty, |t, n| t.keys.iter().find(|k| k.0 == n).map(|k| &k.1)).cloned();
+                    let items = f.items.iter().map(|(n, t, p)| {
+                        let row = path(p).filter(|t| t.is("ДанныеФормыКоллекция") || t.is("ДанныеФормыДерево")).map(|t| Ty { names: vec![if t.is("ДанныеФормыДерево") { "ДанныеФормыЭлементДерева" } else { "ДанныеФормыЭлементКоллекции" }.into()], ..t });
+                        (n.clone(), Ty { names: vec![(*t).into()], keys: row.map(|r| ("ТекущиеДанные".to_owned(), r)).into_iter().collect(), query: None })
+                    });
+                    let items = Ty { names: vec!["ВсеЭлементыФормы".into()], keys: items.collect(), query: None };
+                    ty.keys.push(("Элементы".into(), items));
+                } else {
+                    ty.keys.push(("Объект".into(), self.data(kind, &name, "Объект", &[], "Объект")));
+                }
+                Some(ty)
+            }
+        }
     }
 
     // ---------- выражения ----------
@@ -492,7 +640,24 @@ impl<'a> Scope<'a> {
         if let Some(m) = self.method_named(low).map(|i| &self.methods[i]) {
             return if m.function { self.returns(m, depth + 1) } else { Ty::default() };
         }
-        self.help.global(low).map(|g| Ty::of(&g.types)).unwrap_or_default()
+        let ty = self.help.global(low).map(|g| Ty::of(&g.types)).unwrap_or_default();
+        if let (true, Some(this)) = (ty.names.is_empty(), self.this()) {
+            // РеквизитФормыВЗначение("Объект") это сам объект, у таблицы значений останутся колонки.
+            if matches!(low.as_str(), "реквизитформывзначение" | "formattributetovalue") && let Some(name) = self.string(i + 2) {
+                let low = name.to_lowercase();
+                let field = self.form().and_then(|f| f.fields.iter().find(|x| x.attr.name.to_lowercase() == low).cloned());
+                let own = this.keys.iter().find(|k| k.0.to_lowercase() == low).map(|k| k.1.clone()).unwrap_or_default();
+                return match (field.and_then(|x| x.of), self.owner()) {
+                    (Some((k, n, how)), _) => Ty::one(format!("{k}{how}.{n}")),
+                    (None, Some((k, n))) if self.form().is_none() && low == "объект" => Ty::one(format!("{k}Объект.{n}")),
+                    _ if own.is("ДанныеФормыКоллекция") => Ty { names: vec!["ТаблицаЗначений".into()], ..own },
+                    _ if own.is("ДанныеФормыДерево") => Ty { names: vec!["ДеревоЗначений".into()], ..own },
+                    _ => own,
+                };
+            }
+            return self.step(this, self.raw(i), true);
+        }
+        ty
     }
 
     /// Что возвращает функция модуля: по описанию, иначе по «Возврат».
@@ -572,17 +737,18 @@ impl<'a> Scope<'a> {
     }
 
     fn find_outer(&self, low: &str) -> Ty {
-        if let Some((kind, name)) = self.owner() {
-            let t = self.title.to_lowercase();
-            let object = Ty::one(if kind.starts_with("Регистр") { format!("{kind}НаборЗаписей.{name}") } else { format!("{kind}Объект.{name}") });
-            if low == "объект" && t.contains("форм") || low == "этотобъект" && t.contains("объект") {
-                return object;
+        if let Some(this) = self.this() {
+            let form = self.part() == Part::Form;
+            if low == "этотобъект" || low == "thisobject" || form && (low == "этаформа" || low == "thisform") {
+                return this.clone();
             }
-            if t.contains("модуль объекта") && self.root.is_some() {
-                let own = self.step(&object, low, false);
-                if own != Ty::default() {
-                    return own;
-                }
+            let own = self.step(this, low, false);
+            if own != Ty::default() {
+                return own;
+            }
+            // Чистый лист без директив: ещё неизвестно, модуль это объекта или формы.
+            if low == "объект" && !self.title.contains(": ") && let Some((kind, name)) = self.owner() {
+                return self.data(kind, &name, "Объект", &[], "Объект");
             }
         }
         if let Some((many, _)) = meta::MANAGERS.iter().find(|m| m.0.to_lowercase() == low) {
@@ -747,6 +913,10 @@ impl<'a> Scope<'a> {
     fn kind(&self, name: &str) -> Option<&'a help::Kind> {
         self.help.kind(name).or_else(|| {
             let head = name.split('.').next()?;
+            if let Some(tail) = head.strip_prefix("Внешняя").or_else(|| head.strip_prefix("Внешний")) && tail.ends_with("Объект") {
+                // Внешняя обработка умеет то же, что и встроенная.
+                return self.help.kind(tail);
+            }
             if head.ends_with("ТабличнаяЧастьСтрока") { self.help.kind("СтрокаТабличнойЧасти") } else if head.ends_with("ТабличнаяЧасть") { self.help.kind("ТабличнаяЧасть") } else { None }
         })
     }
@@ -762,7 +932,6 @@ impl<'a> Scope<'a> {
     }
 
     fn find_own(&self, name: &str) -> Vec<Attr> {
-        let Some(root) = self.root else { return vec![] };
         let mut p = name.split('.');
         let (Some(head), obj, part) = (p.next(), p.next(), p.next()) else { return vec![] };
         if let Some((_, kind)) = meta::MANAGERS.iter().find(|m| head == format!("{}Менеджер", m.0)) {
@@ -770,17 +939,20 @@ impl<'a> Scope<'a> {
             return index.objects.iter().filter(|o| o.kind == *kind).map(|o| Attr { name: o.name.clone(), title: o.title.clone(), types: vec![format!("{kind}Менеджер.{}", o.name)] }).collect();
         }
         let (Some(kind), Some(obj)) = (meta::kind_of(head), obj) else { return vec![] };
-        let Some(o) = meta::object(root, kind, obj) else { return vec![] };
+        let Some(o) = self.object(kind, obj) else { return vec![] };
         if let Some(part) = part {
             let rows = head.ends_with("Строка");
-            return if rows { o.sections.iter().find(|s| s.name == part).map(|s| s.attrs.clone()).unwrap_or_default() } else { vec![] };
+            let Some(s) = o.sections.iter().find(|s| rows && s.name == part) else { return vec![] };
+            return s.attrs.iter().cloned().chain([Attr::new("НомерСтроки", &["Число"])]).collect();
         }
         match &head[kind.len()..] {
             "Ссылка" | "Объект" | "Выборка" if !kind.starts_with("Регистр") => {
                 let mut out = o.attrs.clone();
                 out.extend(o.sections.iter().map(|s| Attr { name: s.name.clone(), title: s.title.clone(), types: vec![format!("{kind}ТабличнаяЧасть.{}.{}", o.name, s.name)] }));
                 // У стандартных реквизитов справка знает вид, но не имя.
-                out.extend(meta::table(root, &format!("{kind}.{}", o.name)).into_iter().filter(|a| a.name == "Владелец"));
+                if let Some(root) = self.root.filter(|_| !o.owners.is_empty()) {
+                    out.extend(meta::table(root, &format!("{kind}.{}", o.name)).into_iter().filter(|a| a.name == "Владелец"));
+                }
                 out
             }
             "Запись" | "Выборка" | "МенеджерЗаписи" | "КлючЗаписи" => o.dims.iter().chain(&o.res).chain(&o.attrs).cloned().collect(),
@@ -817,6 +989,9 @@ impl<'a> Scope<'a> {
             return Some((format!("Общий модуль {obj}"), self.root?.join("CommonModules").join(obj).join("Ext/Module.bsl")));
         }
         let kind = meta::kind_of(head)?;
+        if let Some(o) = self.outer.as_ref().filter(|o| o.object.kind == kind && head == format!("{kind}Объект")) {
+            return Some((format!("{} {obj}: Модуль объекта", if kind == "ВнешнийОтчет" { "Внешний отчёт" } else { "Внешняя обработка" }), o.dir.join("Ext/ObjectModule.bsl")));
+        }
         let (file, whose) = match &head[kind.len()..] {
             "Менеджер" => ("ManagerModule.bsl", "менеджера"),
             "Объект" => ("ObjectModule.bsl", "объекта"),
@@ -882,6 +1057,9 @@ impl<'a> Scope<'a> {
                 return Ty { names: vec![n.into()], keys: self.query_fields(q), query: None };
             }
         }
+        if called && let Some(t) = self.rowed(ty, &low) {
+            return t;
+        }
         let mut out = Ty::default();
         for n in &ty.names {
             // Менеджеров тысячи, их берём из указателя, а не перебором.
@@ -921,6 +1099,20 @@ impl<'a> Scope<'a> {
         out
     }
 
+    /// Методы таблиц, которые отдают строки или копию: колонки известны.
+    fn rowed(&self, ty: &Ty, low: &str) -> Option<Ty> {
+        let n = ty.names.iter().find(|n| n.split('.').next().is_some_and(|h| h.ends_with("ТабличнаяЧасть") || h == "ДанныеФормыКоллекция" || h == "ДанныеФормыСтруктураСКоллекцией"))?;
+        let row = if n.starts_with("ДанныеФормы") { Ty { names: vec!["ДанныеФормыЭлементКоллекции".into()], keys: ty.keys.clone(), query: None } } else { Ty::one(n.replacen("ТабличнаяЧасть", "ТабличнаяЧастьСтрока", 1)) };
+        let name = match low {
+            "добавить" | "вставить" | "получить" | "найти" | "найтипоидентификатору" | "add" | "insert" | "get" | "find" | "findbyid" => return Some(row),
+            "найтистроки" | "findrows" => "Массив",
+            "выгрузить" | "выгрузитьколонки" | "unload" | "unloadcolumns" => "ТаблицаЗначений",
+            _ => return None,
+        };
+        let keys = if row.keys.is_empty() { self.own(&row.names[0]).iter().map(|a| (a.name.clone(), Ty::of(&a.types))).collect() } else { row.keys };
+        Some(Ty { names: vec![name.into()], keys, query: None })
+    }
+
     /// «СправочникОбъект» у «СправочникСсылка.Валюты» это «СправочникОбъект.Валюты».
     fn concrete(&self, owner: &str, t: &str) -> String {
         let Some((head, name)) = owner.split_once('.') else { return t.to_owned() };
@@ -942,6 +1134,9 @@ impl<'a> Scope<'a> {
             let head = n.split('.').next().unwrap_or(n);
             if head.ends_with("ТабличнаяЧасть") {
                 return Ty::one(n.replacen("ТабличнаяЧасть", "ТабличнаяЧастьСтрока", 1));
+            }
+            if head == "ДанныеФормыКоллекция" {
+                return Ty { names: vec!["ДанныеФормыЭлементКоллекции".into()], keys: ty.keys.clone(), query: None };
             }
             if let Some(k) = self.kind(n).filter(|k| !k.items.is_empty()) {
                 let names: Vec<String> = k.items.iter().map(|t| self.concrete(n, t)).filter(|t| t != "Произвольный").collect();
@@ -1141,6 +1336,14 @@ impl<'a> Scope<'a> {
         for m in &self.methods {
             if seen.insert(m.name.to_lowercase()) {
                 items.push(json!({"label": m.name, "kind": "function", "type": if m.function { self.returns(m, 0).text() } else { String::new() }, "about": self.doc(m).join("\n"), "call": !m.params.is_empty(), "method": true, "near": true}));
+            }
+        }
+        if let Some(this) = self.this() {
+            // Реквизиты и методы своего объекта или формы пишут без точки.
+            self.members(this, side, &mut items);
+            let form = self.part() == Part::Form;
+            for n in ["ЭтотОбъект"].into_iter().chain((!form && !self.title.contains(": ")).then_some("Объект")) {
+                items.push(json!({"label": n, "kind": "variable", "type": self.outer(n.to_lowercase().as_str()).text(), "near": true}));
             }
         }
         items.extend(self.help.globals.iter().filter(|g| Self::fits(g, side)).map(|g| member_item(g, "")));
@@ -1585,6 +1788,56 @@ mod tests {
         assert_eq!(slips("Курсы.Формат(1);\nКурсы.Формат2(1);"), ["В общем модуле Курсы нет метода Формат2. Похоже на: Формат"]);
         std::fs::write(root.join("CommonModules/Курсы.xml"), "<CommonModule><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Курсы</Name></Properties></CommonModule>").unwrap();
         assert!(slips("Курсы.Нету();").is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Код для внешней обработки: её реквизиты и вся конфигурация сразу.
+    #[test]
+    fn outer_object_and_form() {
+        let _alone = meta::tests::alone();
+        let root = meta::tests::sample("around");
+        let id = around::tests::sample(&root.join("objects"), &root);
+        crate::project::index(&root);
+        let outer = around::get(&root.join("objects"), &id, Some(&root));
+        let h = small();
+        let see = |code: &str, title: &str| {
+            let p = code.find('¦').unwrap();
+            let text = code.replace('¦', "");
+            let s = Scope::new(&text, &h, Some(&root), title).within(outer.clone());
+            s.complete(p)["items"].as_array().unwrap().iter().map(|x| format!("{}:{}", x["label"].as_str().unwrap(), x["type"].as_str().unwrap_or(""))).collect::<Vec<_>>()
+        };
+        let has = |code: &str, title: &str, want: &[&str]| { let l = see(code, title); assert!(want.iter().all(|w| l.contains(&(*w).to_owned())), "{code}\n{l:?}"); };
+        let (auto, module, form) = ("Внешняя обработка Пополнение", "Внешняя обработка Пополнение: Модуль объекта", "Внешняя обработка Пополнение: Форма Форма");
+        let columns = ["НомерСчета:Строка", "Сумма:Число", "Склад:СправочникСсылка.Склады", "НомерСтроки:Число"];
+        // Модуль объекта: реквизиты и таблицы без точки.
+        has("Процедура А()\n\t¦\nКонецПроцедуры", module, &["ДатаНачала:Дата", "Склад:СправочникСсылка.Склады", "Счета:ВнешняяОбработкаТабличнаяЧасть.Пополнение.Счета", "Курсы:Общий модуль", "ЭтотОбъект:ВнешняяОбработкаОбъект.Пополнение"]);
+        for c in ["Для Каждого С Из Счета Цикл\n\tС.¦\nКонецЦикла;", "С = Счета.Добавить();\nС.¦", "С = ЭтотОбъект.Счета[0];\nС.¦", "Т = Счета.Выгрузить();\nДля Каждого С Из Т Цикл\n\tС.¦", "Для Каждого С Из Счета.НайтиСтроки(О) Цикл\n\tС.¦"] {
+            has(c, module, &columns);
+        }
+        // Форма: через Объект, свои реквизиты и колонки, которые форма добавила сама.
+        for (c, t) in [("&НаКлиенте\nПроцедура А()\n\tДля Каждого С Из Объект.Счета Цикл\n\t\tС.¦", auto), ("НС = Объект.Счета.Добавить();\nНС.¦", form), ("С = Элементы.СчетаТаблица.ТекущиеДанные;\nС.¦", form)] {
+            has(c, t, &columns);
+            has(c, t, &["Пометка:Булево"]);
+        }
+        has("&НаСервере\nПроцедура А()\n\t¦\nКонецПроцедуры", auto, &["Объект:ДанныеФормыСтруктура", "Отбор:СправочникСсылка.Склады", "Элементы:ВсеЭлементыФормы", "Курсы:Общий модуль"]);
+        has("Элементы.¦", form, &["СчетаТаблица:ТаблицаФормы", "Начало:ПолеФормы"]);
+        has("О = РеквизитФормыВЗначение(\"Объект\");\nО.¦", form, &["ДатаНачала:Дата", "Загрузить:"]);
+        has("Т = РеквизитФормыВЗначение(\"Ответ\");\nДля Каждого С Из Т Цикл\n\tС.¦", form, &["Код:Число"]);
+        // Чистый лист: ещё неизвестно, чей это модуль, работает и так, и так.
+        has("Для Каждого С Из Объект.Счета Цикл\n\tС.¦", auto, &columns);
+        has("Для Каждого С Из Счета Цикл\n\tС.¦", auto, &columns);
+        // Рядом остаются методы конфигурации, а переход находит метод самой обработки.
+        has("Курсы.¦", form, &["Получить:Структура"]);
+        let c = "О = РеквизитФормыВЗначение(\"Объект\");\nО.Загрузить(1);";
+        let v = Scope::new(c, &h, Some(&root), form).within(outer.clone()).definition(c.find("Загрузить").unwrap() + 2).unwrap();
+        assert_eq!((v["title"].as_str(), v["line"].as_u64()), (Some("Внешняя обработка Пополнение: Модуль объекта"), Some(0)));
+        // Имя переменной важнее одноимённого реквизита.
+        has("Счета = Новый Массив;\nСчета.¦", module, &["Количество:Число"]);
+        // Объект конфигурации: справочник и документ, со своей формой и без неё.
+        let near = |c: &str, title: &str| { let p = c.find('¦').unwrap(); let t = c.replace('¦', ""); Scope::new(&t, &h, Some(&root), title).complete(p).to_string() };
+        assert!(near("С = Объект.Товары.Добавить();\nС.¦", "Документ Заказ").contains("Количество"));
+        assert!(near("Для Каждого С Из Объект.Товары Цикл\n\tС.Номенклатура.¦", "Документ Заказ: Форма Форма").contains("Артикул"));
+        assert!(near("¦", "Справочник Номенклатура: Модуль объекта").contains("Поставщик") && !near("¦", "Справочник Номенклатура: Модуль менеджера").contains("Поставщик"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

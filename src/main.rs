@@ -2,6 +2,7 @@
 #![recursion_limit = "256"]
 mod ai;
 mod app;
+mod around;
 mod audit;
 mod bsl;
 mod config;

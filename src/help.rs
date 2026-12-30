@@ -326,6 +326,12 @@ impl Help {
 static HELP: Mutex<Option<Arc<Help>>> = Mutex::new(None);
 
 /// Справка платформы, если уже прочитана.
+/// Пустая справка: когда нужен только состав объектов.
+pub fn none() -> &'static Help {
+    static NONE: std::sync::LazyLock<Help> = std::sync::LazyLock::new(Help::default);
+    &NONE
+}
+
 pub fn ready() -> Option<Arc<Help>> {
     HELP.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }

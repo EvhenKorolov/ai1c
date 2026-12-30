@@ -290,6 +290,9 @@ pub async fn complete(link: Link, project: Option<&Path>, ctx: Context, partial:
     let prefix = window(&ctx.prefix);
     let suffix: String = first_lines(&ctx.suffix, 15).chars().take(1200).collect();
     let mut head = format!("<|repo_name|>1c\n<|file_sep|>CommonModules/Примеры/Ext/Module.bsl\n{PRIMER}\n");
+    if !ctx.about.is_empty() {
+        head.push_str(&format!("<|file_sep|>Объект.txt\n{}\n", ctx.about));
+    }
     if let Some(root) = project {
         let (_, facts) = related(root, last_lines(prefix, 25), 1500).await;
         if !facts.is_empty() {
@@ -390,7 +393,7 @@ mod tests {
         ] {
             let t = std::time::Instant::now();
             let first = Mutex::new(None);
-            let ctx = Context { prefix: p.clone(), suffix: s.into() };
+            let ctx = Context { prefix: p.clone(), suffix: s.into(), about: String::new() };
             let r = complete(link.clone(), None, ctx, |_| { first.lock().unwrap().get_or_insert(t.elapsed()); }).await.unwrap();
             println!("--- {:.1?}, первая строка {:.1?}\n{p}⟦{r}⟧", t.elapsed(), first.lock().unwrap());
         }

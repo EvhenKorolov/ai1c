@@ -20,6 +20,8 @@ static BUSY: Mutex<()> = Mutex::new(());
 pub struct Context {
     pub prefix: String,
     pub suffix: String,
+    /// Для чего пишут код: состав объекта.
+    pub about: String,
 }
 
 fn sleep(ms: u64) {
@@ -356,7 +358,7 @@ fn both(h: &mut impl Hands, wait: u64) -> Res<Context> {
         h.press(&[VK_LEFT])?;
     }
     match (prefix, suffix?) {
-        (Some(prefix), Some(suffix)) => Ok(Context { prefix, suffix }),
+        (Some(prefix), Some(suffix)) => Ok(Context { prefix, suffix, about: String::new() }),
         // Так отвечают пустой модуль и зависший конфигуратор. Текста в обоих случаях нет, и об этом скажут выше.
         (None, None) => Ok(Context::default()),
         _ => Err(SLOW.into()),

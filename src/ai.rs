@@ -249,7 +249,7 @@ pub fn completion(version: Option<&str>, ctx: &Context) -> (String, String) {
          Если дополнять нечего, верни пустой ответ.",
         platform_note(version)
     );
-    (system, format!("<модуль>\n{}<КАРЕТКА/>{}\n</модуль>", last_lines(&ctx.prefix, PREFIX_LINES), first_lines(&ctx.suffix, SUFFIX_LINES)))
+    (system, format!("{}<модуль>\n{}<КАРЕТКА/>{}\n</модуль>", ctx.about, last_lines(&ctx.prefix, PREFIX_LINES), first_lines(&ctx.suffix, SUFFIX_LINES)))
 }
 
 pub async fn complete(client: Client, model: String, version: Option<String>, ctx: Context) -> Result<String, String> {
@@ -282,7 +282,7 @@ mod tests {
     async fn completes_via_mock() {
         let api = anthropic::transport::mock::MockHttpClient::new();
         api.push_message(anthropic::types::messages::Message::mock("Сообщить(\"Привет\");"));
-        let r = complete(api.client(), "claude-opus-5-6".into(), None, Context { prefix: "А\n".into(), suffix: "".into() }).await;
+        let r = complete(api.client(), "claude-opus-5-6".into(), None, Context { prefix: "А\n".into(), suffix: "".into(), about: "".into() }).await;
         assert_eq!(r.unwrap(), "Сообщить(\"Привет\");");
     }
 }

@@ -108,7 +108,7 @@ function signatureOf(v) {
 }
 
 function hints(monaco, names) {
-  const L = monaco.languages, arg = (model, pos) => ({ text: model.getValue(1), title: Outer.title(model) ?? Code.context(), line: pos.lineNumber - 1, col: pos.column - 1 });
+  const L = monaco.languages, arg = (model, pos) => ({ text: model.getValue(1), title: Outer.title(model) ?? Code.context(), file: !Outer.title(model) || /^Внешн/.test(Outer.title(model)) ? Code.nearfile() : '', line: pos.lineNumber - 1, col: pos.column - 1 });
   const ask = (what, model, pos) => call(what, arg(model, pos)).catch(() => null);
   const mine = model => model.getLanguageId() === 'bsl';
   L.registerCompletionItemProvider('bsl', {

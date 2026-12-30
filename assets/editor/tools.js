@@ -60,7 +60,7 @@ const Meta = (() => {
       b.disabled = false;
     };
     const object = ['Справочник', 'Документ', 'Обработка', 'Отчет'].includes(k), set = ['РегистрСведений', 'РегистрНакопления'].includes(k);
-    const start = ctx => { localStorage.setItem('draftctx', ctx); send({ type: 'draft' }); };
+    const start = ctx => { localStorage.setItem('draftctx', JSON.stringify({ title: ctx, file: '' })); send({ type: 'draft' }); };
     box.replaceChildren(...[
       el('div.name', {}, el('span.badge', { 'data-tint': k.startsWith('Регистр') ? 'green' : 'blue' }, icon(k.startsWith('Регистр') ? 'data' : 'file', 20)), el('div', {}, el('b', { text: name }), el('small', { text: [k, o.title !== name && o.title, flags].filter(Boolean).join(', ') }))),
       el('div.row', {}, el('button.small', { onclick: usage }, icon('search', 14), 'Где используется'), (object || set) && el('button.small', { title: 'Новый код с подсказками по реквизитам этого объекта', onclick: () => start(`${k} ${name}: ${object ? 'Модуль объекта' : 'Модуль набора записей'}`) }, icon('plus', 14), object ? 'Писать модуль объекта' : 'Писать модуль набора')),

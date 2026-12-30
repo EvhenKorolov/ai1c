@@ -226,7 +226,7 @@ fn direct(s: &Scope, m: &Method) -> (Vec<Hit>, Vec<Advice>) {
                 }
             } else if depth > 0 && matches!(low, "найти" | "найтистроки") {
                 let o = owner();
-                let table = o.is("ТаблицаЗначений") || o.names.iter().any(|n| n.contains("ТабличнаяЧасть"));
+                let table = o.is("ТаблицаЗначений") || o.names.iter().any(|n| n.contains("ТабличнаяЧасть") || n == "ДанныеФормыКоллекция");
                 let name = raw(i - 2).to_owned();
                 let indexed = (m.body..m.to.min(t.len())).any(|k| word(k) == "индексы" && k > 1 && t[k - 2].low == name.to_lowercase());
                 if table && !indexed && o.is("ТаблицаЗначений") {

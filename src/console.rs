@@ -825,6 +825,38 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    /// Состав справочника из базы: до изменения и после того, как конфигурацию обновили при открытой базе.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "нужны 1С, файловая база в AI1C_BASE и объект в AI1C_OBJECT"]
+    async fn real_live() {
+        let exe = onec::platform(None).unwrap();
+        let c = Console::default();
+        let object = std::env::var("AI1C_OBJECT").unwrap();
+        let list = [object.split_once('.').map(|(k, n)| (k.to_owned(), n.to_owned())).unwrap()];
+        for turn in 0..2 {
+            c.open(&exe, &std::env::var("AI1C_BASE").unwrap()).unwrap();
+            let t = Instant::now();
+            while c.state()["state"] != "on" {
+                assert!(t.elapsed() < Duration::from_secs(40), "{}", c.state());
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            // Между двумя вопросами конфигурацию меняют снаружи.
+            for n in 0..2 {
+                let t = Instant::now();
+                let v = c.code(None, Run { text: crate::meta::ask(&list), at: 0, args: vec![], rollback: true, limit: 1, timed: false, client: Some(false) }).await.unwrap();
+                println!("--- {turn}.{n} {:?}\n{v}", t.elapsed());
+                let said = v["messages"].as_array().unwrap().iter().filter_map(|m| m.as_str()).collect::<Vec<_>>().join("\n");
+                println!("{:?}", crate::meta::learn(None, &said));
+                if let (0, 0, Ok(go)) = (turn, n, std::env::var("AI1C_CHANGE")) {
+                    let s = std::process::Command::new("pwsh").args(["-NoProfile", "-File", &go]).output().unwrap();
+                    println!("{}", String::from_utf8_lossy(&s.stdout));
+                }
+            }
+            c.close();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    }
+
     /// «Не ждать» на долгом коде: база остаётся подключённой, следующий запуск дожидается своей очереди.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "нужны 1С и файловая база в AI1C_BASE"]

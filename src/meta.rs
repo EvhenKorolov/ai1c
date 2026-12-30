@@ -53,7 +53,7 @@ pub struct Object {
 }
 
 /// Вид объекта: имя в языке, папка выгрузки, начало типа в XML.
-const KINDS: [(&str, &str, &str); 17] = [
+const KINDS: [(&str, &str, &str); 19] = [
     ("Справочник", "Catalogs", "Catalog"),
     ("Документ", "Documents", "Document"),
     ("Перечисление", "Enums", "Enum"),
@@ -71,7 +71,20 @@ const KINDS: [(&str, &str, &str); 17] = [
     ("Обработка", "DataProcessors", "DataProcessor"),
     ("Константа", "Constants", "Constant"),
     ("ЖурналДокументов", "DocumentJournals", "DocumentJournal"),
+    // В выгрузке конфигурации их нет, состав читает модуль around.
+    ("ВнешняяОбработка", "", "ExternalDataProcessor"),
+    ("ВнешнийОтчет", "", "ExternalReport"),
 ];
+
+/// Папки выгрузки с объектами.
+pub fn folders() -> impl Iterator<Item = &'static str> {
+    KINDS.iter().map(|k| k.1).filter(|d| !d.is_empty())
+}
+
+/// Вид по имени из XML: «Catalog» это «Справочник».
+pub fn kind_en(en: &str) -> Option<&'static str> {
+    KINDS.iter().find(|k| k.2 == en).map(|k| k.0)
+}
 
 /// Коллекции менеджеров: «Справочники» и вид, к которому они ведут.
 pub const MANAGERS: [(&str, &str); 17] = [
@@ -88,7 +101,7 @@ pub fn kind_of(ty: &str) -> Option<&'static str> {
 }
 
 /// «cfg:CatalogRef.Валюты» в «СправочникСсылка.Валюты».
-fn type_name(root: &Path, t: &str, depth: u8) -> Vec<String> {
+pub fn type_name(root: &Path, t: &str, depth: u8) -> Vec<String> {
     let t = t.split_once(':').map_or(t, |x| x.1).trim();
     let one = |s: &str| vec![s.to_owned()];
     match t {
@@ -132,7 +145,7 @@ fn head_name(h: &str) -> Option<String> {
     Some(format!("{ru}{tail}"))
 }
 
-fn parse(root: &Path, kind: &str, name: &str, xml: &str) -> Object {
+pub fn parse(root: &Path, kind: &str, name: &str, xml: &str) -> Object {
     let re = regex::Regex::new(
         r"<(Attribute|Dimension|Resource|EnumValue|TabularSection|AccountingFlag|ExtDimensionAccountingFlag|AddressingAttribute)\b[^>]*[^/]>|<(/TabularSection|/Properties)>|<Name>([^<]*)</Name>|<v8:content>([^<]*)</v8:content>|<v8:Type(?:Set)?>([^<]*)</v8:Type(?:Set)?>|<(?:Form|Template)>([^<]*)</(Form|Template)>",
     )
@@ -213,16 +226,133 @@ fn parse(root: &Path, kind: &str, name: &str, xml: &str) -> Object {
 type Cache = HashMap<(PathBuf, String), Option<Arc<Object>>>;
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 
+/// Состав, прочитанный из подключённой базы. Он новее выгрузки, пока её не обновят.
+static LIVE: Mutex<Option<HashMap<String, Arc<Object>>>> = Mutex::new(None);
+
+pub fn live(kind: &str, name: &str) -> Option<Arc<Object>> {
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&format!("{kind}.{name}").to_lowercase()).cloned()
+}
+
+/// Код для консоли: что база знает о себе и состав объектов, строками.
+pub fn ask(objects: &[(String, String)]) -> String {
+    let head = "Результат = \"К\" + Символы.Таб + Метаданные.Имя + Символы.Таб + ?(КонфигурацияИзменена(), \"да\", \"нет\") + Символы.Таб + ?(КонфигурацияБазыДанныхИзмененаДинамически(), \"да\", \"нет\") + Символы.ПС;\n";
+    let body: String = objects.iter().filter_map(|(k, n)| ask_one(k, n)).collect();
+    format!("{head}{body}Сообщить(Результат);")
+}
+
+/// Состав одного объекта. Виды и имена проверены, в текст попадают только они.
+fn ask_one(kind: &str, name: &str) -> Option<String> {
+    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    let parts: &[&str] = match kind {
+        "Справочник" | "Документ" | "ПланВидовХарактеристик" | "ПланСчетов" | "ПланВидовРасчета" | "БизнесПроцесс" | "Задача" | "ПланОбмена" | "Отчет" | "Обработка" => &["Реквизиты", "ТабличныеЧасти"],
+        "РегистрСведений" | "РегистрНакопления" | "РегистрБухгалтерии" | "РегистрРасчета" => &["Измерения", "Ресурсы", "Реквизиты"],
+        _ => return None,
+    };
+    let row = |list: &str, mark: &str, inner: &str| {
+        format!(
+            "Для Каждого Р Из {list} Цикл\n\tТипы = \"\";\n\tДля Каждого Т Из Р.Тип.Типы() Цикл\n\t\tМ = Метаданные.НайтиПоТипу(Т);\n\t\tИмяТипа = \"\";\n\t\tЕсли М <> Неопределено Тогда ИмяТипа = М.ПолноеИмя();\n\t\tИначеЕсли Т = Тип(\"Строка\") Тогда ИмяТипа = \"Строка\";\n\t\tИначеЕсли Т = Тип(\"Число\") Тогда ИмяТипа = \"Число\";\n\t\tИначеЕсли Т = Тип(\"Дата\") Тогда ИмяТипа = \"Дата\";\n\t\tИначеЕсли Т = Тип(\"Булево\") Тогда ИмяТипа = \"Булево\";\n\t\tИначеЕсли Т = Тип(\"ХранилищеЗначения\") Тогда ИмяТипа = \"ХранилищеЗначения\";\n\t\tИначеЕсли Т = Тип(\"УникальныйИдентификатор\") Тогда ИмяТипа = \"УникальныйИдентификатор\";\n\t\tКонецЕсли;\n\t\tТипы = Типы + ИмяТипа + \",\";\n\tКонецЦикла;\n\tРезультат = Результат + \"{mark}\" + Символы.Таб + Р.Имя + Символы.Таб + СтрЗаменить(СтрЗаменить(Р.Синоним, Символы.ПС, \" \"), Символы.Таб, \" \") + Символы.Таб + Типы + Символы.ПС;\n{inner}КонецЦикла;\n"
+        )
+    };
+    let mut code = format!("О = Метаданные.НайтиПоПолномуИмени(\"{kind}.{name}\");\nЕсли О <> Неопределено Тогда\nРезультат = Результат + \"О\" + Символы.Таб + О.Имя + Символы.Таб + СтрЗаменить(О.Синоним, Символы.ПС, \" \") + Символы.Таб + \"{kind}\" + Символы.ПС;\n");
+    for p in parts {
+        code += &match *p {
+            "ТабличныеЧасти" => format!("Для Каждого Ч Из О.ТабличныеЧасти Цикл\nРезультат = Результат + \"Ч\" + Символы.Таб + Ч.Имя + Символы.Таб + СтрЗаменить(Ч.Синоним, Символы.ПС, \" \") + Символы.ПС;\n{}КонецЦикла;\n", row("Ч.Реквизиты", "Т", "")),
+            "Измерения" => row("О.Измерения", "И", ""),
+            "Ресурсы" => row("О.Ресурсы", "Р", ""),
+            _ => row("О.Реквизиты", "А", ""),
+        };
+    }
+    Some(code + "КонецЕсли;\n")
+}
+
+/// Что рассказала база.
+#[derive(Debug, Default, PartialEq, serde::Serialize)]
+pub struct Told {
+    /// У каких объектов изменился состав.
+    pub new: Vec<String>,
+    /// База другой конфигурации, чем выгрузка: её составу не верим.
+    pub alien: Option<String>,
+    /// Изменения сохранены в конфигураторе, но к базе не применены.
+    pub unapplied: bool,
+    /// Базу обновили после подключения, этот сеанс видит прежний состав.
+    pub old: bool,
+}
+
+/// Принять ответ базы на вопрос из `ask`.
+pub fn learn(root: Option<&Path>, said: &str) -> Result<Told, String> {
+    const BAD: &str = "База ответила не то, что ожидалось";
+    let mut lines = said.lines().map(|l| l.split('\t').collect::<Vec<_>>());
+    let head = lines.next().filter(|l| l.len() == 4 && l[0] == "К").ok_or(BAD)?;
+    let mut told = Told { unapplied: head[2] == "да", old: head[3] == "да", ..Default::default() };
+    // Состав из чужой базы только запутает.
+    let own = root.and_then(|r| project::read(&r.join("Configuration.xml")).ok()).and_then(|x| Some(x.split_once("<Name>")?.1.split_once("</Name>")?.0.to_owned()));
+    if own.is_some_and(|n| n.to_lowercase() != head[1].to_lowercase()) {
+        told.alien = Some(head[1].to_owned());
+        return Ok(told);
+    }
+    let mut found: Vec<Object> = vec![];
+    for l in lines {
+        let get = |i: usize| l.get(i).copied().unwrap_or("").to_owned();
+        if l[0] == "О" {
+            found.push(Object { kind: get(3), name: get(1), title: get(2), ..Default::default() });
+            continue;
+        }
+        let list = get(3);
+        let types = list.split(',').filter(|t| !t.is_empty()).map(|t| match t.split_once('.') {
+            Some((k, n)) => format!("{k}Ссылка.{n}"),
+            None => t.to_owned(),
+        });
+        let attr = Attr { name: get(1), title: get(2), types: types.collect() };
+        let Some(o) = found.last_mut() else { continue };
+        match l[0] {
+            "И" => o.dims.push(attr),
+            "Р" => o.res.push(attr),
+            "А" => o.attrs.push(attr),
+            "Ч" => o.sections.push(Section { name: get(1), title: get(2), attrs: vec![] }),
+            "Т" => o.sections.last_mut().ok_or(BAD)?.attrs.push(attr),
+            _ => {}
+        }
+    }
+    let names = |o: &Object| {
+        let one = |a: &Attr| {
+            let mut t = a.types.clone();
+            t.sort();
+            format!("{}:{}", a.name, t.join("|"))
+        };
+        let mut n: Vec<String> = o.dims.iter().chain(&o.res).chain(&o.attrs).map(one).chain(o.sections.iter().flat_map(|s| std::iter::once(s.name.clone()).chain(s.attrs.iter().map(|a| format!("{}.{}", s.name, one(a)))))).collect();
+        n.sort();
+        n
+    };
+    for new in found {
+        let was = live(&new.kind, &new.name).or_else(|| object(root?, &new.kind, &new.name));
+        if was.as_ref().is_some_and(|w| names(w) == names(&new)) {
+            continue;
+        }
+        told.new.push(format!("{} {}", new.kind, new.name));
+        // Формы, движения и предопределённые остаются из выгрузки.
+        let o = Object { dims: new.dims, res: new.res, attrs: new.attrs, sections: new.sections, kind: new.kind, name: new.name, title: new.title, ..was.as_deref().cloned().unwrap_or_default() };
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(format!("{}.{}", o.kind, o.name).to_lowercase(), Arc::new(o));
+    }
+    Ok(told)
+}
+
 pub fn forget() {
+    crate::around::forget();
+    *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Объект выгрузки по виду и имени.
 pub fn object(root: &Path, kind: &str, name: &str) -> Option<Arc<Object>> {
-    let (ru, dir, _) = KINDS.iter().find(|k| k.0.to_lowercase() == kind.to_lowercase())?;
+    let (ru, dir, _) = KINDS.iter().find(|k| k.0.to_lowercase() == kind.to_lowercase() && !k.1.is_empty())?;
     // Имя приходит из текста: только буквы, цифры и подчёркивание, в сторону от папки не уйти.
     if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
         return None;
+    }
+    if let Some(o) = live(ru, name) {
+        return Some(o);
     }
     let key = (root.to_owned(), format!("{ru}.{name}").to_lowercase());
     if let Some(o) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().get(&key) {
@@ -447,6 +577,29 @@ pub mod tests {
         assert_eq!(names("Документ.Заказ.Товары"), ["Ссылка", "НомерСтроки", "Номенклатура", "Количество"]);
         assert!(names("РегистрСведений.Цены").contains(&"Период".into()) && !names("РегистрСведений.Цены").contains(&"Регистратор".into()));
         assert_eq!(object(&root, "Перечисление", "Статусы").unwrap().values[0].name, "Новый");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Состав из подключённой базы: новый реквизит виден сразу, без обновления выгрузки.
+    #[test]
+    fn learns_from_base() {
+        let _alone = alone();
+        let root = sample("live");
+        forget();
+        let one = |k: &str, n: &str| ask(&[(k.to_owned(), n.to_owned())]);
+        assert!(one("Справочник", "Склады").contains("Справочник.Склады") && !one("Справочник", "А\");Удалить(").contains("Удалить") && !one("Перечисление", "Статусы").contains("Статусы"));
+        let said = "К\tТорговля\tда\tнет\nО\tНоменклатура\tТовары\tСправочник\nА\tАртикул\tАртикул (син)\tСтрока,\nА\tПоставщик\t\tСправочник.Контрагенты,\n";
+        assert_eq!(learn(Some(&root), said).unwrap(), Told { unapplied: true, ..Default::default() });
+        let more = format!("{said}А\tБренд\tБренд\tСтрока,Справочник.Склады,\nЧ\tШтрихкоды\tШтрихкоды\nТ\tКод\t\tЧисло,\n");
+        assert_eq!(learn(Some(&root), &more).unwrap().new, ["Справочник Номенклатура"]);
+        assert!(learn(Some(&root), &more).unwrap().new.is_empty());
+        let o = object(&root, "Справочник", "номенклатура").unwrap();
+        assert_eq!((o.attrs[2].types.join("|"), o.sections[0].attrs[0].name.as_str()), ("Строка|СправочникСсылка.Склады".into(), "Код"));
+        assert_eq!(learn(Some(&root), "К\tДругая\tнет\tда\nО\tНоменклатура\t\tСправочник").unwrap(), Told { alien: Some("Другая".into()), old: true, ..Default::default() });
+        assert!(learn(Some(&root), "ошибка").is_err());
+        // Новая выгрузка главнее.
+        forget();
+        assert_eq!(object(&root, "Справочник", "Номенклатура").unwrap().attrs.len(), 2);
         std::fs::remove_dir_all(root).unwrap();
     }
 

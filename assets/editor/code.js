@@ -256,6 +256,7 @@ const Code = (() => {
     t.seen = true;
     say('');
     send({ type: 'front', title, base, writable, draft });
+    Near.front(t);
     const offers = t.offers;
     t.offers = [];
     if (offers.length) propose(offers); else check();
@@ -382,11 +383,11 @@ const Code = (() => {
   const count = l => notes.filter(n => l < 3 ? n.level === l : n.level >= 3).length;
   function refresh() {
     if (!open || !editor) return;
-    const n = hunks.length, changed = text() !== base, ctx = localStorage.getItem('draftctx') || '';
+    const n = hunks.length, changed = text() !== base;
     if (draft && !me.extra && !n) localStorage.setItem('draft', text());
     if ((!draft || me.extra) && !keeping) keeping = setTimeout(keep, 400);
     strip();
-    $('title').textContent = draft ? title + (ctx ? ` · ${ctx}` : '') : title + (changed ? ' •' : '');
+    $('title').textContent = draft ? title : title + (changed ? ' •' : '');
     $('title').title = draft ? me.extra ? 'Черновик. Если закрыть вкладку, его можно вернуть' : 'Черновик хранится в помощнике, пока вы его не очистите' : writable ? title : title + ', только просмотр';
     $('offer').hidden = !n;
     const gain = before !== null && perf && before !== perf.score ? `, скорость: ${before} → ${perf.score}` : '';
@@ -440,6 +441,7 @@ const Code = (() => {
         editor.setModel(blank);
         draw();
         send({ type: 'shut' });
+        Near.front(null);
         drawContext();
       }
     }
@@ -459,14 +461,14 @@ const Code = (() => {
   }
   const run = id => { editor.focus(); editor.getAction(id)?.run(); };
   function more(e) {
-    const free = !locked() && !hunks.length, ctx = localStorage.getItem('draftctx');
+    const free = !locked() && !hunks.length;
     openMenu(e.currentTarget, [
       ['chat', 'Список методов', 'Ctrl+Alt+P', () => run('editor.action.quickOutline')], ['data', 'Запрос под курсором', 'Открыть на вкладке «Запрос»', () => Query.fromCode()], ['help', 'Справка по слову', 'Ctrl+F1', () => Syntax.word(word())],
       free && ['doc', 'Добавить описания', 'Комментарии к процедурам и функциям', () => job('describe')], free && ['bolt', 'Ускорить весь код', 'AI перепишет медленные места', () => faster(null)], ['spark', 'Дополнить код', 'Alt+\\', () => run('editor.action.inlineSuggest.trigger')],
       'Вид', ['bookmark', 'Закладка на этой строке', 'Alt+F2, или щелчок слева от номера строки', () => Writing.toggle()], ['bookmark', 'Список закладок', 'Подписи, описания, переход', () => { panel = asked = true; ptab = 'marks'; refresh(); }],
       ['split', 'Карта кода справа', 'Видна, когда окно достаточно широкое', () => Writing.flip(), Writing.map()], ['minus', 'Свернуть методы', 'Видны только заголовки', () => Writing.folded()], ['plus', 'Развернуть всё', 'Ctrl+K, Ctrl+J', () => run('editor.unfoldAll')], 'Файл',
       ['folder', 'Открыть файл', 'Код .bsl попадёт к каретке', () => call('load').then(t => { if (t !== null) add(t); }).catch(e => say(e.message, true))], ['save', 'Сохранить в файл', '', () => call('save', { text: text(), name: 'Код.bsl' }).then(n => { if (n) say('Сохранено: ' + n); }).catch(e => say(e.message, true))],
-      ['plus', 'Новая вкладка', 'Чистый лист рядом с открытым кодом', () => sheet()], idle() && (localStorage.getItem('draft') || '').trim() && ['undo', 'Открыть черновик', 'Код, который вы писали раньше', () => send({ type: 'draft' })], draft && ctx && ['close', 'Сбросить контекст', ctx, () => { localStorage.removeItem('draftctx'); check(); refresh(); }],
+      ['plus', 'Новая вкладка', 'Чистый лист рядом с открытым кодом', () => sheet()], idle() && (localStorage.getItem('draft') || '').trim() && ['undo', 'Открыть черновик', 'Код, который вы писали раньше', () => send({ type: 'draft' })],
       draft && free && ['trash', 'Очистить черновик', 'Вернуть можно через Ctrl+Z', () => { editor.pushUndoStop(); editor.executeEdits('ai1c', [{ range: model.getFullModelRange(), text: '' }]); editor.pushUndoStop(); }]].filter(Boolean));
   }
   const word = () => { const s = editor.getSelection(); return s.isEmpty() ? model.getWordAtPosition(editor.getPosition())?.word || '' : model.getValueInRange(s).slice(0, 80); };
@@ -570,7 +572,7 @@ const Code = (() => {
   function look() {
     clearTimeout(looking);
     looking = setTimeout(async () => {
-      const n = ++looked, v = await call('look', { text: text(), title: Code.context() }).catch(() => null);
+      const n = ++looked, v = await call('look', { text: text(), title: Code.context(), file: Code.nearfile() }).catch(() => null);
       if (n !== looked || !open || !v) return;
       perf = v.perf;
       slips = v.slips.map(([l, c, len, t]) => ({ line: l + 1, col: c + 1, end_line: l + 1, end_col: c + 1 + len, level: 2, code: 'имена', text: t }));
@@ -730,7 +732,7 @@ const Code = (() => {
     // Для палитры: методы открытого кода и сами вкладки.
     outline: () => open && editor ? [...text().matchAll(METHOD)].map(m => ({ name: m[1], line: text().slice(0, m.index + m[0].length).split('\n').length })) : [],
     leaves: () => all.map(t => ({ title: label(t), on: t === me, go: () => { showTab('code'); to(t); } })),
-    theme, refresh, say, ghost, options, title: () => title, context: () => draft ? localStorage.getItem('draftctx') || '' : title, costs: () => open && perf ? perf.methods : [], repaint: () => { if (open && editor) { check(); refresh(); } },
+    theme, refresh, say, ghost, options, title: () => title, context: () => Near.now().title, nearfile: () => Near.now().file, recheck: () => { if (open && editor) check(); }, costs: () => open && perf ? perf.methods : [], repaint: () => { if (open && editor) { check(); refresh(); } },
     // Вызвать, когда Monaco загрузится.
     ready(f) { if (monaco) f(monaco); else { ready.push(f); load(); } },
     draft() { Code.open({ title: 'Новый код', text: localStorage.getItem('draft') || '', writable: true, draft: true, hunks: [] }); },

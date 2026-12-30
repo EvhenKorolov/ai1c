@@ -66,6 +66,7 @@ const Base = (() => {
   return {
     server, chip, guard, question, waiting, lim, past, files, remember, choose, on: () => now.state === 'on', working: () => now.state === 'on' && now.working, name: () => short(now.base), error: () => now.error, keep: () => keep, limit: () => limit,
     heard: f => heard.push(f),
+    again: () => now.base && open(now.base),
     // Выполнить, когда база подключена. Если нет, сначала предложить её выбрать.
     need(btn, f) { if (now.state === 'on') f(); else if (now.state === 'wait') then = f; else choose(btn, f); },
   };

@@ -320,7 +320,7 @@ impl App {
         self.answered = false;
         self.next_id += 1;
         self.tell(json!({"type": "lock"}));
-        Some((self.next_id, Asker { sh: self.sh.clone(), cfg, client, id: self.next_id, status: Default::default(), code: Default::default() }))
+        Some((self.next_id, Asker { sh: self.sh.clone(), cfg, client, id: self.next_id, status: Default::default(), code: Default::default(), near: self.near.clone() }))
     }
 
     pub(super) fn desk_title(&self) -> String {
@@ -569,6 +569,7 @@ impl App {
                     self.desk = Some(Desk { title, base, writable, draft });
                 }
             }
+            From::Near { title, file } => self.near = Some((title, file)),
             From::Toured => {
                 let mut c = self.sh.cfg.lock().unwrap();
                 c.toured = true;

@@ -1,7 +1,7 @@
 // Палитра: любое действие, метод открытого кода или объект конфигурации по Ctrl+Shift+P. И первое знакомство с панелью.
 'use strict';
 const Palette = (() => {
-  let box, input, list, rows = [], at = 0, count = 0, timer, back;
+  let box, input, list, rows = [], at = 0, count = 0, timer, back, wanted = null;
   const right = f => () => { if (S.view === 'chat') send({ type: 'view', v: 'split' }); f(); };
   const actions = () => [
     ...S.actions.map(([n, about], i) => [ACT[i], n, about, () => act(i), S.running]),
@@ -52,6 +52,7 @@ const Palette = (() => {
   function run(n) { const a = rows[n]; if (!a) return; hide(); a[3](); }
   function find() {
     const q = input.value.trim().toLowerCase(), n = ++count;
+    if (wanted) return objects(q, n);
     const parts = [['Действия', best(q, actions(), q ? 8 : 40)]];
     const leaves = Code.leaves();
     if (leaves.length > 1) parts.push(['Открытый код', best(q, leaves.filter(t => !t.on).map(t => ['code', t.title, '', right(t.go)]), 8)]);
@@ -71,9 +72,21 @@ const Palette = (() => {
       mark(keep);
     }, 160);
   }
+  // Выбор объекта конфигурации для другого места панели.
+  function objects(q, n) {
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      const v = await call('objects', { text: q }).catch(e => ({ list: [], bad: e.message })), f = wanted;
+      if (n !== count || box.hidden || !f) return;
+      const list = v.list.filter(([k]) => k !== 'ОбщийМодуль').slice(0, 40);
+      draw([['Объекты конфигурации', list.map(([k, name, title]) => ['tree', name, title && title !== name ? `${k}, ${title}` : k, () => f(k, name)])]]);
+      if (v.bad) $('pallist').replaceChildren(el('p', { text: v.bad }));
+    }, q ? 160 : 0);
+  }
   function hide() { if (!box || box.hidden) return; box.hidden = true; count++; if (back?.isConnected) back.focus(); }
-  function show() {
+  function show(pick) {
     if (S.compact) return;
+    wanted = typeof pick?.f === 'function' ? pick.f : null;
     if (!box) {
       input = el('input', { type: 'text', spellcheck: 'false', role: 'combobox', 'aria-expanded': 'true', 'aria-controls': 'pallist', placeholder: 'Действие, метод или объект конфигурации', 'aria-label': 'Что найти' });
       list = el('div', { id: 'pallist', role: 'listbox' });
@@ -91,6 +104,7 @@ const Palette = (() => {
       document.body.append(box);
     }
     back = document.activeElement;
+    input.placeholder = wanted ? pick.about : 'Действие, метод или объект конфигурации';
     box.hidden = false;
     input.value = '';
     find();
@@ -102,7 +116,7 @@ const Palette = (() => {
     e.stopPropagation();
     box && !box.hidden ? hide() : show();
   }, true);
-  return { show, hide };
+  return { show, hide, pick: (about, f) => show({ about, f }) };
 })();
 
 // Знакомство: несколько подсказок рядом с тем, о чём они говорят.

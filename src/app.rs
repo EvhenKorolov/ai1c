@@ -96,6 +96,9 @@ struct Desk {
     draft: bool,
 }
 
+/// Для чего пишут код: заголовок с объектом и прочитанный внешний файл.
+type Near = (String, String);
+
 /// Подсказки у каретки просим у сервера, только если своей модели для них нет.
 fn by_chat(c: &Config) -> bool {
     c.backend == Backend::Server && !crate::engine::models().contains(&c.local_completion)
@@ -424,6 +427,7 @@ pub struct App {
     made: Option<Box<Made>>,
     pub update: State,
     desk: Option<Desk>,
+    near: Option<Near>,
     /// Номер просьбы страницы, на которую отвечает модель.
     waiting: Option<u64>,
     /// Страница панели. None: WebView2 нет, рисуем сами.
@@ -522,6 +526,8 @@ pub struct Asker {
     status: Arc<Mutex<String>>,
     /// Код, который правит модель, и номер его первой строки в редакторе.
     code: Arc<Mutex<(String, usize)>>,
+    /// Объект, для которого пишут этот код.
+    near: Option<Near>,
 }
 
 impl Asker {
@@ -564,6 +570,13 @@ impl Asker {
         }
     }
 
+    /// Состав объекта, для которого пишут код.
+    async fn about(&self, local: bool) -> String {
+        let Some((title, file)) = self.near.clone() else { return String::new() };
+        let (root, limit) = (project_dir(&self.cfg), if local { self.cfg.room(2000) } else { 15_000 });
+        tokio::task::spawn_blocking(move || crate::around::facts(&title, &file, root.as_deref(), limit)).await.unwrap_or_default()
+    }
+
     /// Правка кода по просьбе: новый текст и пояснение.
     async fn edit(&self, code: &str, request: &str) -> Result<(String, String), String> {
         let sh = &self.sh;
@@ -573,12 +586,12 @@ impl Asker {
             sh.rt.spawn(async move { s.checker.warm().await });
         }
         let local = self.client.is_none();
-        let mut background = String::new();
+        let mut background = self.about(local).await;
         if let Some(root) = project_dir(&self.cfg) {
             let (q, limit) = (format!("{request}\n{code}"), if local { self.cfg.room(2500) } else { 20_000 });
             let (names, facts) = tokio::task::spawn_blocking(move || crate::project::related(&root, &q, limit)).await.unwrap_or_default();
             if !facts.is_empty() {
-                background = format!("Сведения из конфигурации, имена бери отсюда:\n{facts}\n\n");
+                background += &format!("Сведения из конфигурации, имена бери отсюда:\n{facts}\n\n");
             }
             if !names.is_empty() {
                 self.progress(Progress::Tool(format!("Из выгрузки: {names}")));
@@ -693,6 +706,7 @@ impl App {
             made: None,
             update: State::Idle,
             desk: None,
+            near: None,
             waiting: None,
             page,
             shown: Default::default(),
@@ -1018,6 +1032,10 @@ impl App {
             let limit = if client.is_none() { cfg.room(2000) } else { 12_000 };
             extra = samples::library().style(&question, limit).1;
         }
+        // Вопрос о коде из редактора: модель должна знать реквизиты его объекта.
+        let own = self.desk.as_ref().is_some_and(|d| names.iter().any(|n| n.starts_with(&format!("{}, строк", d.title))));
+        let near = self.near.clone().filter(|_| own && !matches!(self.mode, Some(Mode::Sample(_))));
+        let room = if client.is_none() { cfg.room(2000) } else { 15_000 };
         question.push_str(&text);
         self.msgs.push(Msg::User { text: title.map_or(text, str::to_owned), attached: names.join("; "), again: Some(Box::new(again)) });
         let project = project_dir(&cfg);
@@ -1028,6 +1046,10 @@ impl App {
         let (sh, p) = (self.sh.clone(), self.sh.clone());
         let (history, version) = (self.history.clone(), self.version.clone());
         let task = self.sh.rt.spawn(async move {
+            if let Some((title, file)) = near {
+                let root = project.clone();
+                extra += &tokio::task::spawn_blocking(move || crate::around::facts(&title, &file, root.as_deref(), room)).await.unwrap_or_default();
+            }
             let check = cfg.check && bsl::installed();
             if check {
                 // Сервер проверки запускается, пока модель пишет.
@@ -1145,7 +1167,7 @@ impl App {
                 let s = sh.clone();
                 sh.rt.spawn(async move { s.checker.warm().await });
             }
-            let asker = Asker { sh: sh.clone(), cfg: cfg.clone(), client, id, status: Default::default(), code: Default::default() };
+            let asker = Asker { sh: sh.clone(), cfg: cfg.clone(), client, id, status: Default::default(), code: Default::default(), near: None };
             let progress = |p: Progress| asker.progress(p);
             let ask = |q: make::Query| asker.clone().ask(q);
             let r = make::run(job, check.then_some(&sh.checker), progress, ask).await;
@@ -1188,9 +1210,10 @@ impl App {
         self.answered = false;
         self.next_id += 1;
         let id = self.next_id;
+        let near = self.near.clone().filter(|_| self.desk.as_ref().is_some_and(|d| d.title == code.title));
         let sh = self.sh.clone();
         let task = self.sh.rt.spawn(async move {
-            let asker = Asker { sh: sh.clone(), cfg: cfg.clone(), client, id, status: Default::default(), code: Default::default() };
+            let asker = Asker { sh: sh.clone(), cfg: cfg.clone(), client, id, status: Default::default(), code: Default::default(), near };
             let r = asker.edit(&code.text, &text).await;
             let mark = cfg.mark.then(|| (cfg.mark_template.clone(), Stamp::now()));
             sh.send(Ev::Edited(id, r.map(|(new, note)| Box::new((Review::new(code.title, code.text, &new, mark), note)))));
