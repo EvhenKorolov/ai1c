@@ -30,6 +30,7 @@ mod patch;
 mod pattern;
 mod perf;
 mod plan;
+mod platform;
 mod popup;
 mod project;
 mod query;

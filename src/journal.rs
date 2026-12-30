@@ -73,7 +73,7 @@ pub fn locate(base: &str) -> Result<PathBuf, String> {
 /// Журнал базы на сервере 1С этого же компьютера.
 fn cluster(name: &str) -> Option<PathBuf> {
     static BASE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"\{([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}),"([^"]+)","#).unwrap());
-    let roots = ["ProgramFiles", "ProgramFiles(x86)"].iter().filter_map(std::env::var_os).map(|d| PathBuf::from(d).join("1cv8\\srvinfo"));
+    let roots = crate::platform::homes().into_iter().map(|d| d.join("srvinfo"));
     roots.flat_map(|r| std::fs::read_dir(r).into_iter().flatten().flatten().map(|e| e.path())).find_map(|reg| {
         let list = project::read(&reg.join("1CV8Clst.lst")).ok()?;
         BASE.captures_iter(&list).filter(|c| c[2].to_lowercase() == name.to_lowercase()).map(|c| reg.join(&c[1]).join("1Cv8Log")).find(|p| holds(p))

@@ -17,6 +17,8 @@ const CATCH: &str = ";Исключение ИИ_Итог.Вставить(\"ИИ
 
 struct Link {
     dir: PathBuf,
+    /// Платформа, которой открыта база: ею же собираем обработки.
+    exe: PathBuf,
     base: String,
     since: Instant,
     /// Панель уже знает, что база открылась.
@@ -75,7 +77,7 @@ impl Console {
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }
-        let platform = exe.components().rev().nth(2).map(|c| c.as_os_str().to_string_lossy().into_owned()).unwrap_or_default();
+        let platform = crate::platform::tag(exe);
         let bridge = home.join(format!("ИИшница {VERSION} {platform}.epf"));
         if !bridge.is_file() {
             build_bridge(exe, &bridge)?;
@@ -87,8 +89,8 @@ impl Console {
             let _ = std::fs::remove_dir_all(&dir);
             return Err("Подключение отменено".into());
         }
-        start::launch("ENTERPRISE", base, &format!("/Execute \"{}\" /C \"ai1c={}\"", bridge.display(), dir.display()))?;
-        *self.link.lock().unwrap() = Some(Link { dir, base: base.to_owned(), since: Instant::now(), seen: false, looked: Instant::now(), ran: false, gone: Some(Instant::now()) });
+        start::launch(exe, "ENTERPRISE", base, &format!("/Execute \"{}\" /C \"ai1c={}\"", bridge.display(), dir.display()))?;
+        *self.link.lock().unwrap() = Some(Link { dir, exe: exe.to_owned(), base: base.to_owned(), since: Instant::now(), seen: false, looked: Instant::now(), ran: false, gone: Some(Instant::now()) });
         Ok(())
     }
 
@@ -531,7 +533,8 @@ impl Console {
         }
         let mut file = None;
         if kind != Kind::Text {
-            let exe = exe.ok_or("Платформа 1С не найдена")?;
+            let opened = self.link.lock().unwrap().as_ref().map(|l| l.exe.clone());
+            let exe = opened.or(exe).ok_or(crate::platform::NONE)?;
             let text = module(&r.text, &kind, &r.args, client, r.timed);
             let mark: String = {
                 use sha2::{Digest, Sha256};

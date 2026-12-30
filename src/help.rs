@@ -325,10 +325,6 @@ impl Help {
 
 static HELP: Mutex<Option<Arc<Help>>> = Mutex::new(None);
 
-fn version(exe: &Path) -> String {
-    exe.parent().and_then(Path::parent).and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-}
-
 /// Справка платформы, если уже прочитана.
 pub fn ready() -> Option<Arc<Help>> {
     HELP.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -336,7 +332,7 @@ pub fn ready() -> Option<Arc<Help>> {
 
 /// Прочитать справку платформы. Долго только в первый раз для каждой версии.
 pub fn load(exe: &Path, cache: &Path) -> Result<Arc<Help>, String> {
-    let v = version(exe);
+    let v = crate::platform::tag(exe);
     if let Some(h) = ready().filter(|h| h.version == v) {
         return Ok(h);
     }

@@ -439,24 +439,7 @@ fn run(exe: &Path, args: &str, log: &Path) -> Result<(), String> {
     Err(if lines.is_empty() { format!("1С завершилась с ошибкой {code}") } else { lines.join("\n") })
 }
 
-/// Установленная платформа: сперва та, в которой открыт конфигуратор.
-pub fn platform(host_exe: Option<PathBuf>) -> Option<PathBuf> {
-    let full = |p: PathBuf| Some(p.with_file_name("1cv8.exe")).filter(|p| p.is_file());
-    if let Some(p) = host_exe.and_then(full) {
-        return Some(p);
-    }
-    let mut all: Vec<(Vec<u32>, PathBuf)> = ["ProgramFiles", "ProgramFiles(x86)"]
-        .iter()
-        .filter_map(std::env::var_os)
-        .flat_map(|d| std::fs::read_dir(PathBuf::from(d).join("1cv8")).into_iter().flatten().flatten())
-        .filter_map(|e| {
-            let v: Vec<u32> = e.file_name().to_string_lossy().split('.').map(|n| n.parse().ok()).collect::<Option<_>>()?;
-            full(e.path().join("bin").join("1cv8.exe")).map(|p| (v, p))
-        })
-        .collect();
-    all.sort();
-    all.pop().map(|a| a.1)
-}
+pub use crate::platform::find as platform;
 
 static BUSY: Mutex<()> = Mutex::new(());
 
@@ -468,8 +451,7 @@ struct Workshop<'a> {
 
 impl<'a> Workshop<'a> {
     fn open(exe: &'a Path, work: &Path) -> Result<Self, String> {
-        let version = exe.components().rev().nth(2).map(|c| c.as_os_str().to_string_lossy().into_owned()).unwrap_or_default();
-        let me = Self { exe, dir: work.join(version) };
+        let me = Self { exe, dir: work.join(crate::platform::tag(exe)) };
         std::fs::create_dir_all(&me.dir).map_err(|e| e.to_string())?;
         let (base, empty) = (me.dir.join("base"), me.dir.join("empty"));
         if !base.join("1Cv8.1CD").is_file() || !empty.join("Configuration.xml").is_file() {

@@ -64,7 +64,7 @@ pub struct Server {
 impl Server {
     fn help(&mut self) -> Result<Arc<Help>, String> {
         if self.help.is_none() {
-            let exe = crate::onec::platform(None).ok_or("Платформа 1С на этом компьютере не найдена")?;
+            let exe = crate::onec::platform(None).ok_or(crate::platform::NONE)?;
             self.help = Some(help::load(&exe, &update::local())?);
         }
         Ok(self.help.clone().unwrap())

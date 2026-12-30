@@ -107,6 +107,8 @@ pub struct Config {
     pub voice: bool,
     /// Кнопка запуска 1С в панели.
     pub launch: bool,
+    /// Чем открывать базы, когда стоят и 1С, и BAF.
+    pub platform: crate::platform::Brand,
     /// Для этих моделей предложение скачать уже отклонено.
     pub skipped: String,
     /// Какой выбор установщика уже учтён.
@@ -162,6 +164,7 @@ impl Default for Config {
             auto_asked: false,
             voice: true,
             launch: true,
+            platform: Default::default(),
             skipped: String::new(),
             chosen: 0,
             project_dir: String::new(),
@@ -261,6 +264,7 @@ impl Config {
             Ok(text) => match toml::from_str::<Config>(&text) {
                 Ok(mut c) => {
                     c.clamp();
+                    crate::platform::choose(c.platform);
                     (c, None)
                 }
                 Err(e) => (Self::default(), Some(format!("Ошибка в config.toml, взяты настройки по умолчанию: {e}"))),
@@ -270,6 +274,7 @@ impl Config {
     }
 
     pub fn save(&self) -> Result<(), String> {
+        crate::platform::choose(self.platform);
         let path = Self::path();
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;

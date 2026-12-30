@@ -42,7 +42,7 @@ impl Shared {
         let me = self.clone();
         self.rt.spawn_blocking(move || {
             let Some(exe) = crate::onec::platform(me.dock.host().and_then(win::exe)) else {
-                return page.send(json!({"type": "help", "error": "Платформа 1С не найдена, подсказки по её типам недоступны"}));
+                return page.send(json!({"type": "help", "error": "Платформа 1С или BAF не найдена, подсказки по её типам недоступны"}));
             };
             page.send(match help::load(&exe, &update::local()) {
                 Ok(h) => json!({"type": "help", "version": h.version}),
@@ -143,7 +143,7 @@ impl Shared {
             "con.open" => {
                 let base = text("name");
                 self.rt.spawn_blocking(move || {
-                    let exe = crate::onec::platform(me.dock.host().and_then(win::exe)).ok_or("Платформа 1С не найдена".to_owned());
+                    let exe = crate::start::platform(&base, me.dock.host().and_then(win::exe)).ok_or(crate::platform::NONE.to_owned());
                     reply(exe.and_then(|e| me.console.open(&e, &base)).map(|_| Value::Null));
                 });
             }
@@ -211,13 +211,13 @@ impl Shared {
                     None => Ok(Value::Null),
                 });
             })),
-            "launch" => reply(if text("name").is_empty() { crate::start::launcher() } else { crate::start::launch("DESIGNER", &text("name"), "") }.map(|_| Value::Null)),
+            "launch" => reply(if text("name").is_empty() { crate::start::launcher() } else { crate::start::open(&text("name")) }.map(|_| Value::Null)),
             "folder" => drop(std::thread::spawn(move || reply(Ok(rfd::FileDialog::new().set_title("Папка файловой базы 1С").pick_folder().map_or(Value::Null, |p| json!(p)))))),
             "console" => {
                 let q = text("text");
                 self.rt.spawn_blocking(move || {
                     let run = || {
-                        let exe = crate::onec::platform(me.dock.host().and_then(win::exe)).ok_or("Платформа 1С не найдена")?;
+                        let exe = crate::onec::platform(me.dock.host().and_then(win::exe)).ok_or(crate::platform::NONE)?;
                         let (spec, code) = tools::console(&q);
                         let dir = win::documents().join(TITLE);
                         let out = (1..).map(|i| dir.join(if i == 1 { "ПроверкаЗапроса.epf".to_owned() } else { format!("ПроверкаЗапроса{i}.epf") })).find(|p| !p.exists()).unwrap();

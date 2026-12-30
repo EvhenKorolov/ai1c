@@ -1,6 +1,6 @@
 //! Запуск: список баз и сама 1С, единственная копия панели, наблюдатель, который открывает
 //! помощника вместе с конфигуратором.
-use crate::{onec, win};
+use crate::{onec, platform, win};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::os::windows::process::CommandExt;
@@ -22,6 +22,8 @@ const NAME: PCWSTR = w!("ai1c");
 pub struct Base {
     pub name: String,
     pub connect: String,
+    /// Версия платформы, если она указана у базы.
+    pub version: String,
 }
 
 /// Базы из списка запуска 1С.
@@ -34,9 +36,11 @@ fn parse(text: &str) -> Vec<Base> {
     let mut out: Vec<Base> = vec![];
     for l in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
         if let Some(n) = l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            out.push(Base { name: n.into(), connect: String::new() });
+            out.push(Base { name: n.into(), connect: String::new(), version: String::new() });
         } else if let (Some(c), Some(b)) = (l.strip_prefix("Connect="), out.last_mut()) {
             b.connect = c.into();
+        } else if let (Some(v), Some(b)) = (l.strip_prefix("Version="), out.last_mut()) {
+            b.version = v.into();
         }
     }
     // У папок списка строки соединения нет.
@@ -44,9 +48,10 @@ fn parse(text: &str) -> Vec<Base> {
     out
 }
 
-/// Окно запуска 1С: само выбирает нужную базе версию платформы.
-fn starter() -> Option<PathBuf> {
-    ["ProgramFiles", "ProgramFiles(x86)"].iter().filter_map(std::env::var_os).map(|d| PathBuf::from(d).join("1cv8\\common\\1cestart.exe")).find(|p| p.is_file())
+/// Платформа, которой открывать эту базу: 1С или BAF.
+pub fn platform(base: &str, host: Option<PathBuf>) -> Option<PathBuf> {
+    let version = bases().into_iter().find(|b| b.name == base).map(|b| b.version).unwrap_or_default();
+    platform::of_base(&version, host)
 }
 
 fn quoted(s: &str) -> String {
@@ -63,16 +68,21 @@ fn target(base: &str) -> String {
     format!("/IBName {}{}", quoted(base), connect.unwrap_or_default())
 }
 
-/// Открыть базу. `mode`: DESIGNER или ENTERPRISE, `extra`: остальные ключи.
-pub fn launch(mode: &str, base: &str, extra: &str) -> Result<(), String> {
-    let exe = starter().or_else(|| onec::platform(None)).ok_or("Платформа 1С:Предприятие не найдена. Установите её и попробуйте снова")?;
+/// Открыть базу. `exe`: чем, `mode`: DESIGNER или ENTERPRISE, `extra`: остальные ключи.
+pub fn launch(exe: &Path, mode: &str, base: &str, extra: &str) -> Result<(), String> {
+    let exe = platform::starter(exe).unwrap_or_else(|| exe.to_owned());
     std::process::Command::new(exe).raw_arg(format!("{mode} {} {extra}", target(base))).spawn().map(drop).map_err(|e| format!("1С не запустилась: {e}"))
 }
 
-/// Обычное окно запуска 1С со списком баз.
+/// Открыть базу в конфигураторе.
+pub fn open(base: &str) -> Result<(), String> {
+    launch(&self::platform(base, None).ok_or(platform::NONE)?, "DESIGNER", base, "")
+}
+
+/// Обычное окно запуска со списком баз.
 pub fn launcher() -> Result<(), String> {
-    let exe = starter().or_else(|| onec::platform(None)).ok_or("Платформа 1С:Предприятие не найдена. Установите её и попробуйте снова")?;
-    std::process::Command::new(exe).spawn().map(drop).map_err(|e| format!("1С не запустилась: {e}"))
+    let exe = platform::find(None).ok_or(platform::NONE)?;
+    std::process::Command::new(platform::starter(&exe).unwrap_or(exe)).spawn().map(drop).map_err(|e| format!("1С не запустилась: {e}"))
 }
 
 pub fn list() -> Value {
@@ -203,9 +213,10 @@ mod tests {
     use super::*;
     #[test]
     fn reads_base_list() {
-        let t = "\u{feff}[Торговля]\r\nConnect=File=\"C:\\Базы\\УТ\";\r\nID=1\r\n[Папка]\r\nFolder=/\r\n[ЕРП]\r\nConnect=Srvr=\"app1\";Ref=\"erp\";\r\n";
+        let t = "\u{feff}[Торговля]\r\nConnect=File=\"C:\\Базы\\УТ\";\r\nID=1\r\nVersion=8.3.19\r\n[Папка]\r\nFolder=/\r\n[ЕРП]\r\nConnect=Srvr=\"app1\";Ref=\"erp\";\r\n";
         let b = parse(t);
         assert_eq!(b.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Торговля", "ЕРП"]);
+        assert_eq!((b[0].version.as_str(), b[1].version.as_str()), ("8.3.19", ""));
         assert_eq!((place(&b[0].connect), place(&b[1].connect)), ("C:\\Базы\\УТ".into(), "app1, erp".into()));
         assert_eq!(target("База \"А\""), "/IBName \"База \"\"А\"\"\"");
         assert_eq!(target("C:\\Базы\\УТ"), "/F \"C:\\Базы\\УТ\"");

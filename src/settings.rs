@@ -3,6 +3,7 @@ use crate::app::{App, TITLE};
 use crate::config::{Backend, Config, DockMode, Theme};
 use crate::fetch::Step;
 use crate::hw::{self, Fit};
+use crate::platform::Brand;
 use crate::look::{self, FIELD, icon, small};
 use crate::update::{self, State};
 use crate::{ai, bsl, config, engine, patch, project, rules, samples, screens, secret, server, start, win};
@@ -48,6 +49,8 @@ pub struct Window {
     title: Option<bool>,
     /// Стоит ли наблюдатель в автозапуске Windows.
     auto: bool,
+    /// Стоят и 1С, и BAF.
+    both: bool,
     /// Файл правил на экране: откуда он, что в нём и что записано на диске.
     rules: Option<Sheet>,
     /// Подключение к серверу модели, пока его не сохранили.
@@ -78,7 +81,7 @@ struct Sheet {
 
 impl Default for Window {
     fn default() -> Self {
-        Self { open: false, since: None, tab: Tab::Model, pos: None, title: None, auto: false, rules: None, link: None, moved: None }
+        Self { open: false, since: None, tab: Tab::Model, pos: None, title: None, auto: false, both: false, rules: None, link: None, moved: None }
     }
 }
 
@@ -315,6 +318,7 @@ impl App {
     pub fn open_settings(&mut self, ctx: &egui::Context) {
         self.models = engine::models();
         self.settings.auto = start::registered();
+        self.settings.both = crate::platform::both();
         if self.settings.open {
             // Окно могло уйти под конфигуратор или остаться свёрнутым.
             ctx.send_viewport_cmd_to(id(), egui::ViewportCommand::Minimized(false));
@@ -431,6 +435,11 @@ impl App {
                 self.settings.auto = start::registered();
             }
             look::switch(ui, "Кнопка запуска конфигуратора", "Показывать в панели кнопку со списком баз 1С, пока конфигуратор не открыт", &mut c.launch, true);
+            if self.settings.both {
+                look::setting(ui, "Чем открывать базы", "На компьютере есть и 1С, и BAF. «Сама» смотрит на версию у базы и на открытый конфигуратор, а без них берёт 1С", |ui| {
+                    look::segmented(ui, &mut c.platform, &[(Brand::Auto, "Сама"), (Brand::Onec, "1С"), (Brand::Baf, "BAF")]);
+                });
+            }
         });
         let p = look::pal(ui);
         look::group(ui, "Перенос на другой компьютер", |ui| {
