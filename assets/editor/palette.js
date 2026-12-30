@@ -54,6 +54,8 @@ const Palette = (() => {
     const parts = [['Действия', best(q, actions(), q ? 8 : 40)]];
     const leaves = Code.leaves();
     if (leaves.length > 1) parts.push(['Открытый код', best(q, leaves.filter(t => !t.on).map(t => ['code', t.title, '', right(t.go)]), 8)]);
+    const marks = Writing.list();
+    if (marks.length) parts.push(['Закладки', best(q, marks.map(([l, t, m]) => ['bookmark', t.slice(0, 70), `${m ? m + ', ' : ''}строка ${l}`, right(() => { showTab('code'); Code.go(l); })]), 10)]);
     if (q.startsWith('/')) parts.push(['Команды чата', best(q, S.running ? [] : Slash.items(), 20)]);
     if (q) parts.push(['Методы открытого кода', best(q, Code.outline().map(m => ['code', m.name, `строка ${m.line}`, right(() => { showTab('code'); Code.go(m.line); })]), 12)]);
     // Точное начало имени метода нужнее, чем слово в описании действия.

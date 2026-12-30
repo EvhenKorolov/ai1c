@@ -41,7 +41,8 @@ function setupBsl(monaco, names) {
     comments: { lineComment: '//' },
     brackets: [['(', ')'], ['[', ']']],
     autoClosingPairs: [{ open: '(', close: ')' }, { open: '[', close: ']' }, { open: '"', close: '"', notIn: ['string', 'comment'] }],
-    folding: { markers: { start: /^\s*(#область|#region|(асинх\s+)?(процедура|функция)\s)/i, end: /^\s*(#конецобласти|#endregion|конецпроцедуры|конецфункции)/i } },
+    // Сворачивает writing.js, а эти слова дают подписи на карте кода.
+    folding: { markers: { start: /^\s*(#область|#region|(асинх\s+)?(процедура|функция|procedure|function)\s)/i, end: /^\s*(#конецобласти|#endregion|конецпроцедуры|конецфункции|endprocedure|endfunction)/i } },
     onEnterRules: [
       { beforeText: /^\s*\|.*$/, action: { indentAction: monaco.languages.IndentAction.None, appendText: '|' } },
       { beforeText: /^\s*(если|иначеесли|иначе|для|пока|попытка|исключение|процедура|функция|асинх)(?![\wа-яё])(?!.*конец)/i, action: { indentAction: monaco.languages.IndentAction.Indent } },

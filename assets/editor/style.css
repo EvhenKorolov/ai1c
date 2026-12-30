@@ -191,6 +191,12 @@ table { width:100%; border-collapse:collapse; font-size:13px; margin-top:5px; } 
 .monaco-editor, .monaco-diff-editor { user-select:text; outline:0; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation:none !important; transition:none !important; } #work .what { color:var(--ink); } }
 
+/* закладки и черта над методом */
+.mark { background:#4c8dff; -webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M6 3h12v18l-6-4.500L6 21z'/%3E%3C/svg%3E") center/13px no-repeat; }
+.monaco-editor .glyph-margin { cursor:pointer; } .mrule { border-top:1px solid var(--line); }
+.monaco-editor .minimap-shadow-visible { box-shadow:none !important; } .monaco-editor .minimap { border-left:1px solid var(--line); }
+.monaco-editor .suggest-widget, .monaco-editor .monaco-hover, .monaco-editor .parameter-hints-widget, .monaco-editor .find-widget, .quick-input-widget { border-radius:10px !important; }
+
 /* где работает AI */
 .ailine { background:linear-gradient(90deg,transparent,#ffbe1a30,transparent) 0 0/50% 100% no-repeat, #ffbe1a17; animation:sweep 1.6s linear infinite; }
 @keyframes sweep { from { background-position:-100% 0, 0 0; } to { background-position:200% 0, 0 0; } }

@@ -156,9 +156,11 @@ const Code = (() => {
     editor.changeViewZones(a => { h.zone = a.addZone({ afterLineNumber: h.end ? total : line - 1, heightInPx: 32 + h.old.length * height, domNode: box }); });
   }
   function setText(t) {
+    Writing.keep();
     quiet = true;
     [...hunks].forEach(drop);
     model.setValue(t);
+    Writing.restore();
     quiet = false;
   }
   // Показать предложение поверх текущего текста. Номера строк hunks относятся к прежнему тексту.
@@ -173,10 +175,12 @@ const Code = (() => {
       i = h.at + h.old.length;
     }
     out.push(...lines.slice(i));
+    Writing.keep();
     quiet = true;
     editor.pushUndoStop();
     editor.executeEdits('ai1c', [{ range: model.getFullModelRange(), text: out.join('\n') }]);
     editor.pushUndoStop();
+    Writing.restore();
     quiet = false;
     setMode('edit');
     list.forEach((h, k) => mark(h, place[k]));
@@ -200,8 +204,10 @@ const Code = (() => {
     }
     out.push(...lines.slice(i));
     [...hunks].forEach(drop);
+    Writing.keep();
     quiet = true;
     model.pushEditOperations([], [{ range: model.getFullModelRange(), text: out.join('\n') }], () => null);
+    Writing.restore();
     quiet = false;
     return list;
   }
@@ -235,6 +241,7 @@ const Code = (() => {
     me = t;
     ({ title, base, writable, draft, model } = t);
     editor.setModel(model);
+    Writing.show(model, label(t));
     editor.updateOptions({ readOnly: !writable });
     if (t.view) editor.restoreViewState(t.view); else editor.setScrollTop(0);
     state = 'wait';
@@ -449,6 +456,8 @@ const Code = (() => {
     openMenu(e.currentTarget, [
       ['chat', 'Список методов', 'Ctrl+Alt+P', () => run('editor.action.quickOutline')], ['data', 'Запрос под курсором', 'Открыть на вкладке «Запрос»', () => Query.fromCode()], ['help', 'Справка по слову', 'Ctrl+F1', () => Syntax.word(word())],
       free && ['doc', 'Добавить описания', 'Комментарии к процедурам и функциям', () => job('describe')], free && ['bolt', 'Ускорить весь код', 'AI перепишет медленные места', () => faster(null)], ['spark', 'Дополнить код', 'Alt+\\', () => run('editor.action.inlineSuggest.trigger')],
+      'Вид', ['bookmark', 'Закладка на этой строке', 'Alt+F2, или щелчок слева от номера строки', () => Writing.toggle()], ...Writing.list().slice(0, 12).map(([l, t, m]) => ['right', t.slice(0, 60), `${m ? m + ', ' : ''}строка ${l}`, () => go(l, 1)]),
+      ['split', 'Карта кода справа', 'Видна, когда окно достаточно широкое', () => Writing.flip(), Writing.map()], ['minus', 'Свернуть методы', 'Видны только заголовки', () => Writing.folded()], ['plus', 'Развернуть всё', 'Ctrl+K, Ctrl+J', () => run('editor.unfoldAll')], 'Файл',
       ['folder', 'Открыть файл', 'Код .bsl попадёт к каретке', () => call('load').then(t => { if (t !== null) add(t); }).catch(e => say(e.message, true))], ['save', 'Сохранить в файл', '', () => call('save', { text: text(), name: 'Код.bsl' }).then(n => { if (n) say('Сохранено: ' + n); }).catch(e => say(e.message, true))],
       ['plus', 'Новая вкладка', 'Чистый лист рядом с открытым кодом', () => sheet()], idle() && (localStorage.getItem('draft') || '').trim() && ['undo', 'Открыть черновик', 'Код, который вы писали раньше', () => send({ type: 'draft' })], draft && ctx && ['close', 'Сбросить контекст', ctx, () => { localStorage.removeItem('draftctx'); check(); refresh(); }],
       draft && free && ['trash', 'Очистить черновик', 'Вернуть можно через Ctrl+Z', () => { editor.pushUndoStop(); editor.executeEdits('ai1c', [{ range: model.getFullModelRange(), text: '' }]); editor.pushUndoStop(); }]].filter(Boolean));
@@ -573,10 +582,10 @@ const Code = (() => {
 
   // ---------- Monaco ----------
   const options = () => ({
-    automaticLayout: true, tabSize: 4, insertSpaces: false, detectIndentation: false, fontFamily: 'Consolas, monospace', fontSize: S.fonts?.[1] || 14, minimap: { enabled: false }, scrollBeyondLastLine: false, renderWhitespace: 'none',
+    automaticLayout: true, tabSize: 4, insertSpaces: false, detectIndentation: false, fontFamily: "'Cascadia Code', 'JetBrains Mono', Consolas, monospace", fontLigatures: false, lineHeight: 1.5, fontSize: S.fonts?.[1] || 14, minimap: { enabled: false }, scrollBeyondLastLine: false, renderWhitespace: 'none',
     unicodeHighlight: { ambiguousCharacters: false, invisibleCharacters: true }, wordBasedSuggestions: 'currentDocument', fixedOverflowWidgets: true, folding: true, lineNumbersMinChars: 4,
-    stickyScroll: { enabled: true, maxLineCount: 3 }, smoothScrolling: !calm.matches, cursorSmoothCaretAnimation: calm.matches ? 'off' : 'on', padding: { top: 8 },
-    bracketPairColorization: { enabled: false }, quickSuggestions: { other: true, comments: false, strings: true }, inlineSuggest: { enabled: true }, suggest: { showStatusBar: false, preview: false }, parameterHints: { enabled: true }, guides: { indentation: true }, renderLineHighlight: 'all', scrollbar: { verticalScrollbarSize: 10, horizontalScrollbarSize: 10 },
+    stickyScroll: { enabled: true, maxLineCount: 3 }, smoothScrolling: !calm.matches, cursorSmoothCaretAnimation: calm.matches ? 'off' : 'on', padding: { top: 10, bottom: 10 }, roundedSelection: true, cursorWidth: 2, acceptSuggestionOnEnter: 'smart',
+    bracketPairColorization: { enabled: false }, quickSuggestions: { other: true, comments: false, strings: true }, inlineSuggest: { enabled: true }, suggest: { showStatusBar: false, preview: false }, parameterHints: { enabled: true }, guides: { indentation: true, highlightActiveIndentation: true }, renderLineHighlight: 'all', scrollbar: { verticalScrollbarSize: 10, horizontalScrollbarSize: 10 },
   });
   function load() {
     if (load.done) return;
@@ -586,12 +595,14 @@ const Code = (() => {
     require(['vs/nls.messages.ru'], () => require(['vs/editor/editor.main'], m => {
       monaco = m;
       setupBsl(m, () => names);
+      Writing.folding(m);
       Outer.setup(m);
       setupQuery(m);
       Theme.setup(m);
       model = blank = leaf('');
       original = leaf('');
       editor = m.editor.create($('editor'), { ...options(), model, detectIndentation: false });
+      Writing.setup(m, editor, { quiet: () => quiet, locked, say, go: l => go(l, 1) });
       editor.onDidChangeModelContent(() => { if (!quiet) { check(); refresh(); drawContext(); } });
       let sel;
       editor.onDidChangeCursorSelection(() => { clearTimeout(sel); sel = setTimeout(() => { drawContext(); if (ptab === 'map' && !$('problems').hidden) drawMap(); }, 120); });

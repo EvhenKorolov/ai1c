@@ -229,7 +229,7 @@ fn notes(code: &str, found: &[Value], shift: usize) -> Vec<Note> {
             }
             let pos = |p: &Value| Some(((p["line"].as_u64()? as usize + 1).saturating_sub(shift).clamp(1, total), p["character"].as_u64()? as usize + 1));
             let ((line, col), (end_line, end_col)) = (pos(&d["range"]["start"])?, pos(&d["range"]["end"])?);
-            Some(Note { line, col, end_line, end_col, level: d["severity"].as_u64().unwrap_or(3) as u8, code: code.to_owned(), text: d["message"].as_str()?.trim().to_owned() })
+            Some(Note { line, col, end_line, end_col, level: d["severity"].as_u64().unwrap_or(3) as u8, code: code.to_owned(), text: plain(d["message"].as_str()?) })
         })
         .collect();
     let own = |line: usize, code: &str, text: String| Note { line, col: 1, end_line: line, end_col: 1000, level: 1, code: code.into(), text };
@@ -297,6 +297,28 @@ fn semicolons(code: &str, found: &[Value], shift: usize) -> String {
     lines.join("\n")
 }
 
+/// Сообщение разбора перечисляет внутренние имена лексем. Человеку и модели нужны слова языка.
+fn plain(text: &str) -> String {
+    let text = text.trim();
+    let Some((_, list)) = text.split_once("Ожидался один из следующих токенов:").or_else(|| text.split_once("Ожидался токен:")) else { return text.to_owned() };
+    const WORDS: [(&str, &str); 19] = [
+        ("THEN", "Тогда"), ("DO", "Цикл"), ("ENDDO", "КонецЦикла"), ("ENDIF", "КонецЕсли"), ("ENDTRY", "КонецПопытки"), ("EXCEPT", "Исключение"), ("ENDPROCEDURE", "КонецПроцедуры"), ("ENDFUNCTION", "КонецФункции"),
+        ("IN", "Из"), ("TO", "По"), ("EACH", "Каждого"), ("ELSE", "Иначе"), ("ELSIF", "ИначеЕсли"), ("IDENTIFIER", "имя"), ("DECIMAL", "число"), ("STRING", "строка"), ("EOF", "конец модуля"), ("EXPORT", "Экспорт"), ("<EOF>", "конец модуля"),
+    ];
+    let mut list: Vec<String> = list
+        .split(", ")
+        .map(|t| t.trim().trim_matches('\'').trim_end_matches("_KEYWORD"))
+        .filter(|t| !t.is_empty())
+        .map(|t| WORDS.iter().find(|w| w.0 == t).map_or(t, |w| w.1).to_owned())
+        .collect();
+    list.dedup();
+    let odd = list.iter().any(|t| t.len() > 2 && t.is_ascii());
+    if list.is_empty() || list.len() > 4 || odd {
+        return "1С не поймёт эту строку: проверьте запись и точку с запятой".into();
+    }
+    format!("Здесь ожидалось: {}", list.join(" или "))
+}
+
 fn problems(code: &str, found: &[Value], shift: usize) -> Vec<Problem> {
     let total = code.lines().count().max(1);
     let mut v: Vec<Problem> = found
@@ -308,9 +330,14 @@ fn problems(code: &str, found: &[Value], shift: usize) -> Vec<Problem> {
                 return None;
             }
             let line = (d["range"]["start"]["line"].as_u64()? as usize + 1).saturating_sub(shift).clamp(1, total);
-            Some(Problem { line, text: d["message"].as_str()?.trim().to_owned(), fix })
+            Some(Problem { line, text: plain(d["message"].as_str()?), fix })
         })
         .collect();
+    for (line, text) in lint::leftovers(code) {
+        // Одной понятной причины достаточно: остальное на этой строке её следствия.
+        v.retain(|p| p.line != line);
+        v.push(Problem { line, text, fix: true });
+    }
     for line in lint::unbalanced_queries(code) {
         // Сервер мог назвать тот же запрос сам, но без причины.
         v.push(Problem { line, text: "В тексте запроса не совпадает число открывающих и закрывающих скобок".into(), fix: true });
@@ -474,6 +501,16 @@ mod tests {
     use super::*;
     fn d(code: &str, line: u64, end: u64) -> Value {
         json!({"code": code, "message": "м", "range": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": end}}})
+    }
+    #[test]
+    fn speaks_plainly() {
+        let m = |l: &str| plain(&format!("Ошибка разбора исходного кода. Ожидался один из следующих токенов: {l}"));
+        assert_eq!(m("';', '#', '~', ENDPROCEDURE_KEYWORD, IF_KEYWORD, IDENTIFIER"), "1С не поймёт эту строку: проверьте запись и точку с запятой");
+        assert_eq!(m("THEN_KEYWORD, ')'"), "Здесь ожидалось: Тогда или )");
+        assert_eq!(plain(" Лишний пробел "), "Лишний пробел");
+        let c = "А = 1;\n... условие запроса;";
+        let v = problems(c, &[d("ParseError", 1, 3), d("ParseError", 1, 5)], 0);
+        assert!(v.len() == 1 && v[0].line == 2 && v[0].text.contains("многоточие"), "{v:?}");
     }
     #[test]
     fn reads_messages() {

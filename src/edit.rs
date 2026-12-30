@@ -15,15 +15,18 @@ pub const RULES: &str = "Изменения давай блоками SEARCH/REP
 - Чтобы добавить код, повтори соседнюю строку в SEARCH и в REPLACE и допиши рядом новые.\n\
 - Комментарии вида «изменено» и даты не добавляй: их ставит программа.";
 
-fn system() -> String {
+/// Образец показываем, только когда он нужен: небольшая модель переносит его в код целиком.
+const BATCH: &str = "Запрос в цикле замени одним запросом до цикла. Образец, имена таблиц и полей возьми из кода:\n\
+    Запрос = Новый Запрос;\nЗапрос.Текст =\n\"ВЫБРАТЬ\n|\tЦены.Номенклатура КАК Номенклатура,\n|\tЦены.Цена КАК Цена\n|ИЗ\n|\tРегистрСведений.ЦеныНоменклатуры.СрезПоследних(, Номенклатура В (&Массив)) КАК Цены\";\n\
+    Запрос.УстановитьПараметр(\"Массив\", Товары.ВыгрузитьКолонку(\"Номенклатура\"));\nТаблица = Запрос.Выполнить().Выгрузить();\n\
+    Для Каждого Строка Из Товары Цикл\n\tНайденная = Таблица.Найти(Строка.Номенклатура, \"Номенклатура\");\n\tЕсли Найденная <> Неопределено Тогда\n\t\tСтрока.Цена = Найденная.Цена;\n\tКонецЕсли;\nКонецЦикла;\n";
+
+fn system(batch: bool) -> String {
+    let batch = if batch { BATCH } else { "" };
     format!(
         "Ты правишь код модуля 1С:Предприятие 8.3 по просьбе разработчика. Меняй только то, о чём просят, остальное не трогай.\n\
          Код пиши на встроенном языке 1С с русскими ключевыми словами, отступ табуляцией. Не равно: <>. Каждая строка текста запроса начинается с |.\n\
-         Запрос в цикле убирай так:\n\
-         Массив = Товары.ВыгрузитьКолонку(\"Номенклатура\");\n\
-         ... условие запроса Номенклатура В (&Массив), Запрос.УстановитьПараметр(\"Массив\", Массив);\n\
-         Таблица = Запрос.Выполнить().Выгрузить();\n\
-         в цикле: Найденная = Таблица.Найти(Строка.Номенклатура, \"Номенклатура\"); Если Найденная <> Неопределено Тогда ... КонецЕсли;\n\
+         {batch}Пиши код целиком: без многоточий, заглушек и слов «ваш код здесь». Каждую переменную сначала задай, потом используй.\n\
          Имена объектов и реквизитов не выдумывай.\n{RULES}\n\
          После блоков одним-двумя предложениями скажи, что изменено."
     )
@@ -59,6 +62,10 @@ fn words(answer: &str) -> String {
     out.join("\n").trim().to_owned()
 }
 
+fn short(line: &str) -> String {
+    if line.chars().count() > 70 { line.chars().take(66).collect::<String>().trim_end().to_owned() + "…" } else { line.to_owned() }
+}
+
 /// Возвращает новый текст и пояснение.
 pub async fn run<F>(task: Task<'_>, checker: Option<&Checker>, progress: impl Fn(Progress), ask: impl Fn(Query) -> F) -> Result<(String, String), String>
 where
@@ -68,7 +75,8 @@ where
     if shown.len() != task.text.len() {
         progress(Progress::Tool("Модуль большой: модели показаны подходящие методы и список остальных".into()));
     }
-    let ask = |code: &str, request: String| ask(Query { system: system(), prompt: format!("{}Код:\n```bsl\n{code}\n```\n\n{request}", task.background), schema: None, one_block: false });
+    let batch = !lint::queries_in_loops(task.text).is_empty();
+    let ask = |code: &str, request: String| ask(Query { system: system(batch), prompt: format!("{}Код:\n```bsl\n{code}\n```\n\n{request}", task.background), schema: None, one_block: false });
     progress(Progress::Status("Готовлю правки".into()));
     let want = format!("Что сделать: {}", task.request);
     let mut answer = ask(&shown, want.clone()).await?;
@@ -89,7 +97,8 @@ where
         }
     };
     // Что чинится по точным правилам, на то модель времени не тратит.
-    new = crate::translate::mend(&lint::real_names(&new, task.text), task.text, task.root);
+    let names = |t: &str| lint::loop_names(&lint::real_names(t, task.text));
+    new = crate::translate::mend(&names(&new), task.text, task.root);
     let note = words(&answer);
     if new.trim_end() == task.text.trim_end() {
         return Ok((task.text.to_owned(), if note.is_empty() { "Модель не предложила изменений.".into() } else { note }));
@@ -104,7 +113,12 @@ where
     let fresh = |f: &[crate::bsl::Problem], text: &str| -> Vec<(String, String)> {
         let at = |t: &str, n: usize| t.lines().nth(n.saturating_sub(1)).unwrap_or("").trim().to_owned();
         let old: Vec<(String, String)> = before.iter().map(|p| (at(task.text, p.line), p.text.clone())).collect();
-        f.iter().filter(|p| p.fix).map(|p| (at(text, p.line), p.text.clone())).filter(|p| !old.contains(p)).collect()
+        let lost = if lint::lost_query(task.text).is_empty() { lint::lost_query(text) } else { vec![] };
+        let mut out: Vec<(String, String)> = f.iter().filter(|p| p.fix).map(|p| (at(text, p.line), p.text.clone())).chain(lost.into_iter().map(|(l, t)| (at(text, l), t))).filter(|p| !old.contains(p)).collect();
+        // Об одной строке достаточно сказать один раз.
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|p| seen.insert(p.clone()));
+        out
     };
     let mut fixed = false;
     let mut left = vec![];
@@ -126,14 +140,14 @@ where
         if let Ok((_, f)) = checker.check(&t).await
             && fresh(&f, &t).len() < left.len()
         {
-            (new, fixed) = (lint::real_names(&t, task.text), true);
+            (new, fixed) = (names(&t), true);
         }
     }
     let done = if fixed { "Ошибки правки исправлены. " } else { "" };
     progress(if left.is_empty() {
         Progress::Check(true, format!("{done}Проверка кода пройдена"))
     } else {
-        Progress::Check(false, format!("{done}Проверьте вручную: {}", left.iter().take(4).map(|(l, t)| format!("«{l}»: {t}")).collect::<Vec<_>>().join("; ")))
+        Progress::Check(false, format!("{done}Проверьте вручную: {}", left.iter().take(4).map(|(l, t)| format!("«{}»: {t}", short(l))).collect::<Vec<_>>().join("; ")))
     });
     Ok((new, note))
 }

@@ -65,7 +65,9 @@ const Theme = (() => {
       for (const [id, [, bg, fg, keyword, comment, string, number, directive, identifier, delimiter, base]] of Object.entries(THEMES)) {
         const light = LIGHT.includes(id), c = (k, to = fg) => '#' + mix(bg, to, k);
         const colors = { 'editor.background': '#' + bg, 'editor.foreground': '#' + fg, 'editorLineNumber.foreground': c(.42), 'editorLineNumber.activeForeground': c(.85), 'editor.lineHighlightBackground': c(.045), 'editor.lineHighlightBorder': '#00000000', 'editorStickyScroll.background': c(.03), 'editorStickyScrollHover.background': c(.08),
-          'editorCursor.foreground': '#' + fg, ...popups(id), 'editorGhostText.foreground': c(.5), 'editorIndentGuide.background1': c(.12), 'editorCodeLens.foreground': c(.55) };
+          'editorCursor.foreground': '#' + fg, ...popups(id), 'editorGhostText.foreground': c(.5), 'editorIndentGuide.background1': c(.12), 'editorCodeLens.foreground': c(.55),
+          'editorIndentGuide.activeBackground1': c(.34), 'editorGutter.background': '#' + bg, 'editorGutter.foldingControlForeground': c(.5), 'editor.foldBackground': c(.06), 'editorBracketMatch.background': c(.16), 'editorBracketMatch.border': '#00000000', 'editor.wordHighlightBackground': c(.12), 'editor.wordHighlightStrongBackground': c(.18), 'editorOverviewRuler.border': '#00000000',
+          'minimap.background': c(.02), 'minimapSlider.background': c(.5) + '22', 'minimapSlider.hoverBackground': c(.5) + '3a', 'minimapSlider.activeBackground': c(.5) + '4a', 'scrollbar.shadow': '#00000000', 'scrollbarSlider.background': c(.5) + '3a', 'scrollbarSlider.hoverBackground': c(.5) + '66', 'scrollbarSlider.activeBackground': c(.5) + '88' };
         if (!base) colors['editor.selectionBackground'] = '#' + mix(bg, light ? '3b82f6' : '5b9bf0', light ? .24 : .36);
         monaco.editor.defineTheme('ai1c-' + id, { base: base || (light ? 'vs' : 'vs-dark'), inherit: true, colors,
           rules: Object.entries({ keyword, comment, string, number, directive, identifier, delimiter }).map(([token, foreground]) => ({ token, foreground })) });
