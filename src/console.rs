@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant, SystemTime};
 
 const MODULE: &str = include_str!("../assets/console/Module.bsl");
-const VERSION: &str = "7";
+const VERSION: &str = "8";
 /// Код человека стоит в попытке, чтобы после ошибки показать, до чего дошли переменные.
 const TRY: &str = "Попытка ";
 const CATCH: &str = ";Исключение ИИ_Итог.Вставить(\"ИИ_Ошибка\", ПодробноеПредставлениеОшибки(ИнформацияОбОшибке())); КонецПопытки;\n";
@@ -175,23 +175,23 @@ impl Console {
 
     /// Передать задание и дождаться ответа. Файл ответа с данными базы сразу удаляется.
     pub async fn run(&self, job: &Value, file: Option<&Path>) -> Result<Value, String> {
-        self.send(job, file, false).await
+        self.send(job, file, "run").await
     }
 
-    async fn send(&self, job: &Value, file: Option<&Path>, client: bool) -> Result<Value, String> {
+    async fn send(&self, job: &Value, file: Option<&Path>, how: &str) -> Result<Value, String> {
         let dir = self.dir().filter(|_| self.state()["state"] == "on").ok_or("База не подключена")?;
         if self.busy.swap(true, SeqCst) {
             return Err("Прошлый запуск ещё не закончился".into());
         }
         self.stop.store(false, SeqCst);
-        let r = self.wait(&dir, job, file, client).await;
+        let r = self.wait(&dir, job, file, how).await;
         self.busy.store(false, SeqCst);
         r
     }
 
-    async fn wait(&self, dir: &Path, job: &Value, file: Option<&Path>, client: bool) -> Result<Value, String> {
+    async fn wait(&self, dir: &Path, job: &Value, file: Option<&Path>, how: &str) -> Result<Value, String> {
         let n = self.n.fetch_add(1, SeqCst) + 1;
-        put(dir, &format!("{n}\r\n{}\r\n{}\r\n{job}", if client { "client" } else { "run" }, file.map_or(String::new(), |f| f.display().to_string())))?;
+        put(dir, &format!("{n}\r\n{how}\r\n{}\r\n{job}", file.map_or(String::new(), |f| f.display().to_string())))?;
         let out = dir.join(format!("out-{n}.json"));
         loop {
             tokio::time::sleep(Duration::from_millis(80)).await;
@@ -581,15 +581,50 @@ impl Console {
     }
 
     /// Выполнить функцию ради состава её результата. Изменения в базе всегда откатываются.
-    pub async fn shape(&self, module: String, lines: usize) -> Result<String, String> {
+    pub async fn shape(&self, module: String, lines: usize, values: Vec<(String, String)>) -> Result<String, String> {
         let exe = self.link.lock().unwrap().as_ref().map(|l| l.exe.clone()).ok_or("База не подключена")?;
         let file = self.assembled(exe, module, false, None).await?;
-        let job = json!({"what": "code", "text": "", "args": [], "rollback": true, "limit": 1});
-        let v = self.send(&job, file.as_deref(), false).await?;
+        let job = json!({"what": "code", "text": "", "args": [], "rollback": true, "limit": 1, "values": values});
+        let v = self.send(&job, file.as_deref(), "run").await?;
         if let Some(e) = v["error"].as_str() {
             return Err(error(e, lines, 0)["text"].as_str().unwrap_or("").to_owned());
         }
         Ok(v["messages"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"))
+    }
+
+    /// Форма обработки или отчёта: открыть её (`open`) либо только прочитать, если она уже открыта.
+    /// Пусто, если такой формы на экране нет.
+    pub async fn form(&self, open: bool, about: &Value, file: Option<PathBuf>) -> Result<Option<Vec<crate::held::Field>>, String> {
+        let mut job = about.clone();
+        job["act"] = if open { "open" } else { "read" }.into();
+        // Сам файл может быть занят конфигуратором, поэтому 1С получает копию.
+        let copy = match file.filter(|_| open) {
+            Some(f) => {
+                let to = self.dir().ok_or("База не подключена")?.join("form.epf");
+                std::fs::copy(&f, &to).map_err(|e| format!("Файл {} не прочитан: {e}", f.display()))?;
+                Some(to)
+            }
+            None => None,
+        };
+        let v = self.send(&job, copy.as_deref(), "form").await;
+        if let Some(c) = copy {
+            let _ = std::fs::remove_file(c);
+        }
+        let mut v = v?;
+        if let Some(e) = v["error"].as_str() {
+            return Err(error(e, 0, 0)["text"].as_str().unwrap_or("").to_owned());
+        }
+        if v["form"] == "" {
+            return Ok(None);
+        }
+        serde_json::from_value(v["fields"].take()).map(Some).map_err(|e| e.to_string())
+    }
+
+    /// Показать окно подключённой базы: там человек заполняет форму.
+    pub fn bring(&self) {
+        if let Some(mark) = self.dir().and_then(|d| Some(d.file_name()?.to_string_lossy().into_owned())) {
+            crate::win::bring_started(&mark);
+        }
     }
 
     pub async fn code(&self, exe: Option<PathBuf>, r: Run) -> Result<Value, String> {
@@ -602,7 +637,7 @@ impl Console {
             return Err("Запуск отменён, код не выполнялся".into());
         }
         let job = json!({"what": "code", "text": if kind == Kind::Text { wrapped(&r.text) } else { String::new() }, "args": r.args, "rollback": r.rollback, "limit": r.limit});
-        let mut v = self.send(&job, file.as_deref(), client).await?;
+        let mut v = self.send(&job, file.as_deref(), if client { "client" } else { "run" }).await?;
         if let Some(e) = v["error"].as_str() {
             v["error"] = error(e, r.text.lines().count(), if kind == Kind::Text { TRY.chars().count() } else { 0 });
             if r.timed || client {

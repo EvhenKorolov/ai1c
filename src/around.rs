@@ -129,6 +129,14 @@ pub fn about(at: &Path, title: &str, id: &str, root: Option<&Path>) -> Value {
         "unknown": all().filter(|a| a.types.is_empty()).count(), "live": meta::live(&o.kind, &o.name).is_some(), "file": place(at, id).and_then(|d| source(&d)).map(|s| s.file)})
 }
 
+impl Outer {
+    /// Сам файл .epf или .erf, из которого прочитано описание.
+    pub fn file(&self) -> Option<PathBuf> {
+        // Описание лежит в папке обработки рядом с source.json или на уровень глубже.
+        self.dir.ancestors().take(3).find_map(source).map(|s| s.file)
+    }
+}
+
 /// Файл изменился после чтения: вернуть его путь.
 pub fn stale(at: &Path, id: &str) -> Option<PathBuf> {
     let s = source(&place(at, id)?)?;

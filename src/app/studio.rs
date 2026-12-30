@@ -244,6 +244,46 @@ impl Shared {
                 });
             }
             // Выполнить функцию ради состава её результата.
+            // Значения для функций человек вводит на форме обработки в подключённой базе.
+            "form.open" | "form.read" => {
+                let root = project_dir(&self.cfg.lock().unwrap()).and_then(|r| project::resolve(&r, "").ok());
+                let open = what == "form.open";
+                self.rt.spawn(async move {
+                    let run = async {
+                        let a: tools::Arg = serde_json::from_value(arg).map_err(|e| e.to_string())?;
+                        let a = std::sync::Arc::new(a);
+                        let (b, r) = (a.clone(), root.clone());
+                        let (about, file) = tokio::task::spawn_blocking(move || {
+                            let help = help::ready().unwrap_or_default();
+                            crate::shape::form(&b.scope(r.as_deref(), &help))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())??;
+                        let form = me.console.form(open, &about, file);
+                        tokio::pin!(form);
+                        let got = tokio::select! {
+                            r = &mut form => r?,
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(if open { 60 } else { 15 })) => {
+                                me.console.stop_waiting();
+                                form.await.map_err(|_| "1С не ответила. Возможно, в её окне открыт вопрос: ответьте на него и повторите".to_owned())?
+                            }
+                        };
+                        let Some(fields) = got else { return Ok(Value::Null) };
+                        if open {
+                            me.console.bring();
+                        }
+                        tokio::task::spawn_blocking(move || {
+                            let help = help::ready().unwrap_or_default();
+                            let s = a.scope(root.as_deref(), &help);
+                            let count = fields.len();
+                            json!({"changed": crate::held::learn(&s, fields), "count": count})
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                    };
+                    reply(run.await);
+                });
+            }
             "shape.run" => {
                 let root = project_dir(&self.cfg.lock().unwrap()).and_then(|r| project::resolve(&r, "").ok());
                 self.rt.spawn(async move {
@@ -259,8 +299,8 @@ impl Shared {
                         if !want.risk.is_empty() && !agreed {
                             return Err(format!("Без вашего согласия не выполняется: {}", want.risk.join(", ")));
                         }
-                        let (module, lines) = want.job();
-                        let shape = me.console.shape(module, lines);
+                        let (module, lines, values) = want.job();
+                        let shape = me.console.shape(module, lines, values);
                         tokio::pin!(shape);
                         let said = tokio::select! {
                             r = &mut shape => r?,

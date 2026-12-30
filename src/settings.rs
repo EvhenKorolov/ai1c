@@ -36,7 +36,9 @@ const TABS: [(Tab, &str, &str, &str); 10] = [
     (Tab::Keys, icon::KEYBOARD, "Клавиши", "Сочетания в конфигураторе и в панели"),
     (Tab::Update, icon::UPDATE, "Обновления", "Новые версии помощника"),
 ];
-const SIZE: egui::Vec2 = egui::vec2(900.0, 680.0);
+const SIZE: egui::Vec2 = egui::vec2(900.0, 724.0);
+/// Высота своей шапки окна.
+const HEAD: f32 = 44.0;
 const NAME: &str = "Настройки ИИшницы 1С";
 
 pub struct Window {
@@ -45,8 +47,10 @@ pub struct Window {
     since: Option<std::time::Instant>,
     tab: Tab,
     pos: Option<egui::Pos2>,
-    /// Для какой темы уже перекрашен заголовок окна.
-    title: Option<bool>,
+    /// Каким цветом уже покрашена кайма окна и взялась ли за неё Windows.
+    edge: Option<(egui::Color32, bool)>,
+    /// Значок в шапке.
+    logo: Option<egui::TextureHandle>,
     /// Стоит ли наблюдатель в автозапуске Windows.
     auto: bool,
     /// Стоят и 1С, и BAF.
@@ -79,9 +83,32 @@ struct Sheet {
     error: Option<String>,
 }
 
+/// Края окна: без рамки Windows размер меняем сами. Вызывать последним, чтобы края были поверх остального.
+fn edges(ui: &mut Ui) {
+    use egui::{CursorIcon as C, ResizeDirection as D, pos2};
+    let r = ui.ctx().viewport_rect();
+    let (a, b, k, e) = (r.min, r.max, 9.0, 5.0);
+    let spots = [
+        (D::North, C::ResizeNorth, pos2(a.x + k, a.y), pos2(b.x - k, a.y + e)),
+        (D::South, C::ResizeSouth, pos2(a.x + k, b.y - e), pos2(b.x - k, b.y)),
+        (D::West, C::ResizeWest, pos2(a.x, a.y + k), pos2(a.x + e, b.y - k)),
+        (D::East, C::ResizeEast, pos2(b.x - e, a.y + k), pos2(b.x, b.y - k)),
+        (D::NorthWest, C::ResizeNorthWest, a, pos2(a.x + k, a.y + k)),
+        (D::NorthEast, C::ResizeNorthEast, pos2(b.x - k, a.y), pos2(b.x, a.y + k)),
+        (D::SouthWest, C::ResizeSouthWest, pos2(a.x, b.y - k), pos2(a.x + k, b.y)),
+        (D::SouthEast, C::ResizeSouthEast, pos2(b.x - k, b.y - k), b),
+    ];
+    for (n, (to, cursor, a, b)) in spots.into_iter().enumerate() {
+        let s = ui.interact(egui::Rect::from_min_max(a, b), ui.scope_id().with(("edge", n)), Sense::drag()).on_hover_cursor(cursor);
+        if s.drag_started_by(egui::PointerButton::Primary) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::BeginResize(to));
+        }
+    }
+}
+
 impl Default for Window {
     fn default() -> Self {
-        Self { open: false, since: None, tab: Tab::Model, pos: None, title: None, auto: false, both: false, rules: None, link: None, moved: None }
+        Self { open: false, since: None, tab: Tab::Model, pos: None, edge: None, logo: None, auto: false, both: false, rules: None, link: None, moved: None }
     }
 }
 
@@ -330,9 +357,9 @@ impl App {
             let (k, work) = (ctx.pixels_per_point(), win::work_area(w));
             let (left, top) = (work.left as f32 / k, work.top as f32 / k);
             let (w, h) = ((work.right - work.left) as f32 / k, (work.bottom - work.top) as f32 / k);
-            egui::pos2(left + ((w - SIZE.x) / 2.0).max(0.0), top + ((h - SIZE.y - 40.0) / 2.0).max(0.0))
+            egui::pos2(left + ((w - SIZE.x) / 2.0).max(0.0), top + ((h - SIZE.y) / 2.0).max(0.0))
         });
-        self.settings.title = None;
+        self.settings.edge = None;
         (self.settings.rules, self.settings.link, self.settings.moved) = (None, None, None);
         self.settings.since = Some(std::time::Instant::now());
         self.settings.open = true;
@@ -348,23 +375,81 @@ impl App {
         let mut b = egui::ViewportBuilder::default()
             .with_title(NAME)
             .with_inner_size(SIZE)
-            .with_min_inner_size([720.0, 480.0])
-            .with_maximize_button(false)
+            .with_min_inner_size([720.0, 500.0])
+            // Шапка и края свои, см. head и edges.
+            .with_decorations(false)
             .with_icon(look::window_icon());
         if let Some(p) = self.settings.pos {
             b = b.with_position(p);
         }
         ctx.show_viewport_immediate(id(), b, |ui, _| {
-            let dark = ui.visuals().dark_mode;
-            if self.settings.title != Some(dark)
+            let line = look::pal(ui).line;
+            if self.settings.edge.is_none_or(|e| e.0 != line)
                 && let Some(w) = win::own_window(NAME)
             {
-                win::dark_title(w, dark);
-                self.settings.title = Some(dark);
+                win::round_corners(w, true);
+                self.settings.edge = Some((line, win::edge_color(w, [line.r(), line.g(), line.b()])));
             }
+            self.head(ui);
             self.settings_ui(ui);
+            if !ui.input(|i| i.viewport().maximized.unwrap_or(false)) {
+                edges(ui);
+                if self.settings.edge.is_some_and(|e| !e.1) {
+                    ui.painter().rect_stroke(ui.ctx().viewport_rect(), 0.0, egui::Stroke::new(1.0, line), egui::StrokeKind::Inside);
+                }
+            }
             if ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
                 self.settings.open = false;
+            }
+        });
+    }
+
+    /// Шапка окна: за неё окно перетаскивают, двойной щелчок разворачивает.
+    fn head(&mut self, ui: &mut Ui) {
+        use egui::ViewportCommand as Cmd;
+        let p = look::pal(ui);
+        let (big, focused) = ui.input(|i| (i.viewport().maximized.unwrap_or(false), i.viewport().focused.unwrap_or(true)));
+        let logo = self.settings.logo.get_or_insert_with(|| {
+            let i = look::window_icon();
+            ui.ctx().load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([i.width as usize, i.height as usize], &i.rgba), egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)))
+        });
+        let logo = egui::Image::new(&*logo).fit_to_exact_size(egui::Vec2::splat(22.0));
+        egui::Panel::top("head").resizable(false).show_separator_line(false).exact_size(HEAD).frame(Frame::new().fill(p.surface)).show(ui, |ui| {
+            let rect = ui.max_rect();
+            let grab = ui.interact(rect, ui.scope_id().with("grab"), Sense::click_and_drag());
+            if grab.double_clicked() {
+                ui.ctx().send_viewport_cmd(Cmd::Maximized(!big));
+            } else if grab.drag_started_by(egui::PointerButton::Primary) {
+                ui.ctx().send_viewport_cmd(Cmd::StartDrag);
+            }
+            ui.painter().hline(rect.x_range(), rect.max.y - 0.5, egui::Stroke::new(1.0, p.line));
+            logo.paint_at(ui, egui::Rect::from_center_size(egui::pos2(rect.min.x + 26.0, rect.center().y), egui::Vec2::splat(22.0)));
+            let ink = if focused { p.ink } else { p.muted };
+            ui.painter().text(egui::pos2(rect.min.x + 46.0, rect.center().y), egui::Align2::LEFT_CENTER, NAME, FontId::new(14.0, look::bold()), ink);
+            let mut x = rect.max.x;
+            for (i, tip, cmd) in [
+                (icon::WIN_CLOSE, "Закрыть", Cmd::Close),
+                if big { (icon::WIN_BACK, "Вернуть размер", Cmd::Maximized(false)) } else { (icon::WIN_MAX, "Развернуть", Cmd::Maximized(true)) },
+                (icon::WIN_MIN, "Свернуть", Cmd::Minimized(true)),
+            ] {
+                let spot = egui::Rect::from_min_max(egui::pos2(x - 46.0, rect.min.y), egui::pos2(x, rect.max.y - 1.0));
+                x -= 46.0;
+                let r = ui.interact(spot, ui.scope_id().with(i), Sense::click());
+                let close = i == icon::WIN_CLOSE;
+                let hot = r.hovered() || r.has_focus();
+                if hot {
+                    ui.painter().rect_filled(spot, 0.0, if close { egui::Color32::from_rgb(0xC4, 0x2B, 0x1C) } else { p.raised });
+                }
+                let ink = if hot && close { egui::Color32::WHITE } else if hot { p.ink } else { ink };
+                ui.painter().text(spot.center(), egui::Align2::CENTER_CENTER, i, FontId::new(10.0, look::icons()), ink);
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+                if r.on_hover_text(tip).clicked() {
+                    if close {
+                        self.settings.open = false;
+                    } else {
+                        ui.ctx().send_viewport_cmd(cmd);
+                    }
+                }
             }
         });
     }

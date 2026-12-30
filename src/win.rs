@@ -221,6 +221,14 @@ pub fn started_with(mark: &str) -> bool {
     }
 }
 
+/// Показать главное окно 1С, которую запустили с этой пометкой.
+pub fn bring_started(mark: &str) {
+    let ours = windows_where(|w| unsafe { IsWindowVisible(w.h()) }.as_bool() && w.class().starts_with("V8TopLevelFrame"));
+    if let Some(w) = ours.into_iter().find(|w| command_line(w.thread_pid().1).is_some_and(|l| l.contains(mark))) {
+        bring(w);
+    }
+}
+
 /// С чем запустили программу. Документация Windows: NtQueryInformationProcess, ProcessCommandLineInformation.
 pub fn command_line(pid: u32) -> Option<String> {
     #[link(name = "ntdll")]
@@ -348,11 +356,11 @@ pub fn minimize(w: Win) {
     let _ = unsafe { ShowWindow(w.h(), SW_MINIMIZE) };
 }
 
-/// Тёмный заголовок у окна Windows.
-pub fn dark_title(w: Win, dark: bool) {
-    use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-    let v = dark as i32;
-    let _ = unsafe { DwmSetWindowAttribute(w.h(), DWMWA_USE_IMMERSIVE_DARK_MODE, &v as *const _ as *const _, 4) };
+/// Цвет тонкой каймы окна. В Windows 10 её нет, тогда кайму рисует само окно.
+pub fn edge_color(w: Win, [r, g, b]: [u8; 3]) -> bool {
+    use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DwmSetWindowAttribute};
+    let v = u32::from_le_bytes([r, g, b, 0]);
+    unsafe { DwmSetWindowAttribute(w.h(), DWMWA_BORDER_COLOR, &v as *const _ as *const _, 4) }.is_ok()
 }
 
 fn is_above(panel: Win, host: Win) -> bool {

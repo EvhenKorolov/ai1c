@@ -21,9 +21,9 @@ const READS: &str = " выбрать select выгрузить unload выгру
 /// Их методы меняют только память, даже «Удалить».
 const MEMORY: [&str; 14] = ["ТаблицаЗначений", "ДеревоЗначений", "Массив", "Структура", "Соответствие", "СписокЗначений", "СтрокаТаблицыЗначений", "СтрокаДереваЗначений", "КоллекцияСтрокДереваЗначений", "КоллекцияКолонокТаблицыЗначений", "КоллекцияКолонокДереваЗначений", "Запрос", "РезультатЗапроса", "ВыборкаИзРезультатаЗапроса"];
 /// Что можно создать без последствий. Соединения, COM и запись файлов сюда не входят.
-const MAKES: &str = " таблицазначений valuetable деревозначений valuetree структура structure фиксированнаяструктура fixedstructure соответствие map фиксированноесоответствие fixedmap массив array фиксированныймассив fixedarray списокзначений valuelist запрос query менеджервременныхтаблиц temptablesmanager описаниетипов typedescription квалификаторычисла numberqualifiers квалификаторыстроки stringqualifiers квалификаторыдаты datequalifiers стандартныйпериод standardperiod граница boundary уникальныйидентификатор uuid чтениеjson jsonreader ";
+const MAKES: &str = " таблицазначений valuetable деревозначений valuetree структура structure фиксированнаяструктура fixedstructure соответствие map фиксированноесоответствие fixedmap массив array фиксированныймассив fixedarray списокзначений valuelist запрос query менеджервременныхтаблиц temptablesmanager описаниетипов typedescription квалификаторычисла numberqualifiers квалификаторыстроки stringqualifiers квалификаторыдаты datequalifiers стандартныйпериод standardperiod граница boundary уникальныйидентификатор uuid чтениеjson jsonreader записьjson jsonwriter параметрызаписиjson jsonwritersettings настройкисериализацииjson jsonserializersettings потоквпамяти memorystream ";
 /// Глобальные функции, известные и без справки платформы.
-const PLAIN: &str = " сообщить message строка string число number дата date булево boolean тип type типзнч typeof формат format сокрлп trimall сокрл triml сокрп trimr лев left прав right сред mid найти find врег upper нрег lower символ char кодсимвола charcode пустаястрока isblankstring цел int окр round макс max мин min год year месяц month день day час hour минута minute секунда second нстр nstr текущаядата currentdate текущаядатасеанса currentsessiondate значениезаполнено valueisfilled заполнитьзначениясвойств fillpropertyvalues предопределенноезначение predefinedvalue xmlстрока xmlstring xmlзначение xmlvalue прочитатьjson readjson описаниеошибки errordescription информацияобошибке errorinfo подробноепредставлениеошибки краткоепредставлениеошибки ";
+const PLAIN: &str = " сообщить message строка string число number дата date булево boolean тип type типзнч typeof формат format сокрлп trimall сокрл triml сокрп trimr лев left прав right сред mid найти find врег upper нрег lower символ char кодсимвола charcode пустаястрока isblankstring цел int окр round макс max мин min год year месяц month день day час hour минута minute секунда second нстр nstr текущаядата currentdate текущаядатасеанса currentsessiondate значениезаполнено valueisfilled заполнитьзначениясвойств fillpropertyvalues предопределенноезначение predefinedvalue xmlстрока xmlstring xmlзначение xmlvalue прочитатьjson readjson записатьjson writejson описаниеошибки errordescription информацияобошибке errorinfo подробноепредставлениеошибки краткоепредставлениеошибки ";
 /// Глобальные функции с такими словами в имени меняют базу, файлы или сеанс.
 const HARM: [&str; 44] = ["удал", "delet", "remov", "запис", "write", "сохран", "save", "установ", "set", "перемест", "move", "копир", "copy", "объедин", "merge", "раздел", "split", "созда", "create", "заверш", "terminat", "exit", "запуст", "run", "нача", "begin", "start", "фиксир", "commit", "отмен", "rollback", "выполн", "execut", "вычисл", "eval", "обнов", "update", "блокир", "lock", "подключ", "attach", "com", "отправ", "восстан"];
 
@@ -56,14 +56,33 @@ pub struct Want {
     place: String,
     module: String,
     lines: usize,
+    /// Реквизиты формы, от которых зависит результат: прочитанные вместе со значением и незаполненные.
+    have: Vec<String>,
+    lack: Vec<String>,
+    values: Vec<(String, String)>,
+    /// Форму может открыть сам помощник.
+    opens: bool,
+}
+
+/// Форма объекта, для которого пишут код: что искать в базе и какой файл открыть.
+pub fn form(s: &Scope) -> Result<(Value, Option<std::path::PathBuf>), String> {
+    let o = s.subject().ok_or("Выберите обработку или отчёт кнопкой «Контекст»: без этого неизвестно, какую форму открыть")?;
+    let (object, own) = crate::held::names(s);
+    // Без названной формы откроется основная.
+    let form = if s.part() == Part::Form { s.form().map(|f| f.name.clone()) } else { None };
+    Ok((json!({"kind": o.kind, "name": o.name, "form": form.unwrap_or_default(), "object": object, "own": own}), s.outer.as_ref().and_then(|x| x.file())))
+}
+
+fn opens(kind: &str) -> bool {
+    matches!(kind, "ВнешняяОбработка" | "ВнешнийОтчет" | "Обработка" | "Отчет")
 }
 
 impl Want {
     pub fn about(&self) -> Value {
-        json!({"name": self.name, "key": self.key, "risk": self.risk, "line": self.line, "calls": self.calls, "used": self.used})
+        json!({"name": self.name, "key": self.key, "risk": self.risk, "line": self.line, "calls": self.calls, "used": self.used, "have": self.have, "lack": self.lack, "opens": self.opens})
     }
-    pub fn job(&self) -> (String, usize) {
-        (self.module.clone(), self.lines)
+    pub fn job(&self) -> (String, usize, Vec<(String, String)>) {
+        (self.module.clone(), self.lines, self.values.clone())
     }
     /// Запомнить, что ответила база. Возвращает короткий рассказ о составе.
     pub fn learn(&self, said: &str) -> String {
@@ -149,7 +168,8 @@ struct Call {
 
 fn called(s: &Scope, i: usize) -> Option<Call> {
     let t = s.toks.get(i).filter(|t| t.k == K::Word)?;
-    if i > 0 && s.sign(i - 1, ".") {
+    // После точки метод чужой, а после слова «Функция» стоит заголовок, не вызов.
+    if i > 0 && (s.sign(i - 1, ".") || s.word(i - 1, &["функция", "процедура", "function", "procedure"])) {
         return None;
     }
     if s.sign(i + 1, "(") {
@@ -204,6 +224,10 @@ pub fn wants(s: &Scope) -> Vec<Want> {
         let used = same.iter().any(|(k, x)| used(s, *k, x.open));
         let args = same.iter().map(|x| &x.1).map(|x| s.args(x.open).iter().map(|a| given(s, a.0, a.1)).collect::<Vec<_>>()).min_by_key(|l| l.iter().filter(|a| *a == "Неопределено").count()).unwrap_or_default().join(", ");
         let mut risk = vec![];
+        let mut needs = vec![];
+        for x in &same {
+            crate::held::needs(s, x.1.open, s.close(x.1.open), &mut needs);
+        }
         let (code, place) = match (&c.module, own) {
             (None, Some(m)) => {
                 let m = &s.methods[m];
@@ -214,6 +238,9 @@ pub fn wants(s: &Scope) -> Vec<Want> {
                 }
                 let code = trimmed(s, m);
                 risks(s, &code, &mut HashSet::new(), &mut risk);
+                for (from, to) in reach(s, m) {
+                    crate::held::needs(s, from, to, &mut needs);
+                }
                 (code, place(s, &m.name))
             }
             (Some(m), _) => {
@@ -225,18 +252,29 @@ pub fn wants(s: &Scope) -> Vec<Want> {
             }
             _ => continue,
         };
+        needs.truncate(12);
+        let paths: Vec<String> = needs.iter().map(|x| x.1.clone()).collect();
+        let values = crate::held::sent(s, &paths);
         let key = {
             let mut h = std::hash::DefaultHasher::new();
             // Комментарии и отступы на результат не влияют.
             let words: Vec<String> = query::tokens(&code).into_iter().filter(|t| t.kind != query::Kind::Comment).map(|t| t.text.to_string()).collect();
-            (&words, &place, &risk).hash(&mut h);
+            (&words, &place, &risk, crate::held::mark(&values)).hash(&mut h);
             format!("{:x}", h.finish())
         };
-        if facts().get(&place).is_some_and(|f| f.key == key) {
+        let (mut have, mut lack) = (vec![], vec![]);
+        for (n, p) in &needs {
+            match crate::held::get(s, p) {
+                Some(f) if !f.empty => have.push(format!("{n} = {}", crate::held::shown(n, &f).chars().take(40).collect::<String>())),
+                _ => lack.push(n.clone()),
+            }
+        }
+        // С пустыми полями состав мог не выясниться: тогда предложение заполнить форму остаётся.
+        if facts().get(&place).is_some_and(|f| f.key == key && (lack.is_empty() || clear(s, &f.ty, 0))) {
             continue;
         }
         let module = module(s, &code, &format!("{name}({args})"));
-        out.push(Want { line: own.map_or(s.toks[i].line, |m| s.methods[m].line), calls, used, name, key, risk, place, module, lines: code.lines().count() });
+        out.push(Want { line: own.map_or(s.toks[i].line, |m| s.methods[m].line), calls, used, name, key, risk, place, module, lines: code.lines().count(), have, lack, values, opens: s.subject().is_some_and(|o| opens(&o.kind)) });
     }
     out
 }
@@ -306,6 +344,16 @@ fn risks(s: &Scope, code: &str, seen: &mut HashSet<String>, out: &mut Vec<String
             }
         }
         let ty = c.chain(start, i - 1, 0).0;
+        // JSON в строку или в память. Запись в файл и чужой поток ждут решения человека.
+        if matches!(&ty.names[..], [n] if matches!(n.as_str(), "ЗаписьJSON" | "ЧтениеJSON" | "ПотокВПамяти")) {
+            let stream = matches!(low, "открытьпоток" | "openstream") && c.args(i + 1).first().is_some_and(|a| c.eval(a.0, a.1, 0).is("ПотокВПамяти"));
+            let inside = (low.starts_with("записать") || low.starts_with("write")) && !low.contains("файл") && !low.contains("file");
+            if stream || inside || matches!(low, "закрыть" | "close" | "закрытьиполучитьдвоичныеданные" | "closeandgetbinarydata" | "установитьстроку" | "setstring" | "прочитать" | "read" | "перейти" | "seek" | "размер" | "size") {
+                continue;
+            }
+            add(out, c.raw(i));
+            continue;
+        }
         let memory = !ty.names.is_empty() && ty.names.iter().all(|n| MEMORY.contains(&n.as_str()));
         if !memory && !listed(READS, low) {
             add(out, c.raw(i));
@@ -329,18 +377,17 @@ fn common_risks(s: &Scope, module: &str, name: &str, seen: &mut HashSet<String>,
 }
 
 // ---------- временный модуль ----------
-/// Только нужная функция и те свои методы, до которых она доходит. Номера строк прежние.
-/// Остальной модуль могут как раз дописывать, и он не собрался бы.
-fn trimmed(s: &Scope, m: &Method) -> String {
+/// Тела методов, до которых доходит функция, начиная с неё самой.
+fn reach(s: &Scope, m: &Method) -> Vec<(usize, usize)> {
     let mut todo = vec![m.from];
     let mut done = HashSet::new();
-    let mut keep: Vec<(usize, usize)> = vec![];
+    let mut out = vec![];
     while let Some(from) = todo.pop() {
         if !done.insert(from) {
             continue;
         }
         let Some(m) = s.methods.iter().find(|m| m.from == from) else { continue };
-        keep.push((m.line, m.end_line));
+        out.push((m.body, m.to));
         for i in m.body..m.to {
             let own = i > 0 && (!s.sign(i - 1, ".") || i > 1 && s.word(i - 2, &["этотобъект", "thisobject"]));
             if own && s.toks[i].k == K::Word && s.sign(i + 1, "(") && let Some(x) = s.method_named(&s.toks[i].low) {
@@ -348,6 +395,13 @@ fn trimmed(s: &Scope, m: &Method) -> String {
             }
         }
     }
+    out
+}
+
+/// Только нужная функция и те свои методы, до которых она доходит. Номера строк прежние.
+/// Остальной модуль могут как раз дописывать, и он не собрался бы.
+fn trimmed(s: &Scope, m: &Method) -> String {
+    let keep: Vec<(usize, usize)> = reach(s, m).iter().filter_map(|r| s.methods.iter().find(|m| m.body == r.0)).map(|m| (m.line, m.end_line)).collect();
     let first = s.methods.first().map_or(usize::MAX, |m| m.line);
     let var = |l: &str| ["перем ", "var "].iter().any(|w| l.trim_start().to_lowercase().starts_with(w));
     let last = keep.iter().map(|k| k.1).max().unwrap_or(0);
@@ -370,6 +424,11 @@ fn given(s: &Scope, a: usize, b: usize) -> String {
     }
     if a >= b {
         return String::new();
+    }
+    // Реквизит, значение которого прочитали с формы.
+    let whole = b == a + 1 || b == a + 3 && s.sign(a + 1, ".");
+    if whole && let Some((_, p)) = crate::held::path(s, b - 1) && crate::held::get(s, &p).is_some() {
+        return format!("ИИ_П[\"{p}\"]");
     }
     let name = (a..b).rev().find(|i| s.toks[*i].k == K::Word).map_or("", |i| s.raw(i));
     value(&s.eval(a, b, 0), name)
@@ -404,8 +463,10 @@ fn value(ty: &Ty, name: &str) -> String {
 
 /// Реквизиты, к которым модуль обращается без точки, и значения для них.
 fn around(s: &Scope) -> Vec<(String, Vec<String>)> {
+    // Введённое на форме лучше пустого значения.
+    let real = |p: String, v: String| if crate::held::get(s, &p).is_some() { format!("ИИ_П[\"{p}\"]") } else { v };
     let one = |n: &str, v: String| (n.to_owned(), vec![format!("{n} = {v};")]);
-    let inside = |keys: &[(String, Ty)]| -> Vec<String> { std::iter::once("Объект = Новый Структура;".to_owned()).chain(keys.iter().filter(|k| !k.0.starts_with('<')).map(|(n, t)| format!("Объект.Вставить(\"{n}\", {});", value(t, n)))).collect() };
+    let inside = |main: &str, keys: &[(String, Ty)]| -> Vec<String> { std::iter::once(format!("{main} = Новый Структура;")).chain(keys.iter().filter(|k| !k.0.starts_with('<')).map(|(n, t)| format!("{main}.Вставить(\"{n}\", {});", real(format!("объект.{}", n.to_lowercase()), value(t, n))))).collect() };
     let mut out: Vec<(String, Vec<String>)> = vec![];
     let Some(o) = s.subject() else { return out };
     let mut keys: Vec<(String, Ty)> = o.dims.iter().chain(&o.res).chain(&o.attrs).map(|a| (a.name.clone(), Ty::of(&a.types))).collect();
@@ -418,13 +479,13 @@ fn around(s: &Scope) -> Vec<(String, Vec<String>)> {
             if n == "Элементы" {
                 continue;
             }
-            out.push(if t.is("ДанныеФормыСтруктура") && n == "Объект" { (n, inside(&t.keys)) } else { one(&n, value(&t, &n)) });
+            out.push(if t.is("ДанныеФормыСтруктура") && ["Объект", "Отчет", "Запись"].contains(&n.as_str()) { let l = inside(&n, &t.keys); (n, l) } else { one(&n, real(n.to_lowercase(), value(&t, &n))) });
         }
     } else {
         if !s.title.contains(": ") {
-            out.push(("Объект".into(), inside(&keys)));
+            out.push(("Объект".into(), inside("Объект", &keys)));
         }
-        out.extend(keys.iter().map(|(n, t)| one(n, value(t, n))));
+        out.extend(keys.iter().map(|(n, t)| one(n, real(format!("объект.{}", n.to_lowercase()), value(t, n)))));
         if !matches!(o.kind.as_str(), "ВнешняяОбработка" | "ВнешнийОтчет" | "Обработка" | "Отчет") {
             let own = Ty::one(format!("{}Ссылка.{}", o.kind, o.name));
             out.extend([("Ссылка", own), ("Дата", Ty::one("Дата")), ("Номер", Ty::one("Строка")), ("Код", Ty::one("Строка")), ("Наименование", Ty::one("Строка"))].iter().map(|(n, t)| one(n, value(t, n))));
@@ -626,6 +687,10 @@ pub mod tests {
         let text = "Функция Х(А)\n\tВозврат А;\nКонецФункции\nФункция У(П)\n\tВозврат Х(П).Поле;\nКонецФункции\nПроцедура Ж()\n\tТ = Х(\"Код,Имя\").Поле;\nКонецПроцедуры";
         let w = wants(&Scope::new(text, crate::help::none(), None, "проба вызовов"));
         assert!(w[0].module.contains("ИИ_Рез = Х(\"Код,Имя\");"), "{}", w[0].module);
+        // Имена параметров в заголовке похожи на известные значения, но это не вызов.
+        let text = "Функция Х(Начало)\n\tВозврат Начало;\nКонецФункции\nПроцедура Ж()\n\tТ = Х(7).Поле;\nКонецПроцедуры";
+        let w = wants(&Scope::new(text, crate::help::none(), None, "проба вызовов"));
+        assert!(w[0].module.contains("ИИ_Рез = Х(7);"), "{}", w[0].module);
     }
 
     /// Кнопка нужна у вызова, даже если к результату ещё не обращались.
@@ -646,6 +711,31 @@ pub mod tests {
         // К содержимому не обращаются: кнопка есть, но сама функция не запускается. Без переменной нет и кнопки.
         assert!(!wants(&Scope::new(&text.replace("Х().Fields", "Х()"), help, None, "проба опасного"))[0].used);
         assert!(wants(&Scope::new(&text.replace("А = Х().Fields", "Х()"), help, None, "проба опасного")).is_empty());
+    }
+
+    /// Введённое на форме доходит до функции, до вложенных вызовов и до аргументов.
+    #[test]
+    fn takes_values_from_form() {
+        let root = meta::tests::sample("fill");
+        let at = std::env::temp_dir().join(format!("ai1c-fill-{}", std::process::id()));
+        let id = crate::around::tests::sample(&at, &root);
+        let outer = crate::around::get(&at, &id, Some(&root));
+        let a = outer.as_ref().unwrap().object.attrs[0].name.clone();
+        let low = format!("объект.{}", a.to_lowercase());
+        let code = format!("Функция Х(П)\n\tВозврат Глубже(П);\nКонецФункции\nФункция Глубже(П)\n\tБ = {a};\n\tВозврат П;\nКонецФункции\nПроцедура Ж()\n\tТ = Х({a}).Поле;\nКонецПроцедуры");
+        let look = || wants(&Scope::new(&code, crate::help::none(), Some(&root), "Внешняя обработка: Модуль объекта").within(outer.clone())).remove(0);
+        let w = look();
+        assert_eq!((w.lack.clone(), w.have.len(), w.values.len(), w.opens), (vec![a.clone()], 0, 0, true));
+        let s = Scope::new(&code, crate::help::none(), Some(&root), "Внешняя обработка: Модуль объекта").within(outer.clone());
+        crate::held::learn(&s, vec![crate::held::tests::field(&low, "пять")]);
+        let n = look();
+        assert_eq!((n.lack.len(), n.have.clone(), n.values.len()), (0, vec![format!("{a} = пять")], 1));
+        assert!(n.module.contains(&format!("ИИ_Рез = Х(ИИ_П[\"{low}\"]);")) && n.module.contains(&format!("{a} = ИИ_П[\"{low}\"];")), "{}", n.module);
+        // Само значение в текст временной обработки не попадает, но другое значение это новый запуск.
+        assert!(!n.module.contains("пять") && w.key != n.key);
+        crate::held::learn(&s, vec![crate::held::tests::field(&low, "шесть")]);
+        assert!(look().key != n.key && look().module == n.module);
+        std::fs::remove_dir_all(at).ok();
     }
 
     /// Удаление, проведение и всё незнакомое сами не запускаются, чтение запускается.
@@ -682,6 +772,11 @@ pub mod tests {
             ("Д.Выполнить();", "Выполнить"),
             ("УдалитьФайлы(\"х\");", "УдалитьФайлы"),
             ("ЗафиксироватьТранзакцию();", "ЗафиксироватьТранзакцию"),
+            // JSON в строку и в память безопасен, в файл и в чужой поток нет.
+            ("З = Новый ЗаписьJSON; З.УстановитьСтроку(Новый ПараметрыЗаписиJSON()); ЗаписатьJSON(З, Д); Б = З.Закрыть();", ""),
+            ("Ж = Новый ПотокВПамяти; З = Новый ЗаписьJSON; З.ОткрытьПоток(Ж); З.Закрыть();", ""),
+            ("З = Новый ЗаписьJSON; З.ОткрытьФайл(\"х\"); З.Закрыть();", "ОткрытьФайл"),
+            ("З = Новый ЗаписьJSON; З.ОткрытьПоток(Д.Поток); З.Закрыть();", "ОткрытьПоток"),
         ] {
             assert_eq!(risk(body), why, "{body}");
         }
@@ -724,8 +819,8 @@ pub mod tests {
         assert_eq!(list.len(), 3);
         for w in &list {
             let t = std::time::Instant::now();
-            let (m, n) = w.job();
-            match c.shape(m, n).await {
+            let (m, n, v) = w.job();
+            match c.shape(m, n, v).await {
                 Ok(s) => println!("{} {:?}: {} {:?}", w.name, w.risk, w.learn(&s), t.elapsed()),
                 Err(e) => println!("{} ошибка: {e}\n{}", w.name, w.module.lines().take(25).collect::<Vec<_>>().join("\n")),
             }
@@ -734,5 +829,75 @@ pub mod tests {
         let near = |w: &str| scope().complete(code.find(w).unwrap() + w.len())["items"].as_array().unwrap().iter().filter(|i| i["near"] == true).map(|i| i["label"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
         assert_eq!((near("\tСтр."), near("\tЭл.")), (vec!["Код".to_owned(), "Имя".into(), "Срок".into()], vec!["Ставка1".to_owned(), "Таблица".into()]));
         assert_eq!(wants(&scope()).len(), 1);
+    }
+
+    /// Настоящая форма в базе AI1C_BASE: открыть, прочитать, выполнить цепочку функций с её значениями.
+    #[tokio::test]
+    #[ignore]
+    async fn real_form() {
+        use crate::spec::{Field, Section, Spec};
+        let exe = crate::onec::platform(None).unwrap();
+        crate::help::load(&exe, &std::env::temp_dir()).unwrap();
+        let help = crate::help::ready().unwrap();
+        let at = std::env::temp_dir().join(format!("ai1c-form-{}", std::process::id()));
+        std::fs::create_dir_all(&at).unwrap();
+        let f = |n: &str, k: &str| Field { name: n.into(), title: n.into(), kind: k.into(), required: false };
+        let mut spec = Spec { name: "ПробаФормы".into(), title: "Проба формы".into(), attributes: vec![f("ДатаНачала", "Дата"), f("ДатаОкончания", "Дата"), f("Префикс", "Строка")], sections: vec![Section { name: "Счета".into(), title: "Счета".into(), columns: vec![f("Код", "Строка"), f("Сумма", "Число")] }], ..Default::default() };
+        spec.normalize();
+        let epf = std::env::var("AI1C_EPF").map_or(at.join("проба.epf"), Into::into);
+        crate::onec::assemble(&exe, &at.join("build"), &spec.name, &[], &epf, |v| {
+            let mut m = crate::onec::files(&spec, &Default::default(), v);
+            for (p, t) in m.iter_mut().filter(|x| x.0.ends_with("Ext/Form/Module.bsl")) {
+                assert!(p.contains("Form"));
+                *t = t.replacen("КонецПроцедуры", "\tОбъект.ДатаНачала = '20260301';\n\tОбъект.Префикс = \"Счёт \"\"1\"\"\";\n\tС = Объект.Счета.Добавить();\n\tС.Код = \"А1\";\n\tС.Сумма = 5;\nКонецПроцедуры", 1);
+                // Вместо человека поле меняет сама форма.
+                *t += "\n&НаКлиенте\nПроцедура ПриОткрытии(Отказ)\n\tПодключитьОбработчикОжидания(\"Позже\", 4, Истина);\nКонецПроцедуры\n&НаКлиенте\nПроцедура Позже() Экспорт\n\tОбъект.ДатаНачала = '20270501';\nКонецПроцедуры\n";
+            }
+            for (_, t) in m.iter_mut().filter(|x| x.0.ends_with("Ext/Form.xml")) {
+                *t = t.replace("</Events>", "<Event name=\"OnOpen\">ПриОткрытии</Event></Events>");
+            }
+            m
+        })
+        .unwrap();
+        // С AI1C_OBJECTS обработка останется в списке программы для проверки в окне.
+        let objects = std::env::var("AI1C_OBJECTS").map_or(at.join("objects"), Into::into);
+        let id = crate::around::add(&objects, &exe, &at.join("build"), &epf).unwrap();
+        let outer = crate::around::get(&objects, &id, None);
+        let code = "Функция Данные(Начало, Конец)\n\tТ = Новый ТаблицаЗначений;\n\tДля Каждого Имя Из Имена() Цикл\n\t\tТ.Колонки.Добавить(Имя + Формат(Начало, \"ДФ=yyyyMM\"));\n\tКонецЦикла;\n\tДля Каждого С Из Счета Цикл\n\t\tТ.Колонки.Добавить(\"Счет\" + С.Код);\n\tКонецЦикла;\n\tВозврат Т;\nКонецФункции\nФункция Имена()\n\tВозврат СтрРазделить(Собрать(), \",\");\nКонецФункции\nФункция Собрать()\n\tВозврат ?(Префикс = \"\", \"Пусто\", \"Дата,Сумма\");\nКонецФункции\nПроцедура Главная()\n\tТЗ = Данные(ДатаНачала, ДатаОкончания);\n\tДля Каждого Стр Из ТЗ Цикл\n\t\tСтр.\n\tКонецЦикла;\nКонецПроцедуры\n";
+        let scope = || Scope::new(code, &help, None, "Внешняя обработка ПробаФормы: Модуль объекта").within(outer.clone());
+        let data = || wants(&scope()).into_iter().find(|w| w.name == "Данные").unwrap();
+        let c = crate::console::Console::default();
+        c.open(&exe, &std::env::var("AI1C_BASE").unwrap()).unwrap();
+        let t = std::time::Instant::now();
+        while c.state()["state"] != "on" {
+            assert!(t.elapsed().as_secs() < 60, "{}", c.state());
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        let (about, file) = form(&scope()).unwrap();
+        println!("{about} {file:?} нужны: {:?}, опасно: {:?}", data().lack, data().risk);
+        assert!(c.form(false, &about, None).await.unwrap().is_none());
+        let t = std::time::Instant::now();
+        let got = c.form(true, &about, file).await;
+        println!("форма: {:?}", t.elapsed());
+        let got = got.unwrap_or_else(|e| { c.close(); panic!("{e}") }).unwrap();
+        println!("полей: {}", got.len());
+        assert!(c.form(false, &about, None).await.unwrap().is_some_and(|l| l.len() == got.len()));
+        assert!(crate::held::learn(&scope(), got));
+        let w = data();
+        println!("есть: {:?}, нет: {:?}", w.have, w.lack);
+        let (m, n, v) = w.job();
+        println!("{}", w.learn(&c.shape(m, n, v).await.unwrap()));
+        assert!(!wants(&scope()).iter().any(|w| w.name == "Данные"));
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        let new = c.form(false, &about, None).await.unwrap().unwrap();
+        assert!(crate::held::learn(&scope(), new));
+        // Значение изменилось: функция просится снова и работает уже с ним.
+        let (m, n, v) = data().job();
+        let said = c.shape(m, n, v).await;
+        c.close();
+        println!("{}", data().learn(&said.unwrap()));
+        let near = scope().complete(code.find("Стр.").unwrap() + "Стр.".len())["items"].as_array().unwrap().iter().filter(|i| i["near"] == true).map(|i| i["label"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(near, ["Дата202705", "Сумма202705", "СчетА1"]);
+        std::fs::remove_dir_all(at).ok();
     }
 }

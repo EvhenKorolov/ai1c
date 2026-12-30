@@ -12,6 +12,7 @@ mod editor;
 mod engine;
 mod fetch;
 mod find;
+mod held;
 mod help;
 mod hw;
 mod journal;

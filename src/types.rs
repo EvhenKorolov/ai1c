@@ -1610,12 +1610,15 @@ impl<'a> Scope<'a> {
         let start = if after_dot { self.chain_start(i + 1) } else { i };
         // Переменную слева от «=» описывает само присваивание.
         let ty = if !after_dot && self.sign(i + 1, "=") { self.variable(&t.low, self.statement_end(i + 2), 0) } else { self.chain(start, i + 1, 0).0 };
-        if ty.names.is_empty() {
+        let held = crate::held::hover(self, i);
+        if ty.names.is_empty() && held.is_null() {
             return Value::Null;
         }
         let keys: Vec<String> = ty.keys.iter().take(30).map(|(n, t)| if t.names.is_empty() { n.clone() } else { format!("{n}: {}", t.text()) }).collect();
-        let about = ty.names.first().and_then(|n| self.kind(n)).map(|k| k.about.clone()).unwrap_or_default();
-        json!({"span": span, "code": format!("{}: {}", self.raw(i), ty.text()), "keys": keys, "about": about})
+        // «Строка» в справке платформы это ещё и строка табличной части: для простых типов пояснение лишнее.
+        let about = ty.names.first().filter(|n| !matches!(n.as_str(), "Строка" | "Число" | "Дата" | "Булево")).and_then(|n| self.kind(n)).map(|k| k.about.clone()).unwrap_or_default();
+        let code = if ty.names.is_empty() { self.raw(i).to_owned() } else { format!("{}: {}", self.raw(i), ty.text()) };
+        json!({"span": span, "code": code, "keys": keys, "about": about, "value": held["value"], "ask": held["ask"]})
     }
 
     /// Обращения к методам и реквизитам, которых у типа точно нет.

@@ -12,7 +12,12 @@ const Shapes = (() => {
     if (w.risk.length) return `▶ Выполнить с откатом. Не только читает: ${w.risk.join(', ')}`;
     return Base.opening() ? 'Открываю базу, чтобы узнать колонки' : Base.on() ? '▶ Узнать колонки' : '▶ Узнать колонки: подключить базу';
   }
-  const lenses = () => list.filter(w => run?.key === w.key || !Base.on() || !ready(w)).flatMap(w => [...new Set([w.line, ...w.calls])].map(line => ({ line, title: title(w), key: w.key })));
+  const lenses = () => list.filter(w => run?.key === w.key || !Base.on() || !ready(w)).flatMap(w => {
+    const at = [...new Set([w.line, ...w.calls])].map(line => ({ line, title: title(w), key: w.key }));
+    // Рядом с вызовом: какие поля формы нужны функции и что в них сейчас.
+    const form = w.lack.length ? `✎ Заполнить на форме: ${w.lack.join(', ')}` : w.have.length ? `✎ С формы: ${w.have.join(', ')}` : '';
+    return form ? at.concat(w.calls.map(line => ({ line, title: form.length > 140 ? form.slice(0, 140) + '…' : form, fill: true }))) : at;
+  });
   const auto = () => localStorage.getItem('shapes') !== 'off';
   const allowed = w => agreed.has(w.key);
   const ready = w => !failed.has(w.key) && !ran.has(w.key) && (allowed(w) || auto() && w.used && !w.risk.length);
@@ -60,6 +65,7 @@ const Shapes = (() => {
   function draw() {
     // Кнопки над функциями рисует Monaco.
     onlens();
+    Fill.draw();
     const b = $('shape'), left = open(), bad = list.filter(w => failed.has(w.key));
     b.hidden = !run && !left.length && !bad.length;
     if (b.hidden) return;
@@ -88,6 +94,7 @@ const Shapes = (() => {
       'Выполнить в базе с откатом и запомнить колонки',
       ...list.map(w => [failed.has(w.key) ? 'warn' : 'play', w.name, failed.get(w.key)?.split('\n')[0] || (w.risk.length ? `Сама не запустится, ${why(w)}` : 'Только читает данные'), () => ask(w)]),
       null,
+      ['form', 'Значения с формы', 'Открыть форму в базе и взять введённое', () => Fill.start()],
       ['spark', 'Выполнять самому', 'Только те, что лишь читают данные', () => { localStorage.setItem('shapes', auto() ? 'off' : 'on'); check(0); }, auto()],
     ]);
   }
@@ -100,5 +107,5 @@ const Shapes = (() => {
     if (opening !== told) { told = opening; Code.say(opening ? 'Открываю базу. Войдите в неё в окне 1С' : ''); }
     if (on !== was) { was = on; if (on) check(300); }
   });
-  return { check, lenses, press: key => { const w = list.find(w => w.key === key); if (w) ask(w); }, onlens: f => { onlens = f; }, quiet: () => run?.done };
+  return { check, lenses, press: key => { const w = list.find(w => w.key === key); if (w) ask(w); }, onlens: f => { onlens = f; }, quiet: () => run?.done, lack: () => [...new Set(list.flatMap(w => w.lack))] };
 })();

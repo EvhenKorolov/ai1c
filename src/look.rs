@@ -156,6 +156,11 @@ pub mod icon {
     pub const MINUS: &str = "\u{E738}";
     pub const SETTINGS: &str = "\u{E713}";
     pub const CLOSE: &str = "\u{E711}";
+    // Кнопки окна, как у самой Windows.
+    pub const WIN_MIN: &str = "\u{E921}";
+    pub const WIN_MAX: &str = "\u{E922}";
+    pub const WIN_BACK: &str = "\u{E923}";
+    pub const WIN_CLOSE: &str = "\u{E8BB}";
     pub const UP: &str = "\u{E74A}";
     pub const COPY: &str = "\u{E8C8}";
     pub const CHAT: &str = "\u{E8BD}";

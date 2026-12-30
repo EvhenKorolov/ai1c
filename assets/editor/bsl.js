@@ -138,6 +138,8 @@ function hints(monaco, names) {
       if (!v) return null;
       const [l, c, n] = v.span, contents = [{ value: '```bsl\n' + v.code + '\n```' }];
       if (v.keys?.length) contents.push({ value: v.keys.map(k => '- `' + k + '`').join('\n') });
+      if (typeof v.value === 'string') contents.push({ value: 'На форме: `' + v.value.replaceAll('`', "'") + '`' });
+      else if (v.ask) contents.push({ value: '[Взять значение с формы](command:ai1c.fill)', isTrusted: { enabledCommands: ['ai1c.fill'] } });
       if (v.about) contents.push({ value: v.about });
       return { range: new monaco.Range(l + 1, c + 1, l + 1, c + 1 + n), contents };
     },
@@ -186,9 +188,14 @@ function hints(monaco, names) {
   Code.onspeed = () => changed.fire();
   Shapes.onlens(() => changed.fire());
   monaco.editor.registerCommand('ai1c.shape', (_, key) => Shapes.press(key));
+  monaco.editor.registerCommand('ai1c.fill', () => {
+    // Подсказка со ссылкой своё дело сделала.
+    for (const e of monaco.editor.getEditors()) e.getContribution('editor.contrib.contentHover')?._hideWidgets?.();
+    Fill.start();
+  });
   L.registerCodeLensProvider('bsl', {
     onDidChange: changed.event,
-    provideCodeLenses: model => ({ lenses: (Outer.title(model) === null ? Shapes.lenses() : []).map(w => ({ range: new monaco.Range(w.line + 1, 1, w.line + 1, 1), command: { id: 'ai1c.shape', title: w.title, arguments: [w.key] } })).concat((Outer.title(model) === null ? Code.costs() : []).map(c => ({ range: new monaco.Range(c.line + 1, 1, c.line + 1, 1), command: { id: 'ai1c.speed', title: `Обращений к базе: ${c.formula}, оценка ${c.score}` } }))), dispose() {} }),
+    provideCodeLenses: model => ({ lenses: (Outer.title(model) === null ? Shapes.lenses() : []).map(w => ({ range: new monaco.Range(w.line + 1, 1, w.line + 1, 1), command: { id: w.fill ? 'ai1c.fill' : 'ai1c.shape', title: w.title, arguments: [w.key] } })).concat((Outer.title(model) === null ? Code.costs() : []).map(c => ({ range: new monaco.Range(c.line + 1, 1, c.line + 1, 1), command: { id: 'ai1c.speed', title: `Обращений к базе: ${c.formula}, оценка ${c.score}` } }))), dispose() {} }),
   });
   L.registerCodeActionProvider('bsl', {
     provideCodeActions(model, range, ctx) {
