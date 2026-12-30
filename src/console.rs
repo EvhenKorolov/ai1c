@@ -694,6 +694,7 @@ mod tests {
             ("timed text", timed("А = 1;\nБ = 2 / 0;", 0, &[], true, None).await),
             ("client method", timed(FORM, 2, &["20"], true, None).await),
             ("client text", timed("А = ПолучитьОкна().Количество();\nСообщить(\"тут\");", 0, &[], false, Some(true)).await),
+            ("client by choice", timed("Функция А(Х)\n\tВозврат ПолучитьОкна().Количество() + Х;\nКонецФункции", 1, &["1"], true, Some(true)).await),
             ("client fail", timed("А = 1;\nБ = 1 / 0;", 0, &[], false, Some(true)).await),
             ("client syntax", timed("А = 1;\nБ = Новый ТаблицаЗначений + ;", 0, &[], false, Some(true)).await),
             ("planned", c.planned("ВЫБРАТЬ А.Ссылка ПОМЕСТИТЬ ВТ ИЗ Справочник.Номенклатура КАК А ГДЕ А.Наименование ПОДОБНО \"%а%\";\nВЫБРАТЬ Б.Наименование ИЗ ВТ КАК ВТ ВНУТРЕННЕЕ СОЕДИНЕНИЕ Справочник.Номенклатура КАК Б ПО Б.Ссылка = ВТ.Ссылка", json!([]), 100, None).await),
