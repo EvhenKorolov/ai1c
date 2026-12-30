@@ -586,7 +586,7 @@ impl Asker {
             sh.rt.spawn(async move { s.checker.warm().await });
         }
         let local = self.client.is_none();
-        let mut background = self.about(local).await;
+        let mut background = self.about(local).await + &crate::shape::told(code);
         if let Some(root) = project_dir(&self.cfg) {
             let (q, limit) = (format!("{request}\n{code}"), if local { self.cfg.room(2500) } else { 20_000 });
             let (names, facts) = tokio::task::spawn_blocking(move || crate::project::related(&root, &q, limit)).await.unwrap_or_default();

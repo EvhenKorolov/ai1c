@@ -1,0 +1,716 @@
+//! Состав того, что возвращают функции: колонки таблиц, ключи структур, элементы массивов.
+//!
+//! Обычно он виден по тексту. Когда нет (внешний источник, динамический запрос), функцию
+//! выполняет подключённая база, всегда с откатом. Запоминаем только имена и типы, не данные,
+//! и держим их в памяти, пока открыт помощник.
+use crate::meta::{self, Attr};
+use crate::patch;
+use crate::query;
+use crate::types::{K, Method, Part, Scope, Ty};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::{LazyLock, Mutex, MutexGuard};
+
+const MARK: &str = "ИИ_Состав:";
+const TABLES: [&str; 2] = ["ТаблицаЗначений", "ДеревоЗначений"];
+/// Значения, о которых без состава сказать нечего.
+const BOXES: [&str; 11] = ["ТаблицаЗначений", "ДеревоЗначений", "Структура", "ФиксированнаяСтруктура", "РезультатЗапроса", "ВыборкаИзРезультатаЗапроса", "СтрокаТаблицыЗначений", "СтрокаДереваЗначений", "Массив", "ФиксированныйМассив", "Соответствие"];
+/// Методы, которые только читают или меняют значения в памяти. Любой другой ждёт решения человека.
+const READS: &str = " выбрать select выгрузить unload выгрузитьколонку unloadcolumn загрузитьколонку loadcolumn пустой isempty следующий next количество count добавить add вставить insert найти find найтистроки findrows найтипокоду findbycode найтипонаименованию findbydescription найтипореквизиту findbyattribute найтипономеру findbynumber найтипоссылке получить get получитьобъект getobject получитьмакет gettemplate свойство property установитьпараметр setparameter сортировать sort свернуть groupby скопировать copy скопироватьколонки copycolumns заполнитьзначения fillvalues очистить clear пустаяссылка emptyref метаданные metadata остатки balance обороты turnovers остаткииобороты balanceandturnovers срезпоследних slicelast срезпервых slicefirst получитьпоследнее getlast получитьпервое getfirst владелец owner индекс indexof граница ubound итог total типы types содержиттип containstype привестизначение adjustvalue уникальныйидентификатор uuid полноеимя fullname найтипотипу findbytype найтипополномуимени findbyfullname уровень level сбросить reset найтиследующий findnext получитьобласть getarea установитьстроку setstring прочитатьстроку readline получитьтекст gettext получитьтекстмодели выбратьпоссылке толькочтение ";
+/// Их методы меняют только память, даже «Удалить».
+const MEMORY: [&str; 14] = ["ТаблицаЗначений", "ДеревоЗначений", "Массив", "Структура", "Соответствие", "СписокЗначений", "СтрокаТаблицыЗначений", "СтрокаДереваЗначений", "КоллекцияСтрокДереваЗначений", "КоллекцияКолонокТаблицыЗначений", "КоллекцияКолонокДереваЗначений", "Запрос", "РезультатЗапроса", "ВыборкаИзРезультатаЗапроса"];
+/// Что можно создать без последствий. Соединения, COM и запись файлов сюда не входят.
+const MAKES: &str = " таблицазначений valuetable деревозначений valuetree структура structure фиксированнаяструктура fixedstructure соответствие map фиксированноесоответствие fixedmap массив array фиксированныймассив fixedarray списокзначений valuelist запрос query менеджервременныхтаблиц temptablesmanager описаниетипов typedescription квалификаторычисла numberqualifiers квалификаторыстроки stringqualifiers квалификаторыдаты datequalifiers стандартныйпериод standardperiod граница boundary уникальныйидентификатор uuid чтениеjson jsonreader ";
+/// Глобальные функции, известные и без справки платформы.
+const PLAIN: &str = " сообщить message строка string число number дата date булево boolean тип type типзнч typeof формат format сокрлп trimall сокрл triml сокрп trimr лев left прав right сред mid найти find врег upper нрег lower символ char кодсимвола charcode пустаястрока isblankstring цел int окр round макс max мин min год year месяц month день day час hour минута minute секунда second нстр nstr текущаядата currentdate текущаядатасеанса currentsessiondate значениезаполнено valueisfilled заполнитьзначениясвойств fillpropertyvalues предопределенноезначение predefinedvalue xmlстрока xmlstring xmlзначение xmlvalue прочитатьjson readjson описаниеошибки errordescription информацияобошибке errorinfo подробноепредставлениеошибки краткоепредставлениеошибки ";
+/// Глобальные функции с такими словами в имени меняют базу, файлы или сеанс.
+const HARM: [&str; 44] = ["удал", "delet", "remov", "запис", "write", "сохран", "save", "установ", "set", "перемест", "move", "копир", "copy", "объедин", "merge", "раздел", "split", "созда", "create", "заверш", "terminat", "exit", "запуст", "run", "нача", "begin", "start", "фиксир", "commit", "отмен", "rollback", "выполн", "execut", "вычисл", "eval", "обнов", "update", "блокир", "lock", "подключ", "attach", "com", "отправ", "восстан"];
+
+struct Fact {
+    /// Для какого текста функции это узнали.
+    key: String,
+    name: String,
+    ty: Ty,
+}
+
+/// По месту функции: модуль и имя строчными буквами.
+static FACTS: LazyLock<Mutex<HashMap<String, Fact>>> = LazyLock::new(Default::default);
+
+fn facts() -> MutexGuard<'static, HashMap<String, Fact>> {
+    FACTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Функция, состав результата которой по тексту не виден.
+pub struct Want {
+    pub name: String,
+    pub key: String,
+    /// Почему её не стоит выполнять без спроса.
+    pub risk: Vec<String>,
+    /// Над какой строкой показать кнопку запуска.
+    line: usize,
+    place: String,
+    module: String,
+    lines: usize,
+}
+
+impl Want {
+    pub fn about(&self) -> Value {
+        json!({"name": self.name, "key": self.key, "risk": self.risk, "line": self.line})
+    }
+    pub fn job(&self) -> (String, usize) {
+        (self.module.clone(), self.lines)
+    }
+    /// Запомнить, что ответила база. Возвращает короткий рассказ о составе.
+    pub fn learn(&self, said: &str) -> String {
+        let ty = read(said);
+        let text = tell(&ty);
+        facts().insert(self.place.clone(), Fact { key: self.key.clone(), name: self.name.clone(), ty });
+        text
+    }
+}
+
+fn place(s: &Scope, name: &str) -> String {
+    let whose = s.subject().map_or(String::new(), |o| format!("{}.{}", o.kind, o.name));
+    format!("{whose}|{}|{}", s.title, name.to_lowercase())
+}
+
+pub fn known(s: &Scope, m: &Method) -> Option<Ty> {
+    if facts().is_empty() {
+        return None;
+    }
+    let place = place(s, &m.name);
+    // Функцию правят: до нового запуска прежний состав полезнее, чем никакой.
+    facts().get(&place).map(|f| f.ty.clone())
+}
+
+fn common(module: &str, name: &str) -> String {
+    format!("{}.{}", module.to_lowercase(), name.to_lowercase())
+}
+
+pub fn known_common(module: &str, name: &str) -> Option<Ty> {
+    facts().get(&common(module, name)).map(|f| f.ty.clone())
+}
+
+/// Состав функций, упомянутых в коде: сведения для модели.
+pub fn told(code: &str) -> String {
+    let words: HashSet<String> = query::tokens(code).into_iter().map(|t| t.low).collect();
+    let mut list: Vec<String> = facts().values().filter(|f| words.contains(&f.name.rsplit('.').next().unwrap_or("").to_lowercase())).map(|f| format!("{}() возвращает {}", f.name, tell(&f.ty))).collect();
+    list.sort();
+    if list.is_empty() { String::new() } else { format!("{}\n\n", list.join("\n")) }
+}
+
+fn tell(ty: &Ty) -> String {
+    let show = |keys: &[(String, Ty)]| keys.iter().take(60).map(|(n, t)| if t.names.is_empty() { n.clone() } else { format!("{n}: {}", t.names.join("|")) }).collect::<Vec<_>>().join(", ");
+    let mut out = if ty.names.is_empty() { "Неопределено".to_owned() } else { ty.text() };
+    if !ty.keys.is_empty() {
+        out += &format!(" ({})", show(&ty.keys));
+    } else if let Some(i) = &ty.items {
+        out += &format!(", внутри {}{}", i.text(), if i.keys.is_empty() { String::new() } else { format!(" ({})", show(&i.keys)) });
+    }
+    out
+}
+
+// ---------- что неясно ----------
+fn clear(s: &Scope, ty: &Ty, depth: u8) -> bool {
+    if ty.names.is_empty() || ty.is("Произвольный") {
+        return false;
+    }
+    if !ty.names.iter().any(|n| BOXES.contains(&n.as_str())) {
+        return true;
+    }
+    let fields = ty.query.as_ref().is_some_and(|q| !s.query_fields(q).is_empty());
+    let inside = !ty.keys.is_empty() || ty.items.is_some() || fields;
+    let whole = depth > 2 || !ty.is("Структура") || ty.keys.iter().all(|k| clear(s, &k.1, depth + 1));
+    inside && whole
+}
+
+/// Текст запроса или имена колонок собирают на ходу: по видимой части всего состава не узнать.
+fn pieced(s: &Scope, m: &Method) -> bool {
+    (m.body..m.to).any(|i| {
+        let query = s.toks[i].k == K::Text && { let low = &s.toks[i].low; low.contains("выбрать") || low.contains("select") };
+        let column = s.word(i, &["колонки", "columns"]) && s.word(i + 2, &["добавить", "add"]) || s.word(i, &["вставить", "insert"]) && s.sign(i - 1, ".") && s.chain(i - 2, i - 1, 0).0.is("Структура");
+        let open = if s.word(i, &["вставить", "insert"]) { i + 1 } else { i + 3 };
+        let made = column && s.sign(open, "(") && s.args(open).first().is_some_and(|a| a.1 != a.0 + 1 || s.toks[a.0].k != K::Text);
+        made || query && (s.sign(i + 1, "+") || s.sign(i - 1, "+")) || s.word(i, &["стрзаменить", "strreplace"]) && s.word(i + 4, &["текст", "text"])
+    })
+}
+
+/// Вызов функции: чья она, где имя и где открывающая скобка.
+struct Call {
+    module: Option<String>,
+    name: usize,
+    open: usize,
+}
+
+fn called(s: &Scope, i: usize) -> Option<Call> {
+    let t = s.toks.get(i).filter(|t| t.k == K::Word)?;
+    if i > 0 && s.sign(i - 1, ".") {
+        return None;
+    }
+    if s.sign(i + 1, "(") {
+        return s.method_named(&t.low).map(|_| Call { module: None, name: i, open: i + 1 });
+    }
+    if s.sign(i + 1, ".") && s.sign(i + 3, "(") {
+        return s.common_module(&t.low).map(|m| Call { module: Some(m), name: i + 2, open: i + 3 });
+    }
+    None
+}
+
+/// Обращаются ли к содержимому результата: через точку, скобки или в цикле.
+fn used(s: &Scope, i: usize, open: usize) -> bool {
+    let from = |k: usize| k > 0 && s.word(k - 1, &["из", "in"]);
+    let next = s.close(open) + 1;
+    if s.sign(next, ".") || s.sign(next, "[") || from(i) {
+        return true;
+    }
+    if i < 2 || !s.sign(i - 1, "=") || s.toks[i - 2].k != K::Word || i > 2 && s.sign(i - 3, ".") {
+        return false;
+    }
+    let (low, end) = (&s.toks[i - 2].low, s.method_of(i).map_or(s.toks.len(), |m| m.to));
+    (next..end.min(s.toks.len())).any(|k| s.toks[k].k == K::Word && s.toks[k].low == *low && !s.sign(k - 1, ".") && (s.sign(k + 1, ".") || s.sign(k + 1, "[") || from(k)))
+}
+
+/// Функции этого модуля и общих модулей, которые нужно выполнить, чтобы узнать состав.
+pub fn wants(s: &Scope) -> Vec<Want> {
+    let mut out: Vec<Want> = vec![];
+    let mut seen = HashSet::new();
+    for i in 0..s.toks.len() {
+        let Some(c) = called(s, i) else { continue };
+        let own = c.module.is_none().then(|| s.method_named(&s.toks[c.name].low)).flatten();
+        if own.is_some_and(|m| !s.methods[m].function || s.methods[m].directive == "&наклиенте" || s.methods[m].directive == "&atclient") || !used(s, i, c.open) {
+            continue;
+        }
+        let name = match &c.module {
+            Some(m) => format!("{m}.{}", s.raw(c.name)),
+            None => s.methods[own.unwrap()].name.clone(),
+        };
+        if !seen.insert(name.to_lowercase()) || out.len() >= 12 {
+            continue;
+        }
+        // Из всех вызовов берём тот, где известно больше значений.
+        let same = (0..s.toks.len()).filter(|k| s.toks[*k].low == s.toks[i].low).filter_map(|k| called(s, k)).filter(|x| s.toks[x.name].low == s.toks[c.name].low);
+        let args = same.map(|x| s.args(x.open).iter().map(|a| given(s, a.0, a.1)).collect::<Vec<_>>()).min_by_key(|l| l.iter().filter(|a| *a == "Неопределено").count()).unwrap_or_default().join(", ");
+        let mut risk = vec![];
+        let (code, place) = match (&c.module, own) {
+            (None, Some(m)) => {
+                let m = &s.methods[m];
+                let all = s.outcomes(m, 0);
+                let same = all.windows(2).all(|w| w[0].names == w[1].names);
+                if same && !pieced(s, m) && clear(s, &s.find_returns(m, 0), 0) {
+                    continue;
+                }
+                let code = trimmed(s, m);
+                risks(s, &code, &mut HashSet::new(), &mut risk);
+                (code, place(s, &m.name))
+            }
+            (Some(m), _) => {
+                if known_common(m, s.raw(c.name)).is_none() && clear(s, &s.chain(i, s.close(c.open) + 1, 0).0, 0) {
+                    continue;
+                }
+                common_risks(s, m, s.raw(c.name), &mut HashSet::new(), &mut risk);
+                (String::new(), common(m, s.raw(c.name)))
+            }
+            _ => continue,
+        };
+        let key = {
+            let mut h = std::hash::DefaultHasher::new();
+            // Комментарии и отступы на результат не влияют.
+            let words: Vec<String> = query::tokens(&code).into_iter().filter(|t| t.kind != query::Kind::Comment).map(|t| t.text.to_string()).collect();
+            (&words, &place, &risk).hash(&mut h);
+            format!("{:x}", h.finish())
+        };
+        if facts().get(&place).is_some_and(|f| f.key == key) {
+            continue;
+        }
+        let module = module(s, &code, &format!("{name}({args})"));
+        out.push(Want { line: own.map_or(s.toks[i].line, |m| s.methods[m].line), name, key, risk, place, module, lines: code.lines().count() });
+    }
+    out
+}
+
+// ---------- опасное ----------
+fn add(risk: &mut Vec<String>, what: &str) {
+    if risk.len() < 6 && !risk.iter().any(|r| r == what) {
+        risk.push(what.to_owned());
+    }
+}
+
+/// Чего в этом коде нельзя выполнять без спроса. Безопасным считается только знакомое чтение:
+/// запись, проведение, удаление, файлы, внешние системы и всё непонятное ждут решения человека.
+fn risks(s: &Scope, code: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+    let c = Scope::new(code, s.help, s.root, s.title).within(s.outer.clone());
+    let fields: HashSet<String> = around(&c).into_iter().map(|x| x.0.to_lowercase()).collect();
+    let listed = |list: &str, w: &str| list.contains(&format!(" {w} "));
+    for i in 0..c.toks.len() {
+        if c.toks[i].k != K::Word {
+            continue;
+        }
+        let low = c.toks[i].low.as_str();
+        if c.word(i, &["новый", "new"]) {
+            // Новый("Имя") и Новый(Переменная)
+            let name = if c.sign(i + 1, "(") { c.string(i + 2).unwrap_or_default() } else { c.raw(i + 1).to_owned() };
+            if !listed(MAKES, &name.to_lowercase()) {
+                add(out, format!("Новый {name}").trim());
+            }
+            continue;
+        }
+        if !c.sign(i + 1, "(") || i > 0 && c.word(i - 1, &["новый", "new", "процедура", "функция", "procedure", "function"]) {
+            continue;
+        }
+        if i == 0 || !c.sign(i - 1, ".") {
+            let word = matches!(low, "если" | "иначеесли" | "пока" | "и" | "или" | "не" | "из" | "по" | "возврат" | "вызватьисключение" | "if" | "elsif" | "while" | "and" | "or" | "not" | "in" | "to" | "return" | "raise");
+            let plain = listed(PLAIN, low) || low.starts_with("стр") && low != "строкасоединения" || s.help.global(low).is_some() && !HARM.iter().any(|h| low.contains(h));
+            if !word && !plain && c.method_named(low).is_none() {
+                add(out, c.raw(i));
+            }
+            continue;
+        }
+        if i >= 2 && c.word(i - 2, &["этотобъект", "thisobject"]) && c.method_named(low).is_some() {
+            continue;
+        }
+        let start = c.chain_start(i - 1);
+        if start + 2 == i && let Some(m) = s.common_module(&c.toks[start].low) {
+            common_risks(s, &m, c.raw(i), seen, out);
+            continue;
+        }
+        // Имя, которого в коде нет: общий модуль, если выгрузки нет или она ещё читается.
+        if start + 2 == i && c.toks[start].k == K::Word {
+            let head = &c.toks[start].low;
+            let made = (0..start).any(|k| c.toks[k].low == *head && (c.sign(k + 1, "=") || k > 0 && c.word(k - 1, &["каждого", "each"])));
+            let given = c.method_of(start).is_some_and(|m| m.params.iter().any(|p| p.0.to_lowercase() == *head));
+            let own = s.toks.iter().enumerate().any(|(k, t)| t.low == *head && s.sign(k + 1, "=")) || fields.contains(head);
+            if !made && !given && !own && c.chain(start, start + 1, 0).0.names.is_empty() {
+                add(out, &format!("{}.{}", c.raw(start), c.raw(i)));
+                continue;
+            }
+        }
+        // Справочники.Товары.Найти(): в модуле менеджера может быть свой метод с таким именем.
+        if start + 4 == i && let Some((_, kind)) = meta::MANAGERS.iter().find(|m| m.0.to_lowercase() == c.toks[start].low) {
+            let file = s.module_of(&format!("{kind}Менеджер.{}", c.raw(i - 2))).map(|x| x.1);
+            if file.and_then(|f| meta::exported(&f)).is_some_and(|l| l.iter().any(|e| e.name.to_lowercase() == low)) {
+                add(out, &format!("{}.{}", c.raw(i - 2), c.raw(i)));
+                continue;
+            }
+        }
+        let ty = c.chain(start, i - 1, 0).0;
+        let memory = !ty.names.is_empty() && ty.names.iter().all(|n| MEMORY.contains(&n.as_str()));
+        if !memory && !listed(READS, low) {
+            add(out, c.raw(i));
+        }
+    }
+}
+
+fn common_risks(s: &Scope, module: &str, name: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+    if out.len() >= 6 || !seen.insert(common(module, name)) {
+        return;
+    }
+    let full = format!("{module}.{name}");
+    let text = (seen.len() <= 30).then(|| s.module_of(&format!("ОбщийМодуль.{module}"))).flatten().and_then(|x| crate::project::read(&x.1).ok()).map(|t| t.replace('\r', ""));
+    // Модуля нет в выгрузке или цепочка вызовов слишком длинная.
+    let Some(text) = text else { return add(out, &full) };
+    let inner = Scope::new(&text, s.help, s.root, "");
+    match inner.method_named(&name.to_lowercase()) {
+        Some(m) => risks(s, &trimmed(&inner, &inner.methods[m]), seen, out),
+        None => add(out, &full),
+    }
+}
+
+// ---------- временный модуль ----------
+/// Только нужная функция и те свои методы, до которых она доходит. Номера строк прежние.
+/// Остальной модуль могут как раз дописывать, и он не собрался бы.
+fn trimmed(s: &Scope, m: &Method) -> String {
+    let mut todo = vec![m.from];
+    let mut done = HashSet::new();
+    let mut keep: Vec<(usize, usize)> = vec![];
+    while let Some(from) = todo.pop() {
+        if !done.insert(from) {
+            continue;
+        }
+        let Some(m) = s.methods.iter().find(|m| m.from == from) else { continue };
+        keep.push((m.line, m.end_line));
+        for i in m.body..m.to {
+            let own = i > 0 && (!s.sign(i - 1, ".") || i > 1 && s.word(i - 2, &["этотобъект", "thisobject"]));
+            if own && s.toks[i].k == K::Word && s.sign(i + 1, "(") && let Some(x) = s.method_named(&s.toks[i].low) {
+                todo.push(s.methods[x].from);
+            }
+        }
+    }
+    let first = s.methods.first().map_or(usize::MAX, |m| m.line);
+    let var = |l: &str| ["перем ", "var "].iter().any(|w| l.trim_start().to_lowercase().starts_with(w));
+    let last = keep.iter().map(|k| k.1).max().unwrap_or(0);
+    let lines = s.text.lines().take(last + 1).enumerate().map(|(i, l)| if keep.iter().any(|k| k.0 <= i && i <= k.1) || i < first && var(l) { l.trim_end_matches('\r') } else { "" });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// Чем заменить аргумент вызова: константа остаётся собой, остальное по типу и имени.
+fn given(s: &Scope, a: usize, b: usize) -> String {
+    if b == a + 1 {
+        let t = &s.toks[a];
+        let plain = match t.k {
+            K::Text => !s.raw(a).contains('\n'),
+            K::Number | K::Date => true,
+            _ => matches!(t.low.as_str(), "истина" | "ложь" | "true" | "false"),
+        };
+        if plain {
+            return s.raw(a).to_owned();
+        }
+    }
+    if a >= b {
+        return String::new();
+    }
+    let name = (a..b).rev().find(|i| s.toks[*i].k == K::Word).map_or("", |i| s.raw(i));
+    value(&s.eval(a, b, 0), name)
+}
+
+fn quoted(keys: &[(String, Ty)]) -> String {
+    format!("\"{}\"", keys.iter().map(|k| k.0.as_str()).filter(|k| !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || c == '_')).collect::<Vec<_>>().join(","))
+}
+
+/// Подходящее значение: пустое, но нужного типа.
+fn value(ty: &Ty, name: &str) -> String {
+    let guess = match query::value_for(name) {
+        "" => "Неопределено",
+        v => v,
+    };
+    let [one] = &ty.names[..] else { return guess.into() };
+    let (head, tail) = one.split_once('.').unwrap_or((one, ""));
+    match head {
+        "Строка" => "\"\"".into(),
+        "Число" => "0".into(),
+        "Булево" => "Ложь".into(),
+        "Дата" => if guess == "Неопределено" { "ТекущаяДатаСеанса()" } else { guess }.into(),
+        "СтандартныйПериод" => "Новый СтандартныйПериод(ВариантСтандартногоПериода.ЭтотМесяц)".into(),
+        "Массив" | "Соответствие" | "СписокЗначений" => format!("Новый {head}"),
+        "ДеревоЗначений" | "ДанныеФормыДерево" => format!("ИИ_Новая(\"ДеревоЗначений\", {})", quoted(&ty.keys)),
+        "ТаблицаЗначений" | "ДанныеФормыКоллекция" => format!("ИИ_Новая(\"ТаблицаЗначений\", {})", quoted(&ty.keys)),
+        "Структура" | "ДанныеФормыСтруктура" => if ty.keys.is_empty() { "Новый Структура".into() } else { format!("Новый Структура({})", quoted(&ty.keys)) },
+        h if h.ends_with("Ссылка") && !tail.is_empty() => format!("ПредопределенноеЗначение(\"{}.{tail}.ПустаяСсылка\")", h.trim_end_matches("Ссылка")),
+        _ => guess.into(),
+    }
+}
+
+/// Реквизиты, к которым модуль обращается без точки, и значения для них.
+fn around(s: &Scope) -> Vec<(String, Vec<String>)> {
+    let one = |n: &str, v: String| (n.to_owned(), vec![format!("{n} = {v};")]);
+    let inside = |keys: &[(String, Ty)]| -> Vec<String> { std::iter::once("Объект = Новый Структура;".to_owned()).chain(keys.iter().filter(|k| !k.0.starts_with('<')).map(|(n, t)| format!("Объект.Вставить(\"{n}\", {});", value(t, n)))).collect() };
+    let mut out: Vec<(String, Vec<String>)> = vec![];
+    let Some(o) = s.subject() else { return out };
+    let mut keys: Vec<(String, Ty)> = o.dims.iter().chain(&o.res).chain(&o.attrs).map(|a| (a.name.clone(), Ty::of(&a.types))).collect();
+    keys.extend(o.sections.iter().map(|x| {
+        let row = x.attrs.iter().cloned().chain([Attr::new("НомерСтроки", &["Число"])]);
+        (x.name.clone(), Ty { keys: row.map(|a| (a.name, Ty::of(&a.types))).collect(), ..Ty::one(TABLES[0]) })
+    }));
+    if s.part() == Part::Form {
+        for (n, t) in s.this().map(|t| t.keys.clone()).unwrap_or_default() {
+            if n == "Элементы" {
+                continue;
+            }
+            out.push(if t.is("ДанныеФормыСтруктура") && n == "Объект" { (n, inside(&t.keys)) } else { one(&n, value(&t, &n)) });
+        }
+    } else {
+        if !s.title.contains(": ") {
+            out.push(("Объект".into(), inside(&keys)));
+        }
+        out.extend(keys.iter().map(|(n, t)| one(n, value(t, n))));
+        if !matches!(o.kind.as_str(), "ВнешняяОбработка" | "ВнешнийОтчет" | "Обработка" | "Отчет") {
+            let own = Ty::one(format!("{}Ссылка.{}", o.kind, o.name));
+            out.extend([("Ссылка", own), ("Дата", Ty::one("Дата")), ("Номер", Ty::one("Строка")), ("Код", Ty::one("Строка")), ("Наименование", Ty::one("Строка"))].iter().map(|(n, t)| one(n, value(t, n))));
+        }
+    }
+    let mut seen = HashSet::new();
+    out.retain(|x| seen.insert(x.0.to_lowercase()));
+    out
+}
+
+fn module(s: &Scope, code: &str, call: &str) -> String {
+    let mut lines: Vec<String> = if code.is_empty() { vec![String::new()] } else { code.lines().map(str::to_owned).collect() };
+    let mut set = String::new();
+    if !code.is_empty() {
+        // Свои переменные модуля объявлены в нём самом.
+        let mine: HashSet<String> = lines.iter().take_while(|l| patch::methods(l).is_empty()).filter(|l| l.trim_start().to_lowercase().starts_with("перем ")).flat_map(|l| query::tokens(l)).map(|t| t.low).collect();
+        let words: HashSet<String> = query::tokens(code).into_iter().map(|t| t.low).collect();
+        let whole = words.contains("этотобъект") || words.contains("thisobject");
+        let vars: Vec<_> = around(s).into_iter().filter(|v| !mine.contains(&v.0.to_lowercase()) && (whole || words.contains(&v.0.to_lowercase()))).collect();
+        if !vars.is_empty() {
+            lines[0] = format!("Перем {}; {}", vars.iter().map(|v| format!("{} Экспорт", v.0)).collect::<Vec<_>>().join(", "), lines[0]);
+            set = vars.iter().flat_map(|v| &v.1).map(|x| format!("Попытка {x} Исключение КонецПопытки;\n")).collect();
+        }
+    }
+    format!("{}\n{HELP}\nФункция ИИ_Тело(ИИ_П) Экспорт\n{set}ИИ_Рез = {call};\nИИ_Описать(ИИ_Рез, \"\", 0);\nВозврат Новый Структура;\nКонецФункции\n", lines.join("\n"))
+}
+
+const HELP: &str = r#"Функция ИИ_Новая(ИИ_Вид, ИИ_Имена)
+	ИИ_Т = Новый(ИИ_Вид);
+	Для Каждого ИИ_К Из Новый Структура(ИИ_Имена) Цикл
+		ИИ_Т.Колонки.Добавить(ИИ_К.Ключ);
+	КонецЦикла;
+	Возврат ИИ_Т;
+КонецФункции
+Функция ИИ_Имя(ИИ_Т)
+	ИИ_М = Метаданные.НайтиПоТипу(ИИ_Т);
+	Если ИИ_М = Неопределено Тогда
+		Возврат Строка(ИИ_Т);
+	КонецЕсли;
+	ИИ_Х = XMLТип(ИИ_Т);
+	Если ИИ_Х <> Неопределено И СтрНайти(ИИ_Х.ИмяТипа, "Ref.") > 0 Тогда
+		Возврат "С:" + ИИ_М.ПолноеИмя();
+	КонецЕсли;
+	Возврат "О:" + ИИ_М.ПолноеИмя();
+КонецФункции
+Процедура ИИ_Строка(ИИ_Путь, ИИ_Т)
+	Сообщить("ИИ_Состав:" + ИИ_Путь + Символы.Таб + ИИ_Т);
+КонецПроцедуры
+Процедура ИИ_Колонки(ИИ_Все, ИИ_Путь, ИИ_Строки, ИИ_Г)
+	Для Каждого ИИ_К Из ИИ_Все Цикл
+		ИИ_Типы = ИИ_К.ТипЗначения.Типы();
+		ИИ_Есть = Ложь;
+		Если ИИ_Типы.Количество() = 0 И ИИ_Строки <> Неопределено Тогда
+			ИИ_Н = 0;
+			Для Каждого ИИ_С Из ИИ_Строки Цикл
+				ИИ_Н = ИИ_Н + 1;
+				Если ИИ_С[ИИ_К.Имя] <> Неопределено Тогда
+					ИИ_Описать(ИИ_С[ИИ_К.Имя], ИИ_Путь + "/" + ИИ_К.Имя, ИИ_Г + 1);
+					ИИ_Есть = Истина;
+					Прервать;
+				КонецЕсли;
+				Если ИИ_Н = 50 Тогда
+					Прервать;
+				КонецЕсли;
+			КонецЦикла;
+		КонецЕсли;
+		Если Не ИИ_Есть Тогда
+			ИИ_Имена = "";
+			Если ИИ_Типы.Количество() <= 8 Тогда
+				Для Каждого ИИ_Т Из ИИ_Типы Цикл
+					ИИ_Имена = ИИ_Имена + ИИ_Имя(ИИ_Т) + ",";
+				КонецЦикла;
+			КонецЕсли;
+			ИИ_Строка(ИИ_Путь + "/" + ИИ_К.Имя, ИИ_Имена);
+		КонецЕсли;
+	КонецЦикла;
+КонецПроцедуры
+Процедура ИИ_Описать(ИИ_З, ИИ_Путь, ИИ_Г)
+	ИИ_Т = ТипЗнч(ИИ_З);
+	ИИ_Строка(ИИ_Путь, ИИ_Имя(ИИ_Т));
+	Если ИИ_Г > 3 Тогда
+		Возврат;
+	КонецЕсли;
+	Попытка
+		Если ИИ_Т = Тип("ТаблицаЗначений") Тогда
+			ИИ_Колонки(ИИ_З.Колонки, ИИ_Путь, ИИ_З, ИИ_Г);
+		ИначеЕсли ИИ_Т = Тип("ДеревоЗначений") Тогда
+			ИИ_Колонки(ИИ_З.Колонки, ИИ_Путь, ИИ_З.Строки, ИИ_Г);
+		ИначеЕсли ИИ_Т = Тип("СтрокаТаблицыЗначений") Или ИИ_Т = Тип("СтрокаДереваЗначений") Тогда
+			ИИ_Ряд = Новый Массив;
+			ИИ_Ряд.Добавить(ИИ_З);
+			ИИ_Колонки(ИИ_З.Владелец().Колонки, ИИ_Путь, ИИ_Ряд, ИИ_Г);
+		ИначеЕсли ИИ_Т = Тип("РезультатЗапроса") Тогда
+			ИИ_Колонки(ИИ_З.Колонки, ИИ_Путь + "/[]", Неопределено, ИИ_Г);
+		ИначеЕсли ИИ_Т = Тип("ВыборкаИзРезультатаЗапроса") Тогда
+			ИИ_Колонки(ИИ_З.Владелец().Колонки, ИИ_Путь, Неопределено, ИИ_Г);
+		ИначеЕсли ИИ_Т = Тип("Структура") Или ИИ_Т = Тип("ФиксированнаяСтруктура") Тогда
+			Для Каждого ИИ_П Из ИИ_З Цикл
+				ИИ_Описать(ИИ_П.Значение, ИИ_Путь + "/" + ИИ_П.Ключ, ИИ_Г + 1);
+			КонецЦикла;
+		ИначеЕсли ИИ_Т = Тип("Соответствие") Тогда
+			Для Каждого ИИ_П Из ИИ_З Цикл
+				ИИ_Строка(ИИ_Путь + "/[]", "КлючИЗначение");
+				ИИ_Описать(ИИ_П.Ключ, ИИ_Путь + "/[]/Ключ", ИИ_Г + 1);
+				ИИ_Описать(ИИ_П.Значение, ИИ_Путь + "/[]/Значение", ИИ_Г + 1);
+				Прервать;
+			КонецЦикла;
+		ИначеЕсли ИИ_Т = Тип("Массив") Или ИИ_Т = Тип("ФиксированныйМассив") Тогда
+			Для Каждого ИИ_П Из ИИ_З Цикл
+				ИИ_Описать(ИИ_П, ИИ_Путь + "/[]", ИИ_Г + 1);
+				Прервать;
+			КонецЦикла;
+		КонецЕсли;
+	Исключение
+		// Состав этой части остаётся неизвестным.
+		ИИ_Г = ИИ_Г;
+	КонецПопытки;
+КонецПроцедуры"#;
+
+// ---------- ответ базы ----------
+/// «Таблица значений» это ТаблицаЗначений, «С:Справочник.Товары» это СправочникСсылка.Товары.
+fn type_name(t: &str) -> Option<String> {
+    let t = t.trim();
+    if t.is_empty() || matches!(t, "Null" | "Неопределено") {
+        return None;
+    }
+    if let Some((mark, full)) = t.split_once(':').filter(|x| matches!(x.0, "С" | "О")) {
+        let (kind, name) = full.split_once('.')?;
+        return Some(format!("{kind}{}.{name}", if mark == "С" { "Ссылка" } else { "Объект" }));
+    }
+    Some(t.split([' ', ':']).filter(|w| !w.is_empty()).map(|w| w[..w.chars().next().unwrap().len_utf8()].to_uppercase() + &w[w.chars().next().unwrap().len_utf8()..]).collect())
+}
+
+fn read(said: &str) -> Ty {
+    let mut root = Ty::default();
+    for l in said.lines().filter_map(|l| l.strip_prefix(MARK)) {
+        let Some((path, types)) = l.split_once('\t') else { continue };
+        let mut at = &mut root;
+        for p in path.split('/').filter(|p| !p.is_empty()) {
+            at = if p == "[]" {
+                at.items.get_or_insert_with(Default::default)
+            } else {
+                let i = at.keys.iter().position(|k| k.0 == p).unwrap_or_else(|| {
+                    at.keys.push((p.to_owned(), Ty::default()));
+                    at.keys.len() - 1
+                });
+                &mut at.keys[i].1
+            };
+        }
+        at.names = types.split(',').filter_map(type_name).collect();
+    }
+    root
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub const CODE: &str = "Перем Кэш;\nФункция ПолучитьДанные(Начало, Конец)\n\tОтвет = Новый Структура(\"Успех, Данные\");\n\tЕсли Начало > Конец Тогда\n\t\tВозврат Ответ;\n\tКонецЕсли;\n\tВозврат Собрать(\"Код,Товар,Цена\");\nКонецФункции\nФункция Собрать(Имена)\n\tТ = Новый ТаблицаЗначений;\n\tДля Каждого Имя Из СтрРазделить(Имена, \",\") Цикл\n\t\tТ.Колонки.Добавить(Имя);\n\tКонецЦикла;\n\tС = Т.Добавить();\n\tС.Цена = 10;\n\tС.Код = Комментарий + \"1\";\n\tВозврат Т;\nКонецФункции\nФункция Ясная()\n\tТ = Новый ТаблицаЗначений;\n\tТ.Колонки.Добавить(\"Код\");\n\tВозврат Т;\nКонецФункции\nПроцедура Выполнить1() Экспорт\n\tТЗ = ПолучитьДанные(ДатаНачала, ДатаОкончания);\n\tДля Каждого Строка Из ТЗ Цикл\n\t\tНС = Счета.Добавить();\n\t\tНС.Код = Строка.\n\tКонецЦикла;\n\tДля Каждого Х Из Ясная() Цикл\n\t\tХ.Код = 1;\n\tКонецЦикла;\nКонецПроцедуры\n";
+
+    #[test]
+    fn asks_only_unclear() {
+        let help = crate::help::none();
+        let s = Scope::new(CODE, help, None, "проба неясного");
+        let w = wants(&s);
+        assert_eq!(w.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["ПолучитьДанные"]);
+        assert!(w[0].risk.is_empty(), "{:?}", w[0].risk);
+        let m = &w[0].module;
+        // Недописанная процедура в запуск не попадает, а строки остаются на местах.
+        assert!(!m.contains("Строка.\n\tКонецЦикла") && !m.contains("Ясная") && m.contains("Перем Кэш;"), "{m}");
+        assert!(m.lines().nth(8).unwrap().starts_with("Функция Собрать") && m.contains("ИИ_Рез = ПолучитьДанные(НачалоМесяца(ТекущаяДатаСеанса()), "), "{m}");
+        let told = w[0].learn("ИИ_Состав:\tТаблица значений\nчужое\nИИ_Состав:/Код\tСтрока,\nИИ_Состав:/Товар\tNull,С:Справочник.Товары,\nИИ_Состав:/Цена\tЧисло\n");
+        assert_eq!(told, "ТаблицаЗначений (Код: Строка, Товар: СправочникСсылка.Товары, Цена: Число)");
+        let s = Scope::new(CODE, help, None, "проба неясного");
+        assert!(wants(&s).is_empty());
+        let at = CODE.find("Строка.\n").unwrap() + "Строка.".len();
+        let v = s.complete(at);
+        let got: Vec<&str> = v["items"].as_array().unwrap().iter().filter(|i| i["near"] == true).map(|i| i["label"].as_str().unwrap()).collect();
+        assert_eq!(got, ["Код", "Товар", "Цена"]);
+        // Текст функции изменился: прежний состав ещё помним, но спросим снова.
+        let new = CODE.replace("Цена\");", "Цена,Скидка\");");
+        let s = Scope::new(&new, help, None, "проба неясного");
+        assert_eq!(wants(&s).len(), 1);
+        assert_eq!(s.complete(new.find("Строка.\n").unwrap() + "Строка.".len())["items"].as_array().unwrap().iter().filter(|i| i["near"] == true).count(), 3);
+        assert!(super::told("А = ПолучитьДанные(1, 2)").contains("Товар: СправочникСсылка.Товары"));
+    }
+
+    /// Часть колонок названа в коде, остальные вычисляются: состав неполный.
+    #[test]
+    fn partly_known_is_unclear() {
+        let text = |c: &str| format!("Функция Х()\n\tТ = Новый ТаблицаЗначений;\n\tТ.Колонки.Добавить(\"Код\");\n\t{c}\n\tВозврат Т;\nКонецФункции\nПроцедура П()\n\tА = Х().Количество();\nКонецПроцедуры");
+        for (c, n) in [("", 0), ("Т.Колонки.Добавить(\"А\", Новый ОписаниеТипов(\"Число\"));", 0), ("Т.Колонки.Добавить(\"А\" + 1);", 1), ("Т.Колонки.Добавить(Имя);", 1)] {
+            assert_eq!(wants(&Scope::new(&text(c), crate::help::none(), None, "проба частей")).len(), n, "{c}");
+        }
+    }
+
+    #[test]
+    fn takes_call_with_known_arguments() {
+        let text = "Функция Х(А)\n\tВозврат А;\nКонецФункции\nФункция У(П)\n\tВозврат Х(П).Поле;\nКонецФункции\nПроцедура Ж()\n\tТ = Х(\"Код,Имя\").Поле;\nКонецПроцедуры";
+        let w = wants(&Scope::new(text, crate::help::none(), None, "проба вызовов"));
+        assert!(w[0].module.contains("ИИ_Рез = Х(\"Код,Имя\");"), "{}", w[0].module);
+    }
+
+    #[test]
+    fn sees_danger() {
+        let help = crate::help::none();
+        let text = "Функция Х()\n\tС = Новый COMОбъект(\"ADODB.Connection\");\n\tДок.Записать();\n\tВозврат С.Execute(\"\");\nКонецФункции\nПроцедура П()\n\tА = Х().Fields;\nКонецПроцедуры";
+        let w = wants(&Scope::new(text, help, None, "проба опасного"));
+        assert_eq!(w[0].risk, ["Новый COMОбъект", "Док.Записать", "Execute"]);
+        // К содержимому не обращаются: выполнять незачем.
+        assert!(wants(&Scope::new(&text.replace("Х().Fields", "Х()"), help, None, "проба опасного")).is_empty());
+    }
+
+    /// Удаление, проведение и всё незнакомое сами не запускаются, чтение запускается.
+    #[test]
+    fn dangerous_waits_for_person() {
+        let _alone = meta::tests::alone();
+        let root = meta::tests::sample("danger");
+        std::fs::create_dir_all(root.join("Documents/Заказ/Ext")).unwrap();
+        std::fs::write(root.join("Documents/Заказ/Ext/ManagerModule.bsl"), "Функция Найти(А) Экспорт\nКонецФункции\n").unwrap();
+        std::fs::write(root.join("CommonModules/Курсы/Ext/Module.bsl"), "Функция Читать() Экспорт\n\tЗ = Новый Запрос(\"ВЫБРАТЬ 1\");\n\tВозврат З.Выполнить().Выгрузить();\nКонецФункции\nФункция Провести(Д) Экспорт\n\tВозврат Глубже(Д);\nКонецФункции\nФункция Глубже(Д)\n\tД.Записать(РежимЗаписиДокумента.Проведение);\nКонецФункции\n").unwrap();
+        crate::project::forget();
+        crate::project::index(&root);
+        let risk = |body: &str| {
+            let text = format!("Функция Х(Д)\n\t{body}\n\tВозврат Д.Что;\nКонецФункции\nФункция Свой(О)\n\tО.Удалить();\nКонецФункции\nПроцедура П()\n\tА = Х(1);\n\tБ = А.Поле;\nКонецПроцедуры");
+            let w = wants(&Scope::new(&text, crate::help::none(), Some(&root), "проба запрета"));
+            assert_eq!((w.len(), w[0].line), (1, 0), "{body}");
+            w[0].risk.join("; ")
+        };
+        for (body, why) in [
+            ("Д.ПолучитьОбъект().Удалить();", "Удалить"),
+            ("О = Д.ПолучитьОбъект(); О.Записать(РежимЗаписиДокумента.Проведение);", "Записать"),
+            ("О.УстановитьПометкуУдаления(Истина);", "О.УстановитьПометкуУдаления"),
+            ("Свой(Д);", "Удалить"),
+            ("ЭтотОбъект.Свой(Д);", "Удалить"),
+            ("Курсы.Провести(Д);", "Записать"),
+            ("Курсы.Неизвестный(Д);", "Курсы.Неизвестный"),
+            ("М = ОбщегоНазначения.ОбщийМодуль(\"Курсы\"); М.Сделать();", "ОбщегоНазначения.ОбщийМодуль; Сделать"),
+            ("Документы.Заказ.Найти(1);", "Заказ.Найти"),
+            ("Константы.Курс.Установить(1);", "Установить"),
+            ("УдалитьОбъекты(Д);", "УдалитьОбъекты"),
+            ("Выполнить(\"Д.Удалить()\");", "Выполнить"),
+            ("А = Новый HTTPСоединение(\"х\");", "Новый HTTPСоединение"),
+            ("А = Новый(Имя);", "Новый"),
+            ("Д.Выполнить();", "Выполнить"),
+            ("УдалитьФайлы(\"х\");", "УдалитьФайлы"),
+            ("ЗафиксироватьТранзакцию();", "ЗафиксироватьТранзакцию"),
+        ] {
+            assert_eq!(risk(body), why, "{body}");
+        }
+        for body in ["", "Курсы.Читать();", "Т = Новый ТаблицаЗначений; Т.Колонки.Добавить(\"А\"); Т.Удалить(0);", "Если (Д = 1) И (Д = 2) Тогда\n\tСообщить(\"Удалить()\"); // О.Записать();\n\tКонецЕсли;", "А = Справочники.Номенклатура.НайтиПоКоду(\"1\");", "З = Новый Запрос(\"ВЫБРАТЬ 1\"); В = З.Выполнить().Выбрать(); Пока В.Следующий() Цикл КонецЦикла;"] {
+            assert_eq!(risk(body), "", "{body}");
+        }
+    }
+
+    #[test]
+    fn reads_nested() {
+        let t = read("ИИ_Состав:\tСтруктура\nИИ_Состав:/Строки\tМассив\nИИ_Состав:/Строки/[]\tСтруктура\nИИ_Состав:/Строки/[]/Сумма\tЧисло\nИИ_Состав:/Итог\tРезультат запроса\nИИ_Состав:/Итог/[]/Поле\tСтрока,");
+        assert_eq!(t.keys[0].1, Ty::list("Массив", Ty { keys: vec![("Сумма".into(), Ty::one("Число"))], ..Ty::one("Структура") }));
+        assert_eq!((t.keys[1].1.names[0].as_str(), t.keys[1].1.items.as_ref().unwrap().keys[0].0.as_str()), ("РезультатЗапроса", "Поле"));
+    }
+
+    /// Состав из настоящей базы: реквизиты обработки в аргументах, вложенные значения, ошибка в функции.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "нужны 1С и файловая база в AI1C_BASE"]
+    async fn real_shape() {
+        let exe = crate::onec::platform(None).unwrap();
+        crate::help::load(&exe, &std::env::temp_dir()).unwrap();
+        let help = crate::help::ready().unwrap();
+        let root = meta::tests::sample("shape");
+        let at = std::env::temp_dir().join(format!("ai1c-shape-{}", std::process::id()));
+        let id = crate::around::tests::sample(&at, &root);
+        let outer = crate::around::get(&at, &id, Some(&root));
+        let o = outer.clone().unwrap().object.clone();
+        println!("реквизиты: {:?}, таблицы: {:?}", o.attrs.iter().map(|a| (&a.name, &a.types)).collect::<Vec<_>>(), o.sections.iter().map(|s| &s.name).collect::<Vec<_>>());
+        let (attr, part) = (&o.attrs[0].name, &o.sections[0].name);
+        let code = format!("Функция Данные(П, ДатаС)\n\t{part}.Добавить();\n\tП2 = Объект.{attr};\n\tЗапрос = Новый Запрос;\n\tЗапрос.Текст = \"ВЫБРАТЬ 1 КАК Код, \"\"а\"\" КАК Имя, ДАТАВРЕМЯ(2020,1,1) \" + \"КАК Срок\";\n\tВозврат Запрос.Выполнить().Выгрузить();\nКонецФункции\nФункция Вложенное()\n\tМ = Новый Массив;\n\tС = Новый Структура;\n\tС.Вставить(\"Ставка\" + 1, 5);\n\tС.Вставить(\"Таблица\", Данные(1, '20200101'));\n\tМ.Добавить(С);\n\tВозврат ОбщееЧто(М);\nКонецФункции\nФункция ОбщееЧто(М)\n\tВозврат М;\nКонецФункции\nФункция Плохая()\n\tА = 1 / 0;\n\tВозврат ОбщееЧто(А);\nКонецФункции\nПроцедура Главная()\n\tТЗ = Данные({attr}, ДатаНачала);\n\tДля Каждого Стр Из ТЗ Цикл\n\t\tСтр.\n\tКонецЦикла;\n\tДля Каждого Эл Из Вложенное() Цикл\n\t\tЭл.\n\tКонецЦикла;\n\tБ = Плохая().Поле;\nКонецПроцедуры\n");
+        let scope = || Scope::new(&code, &help, Some(&root), "модуль").within(outer.clone());
+        let c = crate::console::Console::default();
+        c.open(&exe, &std::env::var("AI1C_BASE").unwrap()).unwrap();
+        let t = std::time::Instant::now();
+        while c.state()["state"] != "on" {
+            assert!(t.elapsed().as_secs() < 60, "{}", c.state());
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        let list = wants(&scope());
+        assert_eq!(list.len(), 3);
+        for w in &list {
+            let t = std::time::Instant::now();
+            let (m, n) = w.job();
+            match c.shape(m, n).await {
+                Ok(s) => println!("{} {:?}: {} {:?}", w.name, w.risk, w.learn(&s), t.elapsed()),
+                Err(e) => println!("{} ошибка: {e}\n{}", w.name, w.module.lines().take(25).collect::<Vec<_>>().join("\n")),
+            }
+        }
+        c.close();
+        let near = |w: &str| scope().complete(code.find(w).unwrap() + w.len())["items"].as_array().unwrap().iter().filter(|i| i["near"] == true).map(|i| i["label"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!((near("\tСтр."), near("\tЭл.")), (vec!["Код".to_owned(), "Имя".into(), "Срок".into()], vec!["Ставка1".to_owned(), "Таблица".into()]));
+        assert_eq!(wants(&scope()).len(), 1);
+    }
+}

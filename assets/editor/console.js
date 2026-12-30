@@ -123,12 +123,12 @@ function valueView(v, open) {
 
 // ---------- запуск кода ----------
 const Runner = (() => {
-  let state = 'idle', began = 0, result = null, form = null, risk = null, ran = null, tick, side = null, timed = localStorage.getItem('timed') === 'yes', agreed = '', hot = false, warming;
+  let state = 'idle', began = 0, result = null, form = null, risk = null, ran = null, tick, side = null, timed = localStorage.getItem('timed') === 'yes', agreed = '', halted = false, hot = false, warming;
   const atClient = plan => side === null ? plan.client : side;
   const show = () => Code.panel('run');
   const cell = v => el('span', { text: v });
   async function start(btn) {
-    if (state === 'run') return call('con.stop');
+    if (state === 'run') { halted = true; return call('con.stop'); }
     const c = Code.piece1();
     if (!c.text.trim()) return Code.say('Выполнять нечего: напишите код', true);
     Base.need(btn, () => prepare(c));
@@ -151,6 +151,7 @@ const Runner = (() => {
   async function go(c, plan, args) {
     form = risk = null;
     if (atClient(plan)) agreed = Base.name();
+    halted = false;
     state = 'run'; began = Date.now(); result = null; ran = c;
     Code.fault(null);
     Code.times(null);
@@ -159,7 +160,9 @@ const Runner = (() => {
     tick = setInterval(() => Code.rerun(), 500);
     show();
     const kept = Base.keep();
-    try { result = await call('con.code', { text: c.text, line: c.at, args, rollback: !kept, limit: Base.limit(), timed, client: side }); result.saved = kept; if (result.error) trouble('', 'run'); }
+    // База может как раз узнавать состав функции.
+    await Shapes.quiet();
+    try { if (halted) throw new Error('Запуск отменён, код не выполнялся'); result = await call('con.code', { text: c.text, line: c.at, args, rollback: !kept, limit: Base.limit(), timed, client: side }); result.saved = kept; if (result.error) trouble('', 'run'); }
     catch (e) { trouble(e.message, 'run'); result = { error: { text: e.message, line: null } }; }
     clearInterval(tick);
     state = 'idle';

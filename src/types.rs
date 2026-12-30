@@ -92,6 +92,8 @@ pub struct Ty {
     pub keys: Vec<(String, Ty)>,
     /// Текст запроса, который даст результат.
     pub query: Option<String>,
+    /// Что лежит внутри: элемент массива, строка результата запроса.
+    pub items: Option<Box<Ty>>,
 }
 
 impl Ty {
@@ -107,6 +109,11 @@ impl Ty {
     /// Ссылка на объект базы.
     pub fn is_ref(&self) -> bool {
         self.names.iter().any(|n| n.split('.').next().unwrap_or("").ends_with("Ссылка"))
+    }
+    /// Массив, элементы которого известны.
+    #[cfg(test)]
+    pub fn list(name: &str, item: Ty) -> Self {
+        Ty { items: Some(Box::new(item)), ..Ty::one(name) }
     }
     pub fn text(&self) -> String {
         self.names.join(", ")
@@ -139,12 +146,12 @@ pub struct Scope<'a> {
     pub methods: Vec<Method>,
     known: Known,
     /// Внешняя обработка или отчёт, для которых пишут код.
-    outer: Option<std::sync::Arc<around::Outer>>,
+    pub outer: Option<std::sync::Arc<around::Outer>>,
 }
 
 /// Какой это модуль: от него зависит, к чему можно обратиться без точки.
 #[derive(Clone, Copy, PartialEq)]
-enum Part {
+pub enum Part {
     Object,
     Form,
     Other,
@@ -219,17 +226,17 @@ impl<'a> Scope<'a> {
         self
     }
 
-    fn sign(&self, i: usize, s: &str) -> bool {
+    pub fn sign(&self, i: usize, s: &str) -> bool {
         self.toks.get(i).is_some_and(|t| t.k == K::Sign && t.low == s)
     }
-    fn word(&self, i: usize, w: &[&str]) -> bool {
+    pub fn word(&self, i: usize, w: &[&str]) -> bool {
         self.toks.get(i).is_some_and(|t| t.k == K::Word && w.contains(&t.low.as_str()))
     }
-    fn raw(&self, i: usize) -> &'a str {
+    pub fn raw(&self, i: usize) -> &'a str {
         self.toks.get(i).map_or("", |t| &self.text[t.at..t.end])
     }
     /// Содержимое строковой константы.
-    fn string(&self, i: usize) -> Option<String> {
+    pub fn string(&self, i: usize) -> Option<String> {
         let t = self.toks.get(i).filter(|t| t.k == K::Text)?;
         Some(self.text[t.at..t.end].trim_matches('"').replace("\"\"", "\""))
     }
@@ -355,7 +362,7 @@ impl<'a> Scope<'a> {
     }
 
     /// Что это за модуль: по хвосту заголовка, а без него по директивам компиляции.
-    fn part(&self) -> Part {
+    pub fn part(&self) -> Part {
         let tail = self.title.rsplit_once(": ").map_or(String::new(), |x| x.1.to_lowercase());
         match tail.as_str() {
             "" if self.text.contains("&На") || self.text.contains("&At") => Part::Form,
@@ -424,7 +431,7 @@ impl<'a> Scope<'a> {
                 }
             }
         }
-        Ty { names: vec!["ДанныеФормыСтруктура".into()], keys, query: None }
+        Ty { names: vec!["ДанныеФормыСтруктура".into()], keys, query: None, items: None }
     }
 
     fn rows<'x>(name: &str, columns: impl Iterator<Item = &'x Attr>, numbered: bool) -> Ty {
@@ -432,11 +439,11 @@ impl<'a> Scope<'a> {
         if numbered && !keys.iter().any(|k| k.0 == "НомерСтроки") {
             keys.push(("НомерСтроки".into(), Ty::one("Число")));
         }
-        Ty { names: vec![name.into()], keys, query: None }
+        Ty { names: vec![name.into()], keys, query: None, items: None }
     }
 
     /// Объект или форма, к которым модуль обращается без точки.
-    fn this(&self) -> Option<&Ty> {
+    pub fn this(&self) -> Option<&Ty> {
         self.known.this.get_or_init(|| self.find_this()).as_ref()
     }
 
@@ -461,9 +468,9 @@ impl<'a> Scope<'a> {
                     let path = |p: &str| p.split('.').try_fold(&ty, |t, n| t.keys.iter().find(|k| k.0 == n).map(|k| &k.1)).cloned();
                     let items = f.items.iter().map(|(n, t, p)| {
                         let row = path(p).filter(|t| t.is("ДанныеФормыКоллекция") || t.is("ДанныеФормыДерево")).map(|t| Ty { names: vec![if t.is("ДанныеФормыДерево") { "ДанныеФормыЭлементДерева" } else { "ДанныеФормыЭлементКоллекции" }.into()], ..t });
-                        (n.clone(), Ty { names: vec![(*t).into()], keys: row.map(|r| ("ТекущиеДанные".to_owned(), r)).into_iter().collect(), query: None })
+                        (n.clone(), Ty { names: vec![(*t).into()], keys: row.map(|r| ("ТекущиеДанные".to_owned(), r)).into_iter().collect(), query: None, items: None })
                     });
-                    let items = Ty { names: vec!["ВсеЭлементыФормы".into()], keys: items.collect(), query: None };
+                    let items = Ty { names: vec!["ВсеЭлементыФормы".into()], keys: items.collect(), query: None, items: None };
                     ty.keys.push(("Элементы".into(), items));
                 } else {
                     ty.keys.push(("Объект".into(), self.data(kind, &name, "Объект", &[], "Объект")));
@@ -667,12 +674,13 @@ impl<'a> Scope<'a> {
         {
             return t.clone();
         }
-        let ty = self.find_returns(m, depth);
+        // Что функция вернула на самом деле, точнее догадок по тексту.
+        let ty = crate::shape::known(self, m).unwrap_or_else(|| self.find_returns(m, depth));
         self.known.returns.borrow_mut().insert(m.from, (depth, ty.clone()));
         ty
     }
 
-    fn find_returns(&self, m: &Method, depth: u8) -> Ty {
+    pub fn find_returns(&self, m: &Method, depth: u8) -> Ty {
         let doc = self.doc(m);
         let mut ty = Ty::default();
         if let Some(i) = doc.iter().position(|l| l.trim().to_lowercase().starts_with("возвращаемое значение")) {
@@ -684,18 +692,22 @@ impl<'a> Scope<'a> {
         if depth > DEEP / 2 || !ty.names.is_empty() && !ty.keys.is_empty() {
             return ty;
         }
-        for i in m.body..m.to {
-            if self.word(i, &["возврат", "return"]) {
-                let found = self.eval(i + 1, self.statement_end(i + 1), depth + 2);
-                if !found.names.is_empty() && !found.is("Неопределено") {
-                    return if ty.names.is_empty() { found } else { Ty { keys: found.keys, ..ty } };
-                }
-            }
+        let all = self.outcomes(m, depth);
+        // Пустая заготовка на выходе по ошибке говорит меньше, чем возврат с известным составом.
+        let rich = |t: &&Ty| !t.keys.is_empty() || t.query.is_some() || t.items.is_some();
+        match all.iter().find(rich).or_else(|| all.iter().find(|t| !t.names.is_empty())) {
+            Some(f) if ty.names.is_empty() => f.clone(),
+            Some(f) => Ty { keys: f.keys.clone(), query: f.query.clone(), items: f.items.clone(), ..ty },
+            None => ty,
         }
-        ty
     }
 
-    fn statement_end(&self, from: usize) -> usize {
+    /// Тип каждого «Возврат», кроме «Неопределено». Пустой тип значит, что узнать его не удалось.
+    pub fn outcomes(&self, m: &Method, depth: u8) -> Vec<Ty> {
+        (m.body..m.to).filter(|i| self.word(*i, &["возврат", "return"])).map(|i| self.eval(i + 1, self.statement_end(i + 1), depth + 2)).filter(|t| !t.is("Неопределено")).collect()
+    }
+
+    pub fn statement_end(&self, from: usize) -> usize {
         let mut d = 0;
         for i in from..self.toks.len() {
             let t = &self.toks[i];
@@ -767,7 +779,7 @@ impl<'a> Scope<'a> {
         }
     }
 
-    fn common_module(&self, low: &str) -> Option<String> {
+    pub fn common_module(&self, low: &str) -> Option<String> {
         self.index()?.find("ОбщийМодуль", low).map(|o| o.name.clone())
     }
 
@@ -856,7 +868,7 @@ impl<'a> Scope<'a> {
             let names = meta::doc_types(doc[i].split_once(" - ").unwrap().1);
             let keys = doc[i + 1..].iter().map(|l| l.trim()).take_while(|l| l.starts_with('*')).filter_map(|l| l[1..].split_once(" - ")).map(|(k, t)| (k.trim().to_owned(), Ty::of(&meta::doc_types(t)))).collect();
             if !names.is_empty() {
-                return Ty { names, keys, query: None };
+                return Ty { names, keys, query: None, items: None };
             }
         }
         if let Some(d) = default {
@@ -874,12 +886,18 @@ impl<'a> Scope<'a> {
 
     /// Дополнить составом: Вставить у структуры, Колонки.Добавить у таблицы, Текст у запроса.
     fn enrich(&self, low: &str, ty: &mut Ty, from: usize, to: usize, depth: u8) {
-        let (st, table, q) = (ty.is("Структура"), ty.is("ТаблицаЗначений") || ty.is("ДеревоЗначений"), ty.is("Запрос"));
-        if !(st || table || q) {
+        let (st, table, q, list) = (ty.is("Структура"), ty.is("ТаблицаЗначений") || ty.is("ДеревоЗначений"), ty.is("Запрос"), ty.is("Массив") && ty.keys.is_empty());
+        if !(st || table || q || list) {
             return;
         }
         for k in from..to.min(self.toks.len()) {
             if self.toks[k].low != low || k > 0 && self.sign(k - 1, ".") || !self.sign(k + 1, ".") {
+                continue;
+            }
+            if list {
+                if ty.items.is_none() && self.word(k + 2, &["добавить", "add"]) && self.sign(k + 3, "(") && let Some(a) = self.args(k + 3).first() {
+                    ty.items = Some(self.eval(a.0, a.1, depth + 1)).filter(|t| !t.names.is_empty()).map(Box::new);
+                }
                 continue;
             }
             let (open, value) = if st && self.word(k + 2, &["вставить", "insert"]) {
@@ -895,7 +913,8 @@ impl<'a> Scope<'a> {
                 continue;
             };
             let args = if self.sign(open, "(") { self.args(open) } else { vec![] };
-            let Some(name) = args.first().and_then(|a| self.string(a.0)) else { continue };
+            // Имя из нескольких частей по тексту не узнать.
+            let Some(name) = args.first().filter(|a| a.1 == a.0 + 1).and_then(|a| self.string(a.0)) else { continue };
             let t = match args.get(1) {
                 Some(a) if value => self.eval(a.0, a.1, depth + 1),
                 // Новый ОписаниеТипов("Число")
@@ -982,7 +1001,7 @@ impl<'a> Scope<'a> {
     }
 
     /// Модуль выгрузки, где описаны методы типа: заголовок и файл.
-    fn module_of(&self, name: &str) -> Option<(String, PathBuf)> {
+    pub fn module_of(&self, name: &str) -> Option<(String, PathBuf)> {
         let (head, obj) = name.split_once('.')?;
         let obj = obj.split('.').next()?;
         if head == "ОбщийМодуль" {
@@ -1050,12 +1069,26 @@ impl<'a> Scope<'a> {
         // Запрос, его результат, выборка и таблица знают свои поля.
         if let Some(q) = &ty.query && called {
             if ty.is("Запрос") && low == "выполнить" {
-                return Ty { names: vec!["РезультатЗапроса".into()], keys: vec![], query: Some(q.clone()) };
+                return Ty { names: vec!["РезультатЗапроса".into()], keys: vec![], query: Some(q.clone()), items: None };
             }
             if ty.is("РезультатЗапроса") && (low == "выбрать" || low == "выгрузить") {
                 let n = if low == "выбрать" { "ВыборкаИзРезультатаЗапроса" } else { "ТаблицаЗначений" };
-                return Ty { names: vec![n.into()], keys: self.query_fields(q), query: None };
+                return Ty { names: vec![n.into()], keys: self.query_fields(q), query: None, items: None };
             }
+        }
+        // Состав результата узнали, выполнив функцию: текста запроса у него нет.
+        if let (Some(row), true, true) = (&ty.items, called, ty.is("РезультатЗапроса")) {
+            match low.as_str() {
+                "выбрать" | "select" => return Ty { names: vec!["ВыборкаИзРезультатаЗапроса".into()], ..(**row).clone() },
+                "выгрузить" | "unload" => return Ty { names: vec!["ТаблицаЗначений".into()], ..(**row).clone() },
+                _ => {}
+            }
+        }
+        if let (Some(row), true, "получить" | "get") = (&ty.items, called, low.as_str()) {
+            return (**row).clone();
+        }
+        if called && let Some(m) = ty.names.first().and_then(|n| n.strip_prefix("ОбщийМодуль.")) && let Some(t) = crate::shape::known_common(m, &low) {
+            return t;
         }
         if called && let Some(t) = self.rowed(ty, &low) {
             return t;
@@ -1102,7 +1135,7 @@ impl<'a> Scope<'a> {
     /// Методы таблиц, которые отдают строки или копию: колонки известны.
     fn rowed(&self, ty: &Ty, low: &str) -> Option<Ty> {
         let n = ty.names.iter().find(|n| n.split('.').next().is_some_and(|h| h.ends_with("ТабличнаяЧасть") || h == "ДанныеФормыКоллекция" || h == "ДанныеФормыСтруктураСКоллекцией"))?;
-        let row = if n.starts_with("ДанныеФормы") { Ty { names: vec!["ДанныеФормыЭлементКоллекции".into()], keys: ty.keys.clone(), query: None } } else { Ty::one(n.replacen("ТабличнаяЧасть", "ТабличнаяЧастьСтрока", 1)) };
+        let row = if n.starts_with("ДанныеФормы") { Ty { names: vec!["ДанныеФормыЭлементКоллекции".into()], keys: ty.keys.clone(), query: None, items: None } } else { Ty::one(n.replacen("ТабличнаяЧасть", "ТабличнаяЧастьСтрока", 1)) };
         let name = match low {
             "добавить" | "вставить" | "получить" | "найти" | "найтипоидентификатору" | "add" | "insert" | "get" | "find" | "findbyid" => return Some(row),
             "найтистроки" | "findrows" => "Массив",
@@ -1110,7 +1143,7 @@ impl<'a> Scope<'a> {
             _ => return None,
         };
         let keys = if row.keys.is_empty() { self.own(&row.names[0]).iter().map(|a| (a.name.clone(), Ty::of(&a.types))).collect() } else { row.keys };
-        Some(Ty { names: vec![name.into()], keys, query: None })
+        Some(Ty { names: vec![name.into()], keys, query: None, items: None })
     }
 
     /// «СправочникОбъект» у «СправочникСсылка.Валюты» это «СправочникОбъект.Валюты».
@@ -1130,21 +1163,26 @@ impl<'a> Scope<'a> {
 
     /// Что получит переменная в цикле «Для Каждого».
     pub fn item(&self, ty: &Ty) -> Ty {
+        if let Some(t) = ty.items.as_ref().filter(|_| !ty.is("РезультатЗапроса")) {
+            return (**t).clone();
+        }
         for n in &ty.names {
             let head = n.split('.').next().unwrap_or(n);
             if head.ends_with("ТабличнаяЧасть") {
                 return Ty::one(n.replacen("ТабличнаяЧасть", "ТабличнаяЧастьСтрока", 1));
             }
             if head == "ДанныеФормыКоллекция" {
-                return Ty { names: vec!["ДанныеФормыЭлементКоллекции".into()], keys: ty.keys.clone(), query: None };
+                return Ty { names: vec!["ДанныеФормыЭлементКоллекции".into()], keys: ty.keys.clone(), query: None, items: None };
             }
             if let Some(k) = self.kind(n).filter(|k| !k.items.is_empty()) {
                 let names: Vec<String> = k.items.iter().map(|t| self.concrete(n, t)).filter(|t| t != "Произвольный").collect();
-                return Ty { names, keys: ty.keys.clone(), query: None };
+                // У пары «ключ и значение» своих ключей структуры нет.
+                let pair = names.iter().any(|n| n == "КлючИЗначение");
+                return Ty { names, keys: if pair { vec![] } else { ty.keys.clone() }, query: None, items: None };
             }
-            // Найденные строки таблицы лежат в массиве.
-            if n == "Массив" && !ty.keys.is_empty() {
-                return Ty { names: vec!["СтрокаТаблицыЗначений".into()], keys: ty.keys.clone(), query: None };
+            // Найденные строки таблицы лежат в массиве. Без справки платформы строка таблицы тоже известна.
+            if matches!(n.as_str(), "Массив" | "ТаблицаЗначений") && !ty.keys.is_empty() {
+                return Ty { names: vec!["СтрокаТаблицыЗначений".into()], keys: ty.keys.clone(), query: None, items: None };
             }
         }
         Ty::default()

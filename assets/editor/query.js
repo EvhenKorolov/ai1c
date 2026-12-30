@@ -206,7 +206,7 @@ const Query = (() => {
     clearInterval(tick);
     tick = setInterval(drawResult, 500);
     refresh();
-    try { await f(); } catch (e) { result = { fail: e.message }; trouble(e.message, 'query'); }
+    try { await Shapes.quiet(); await f(); } catch (e) { result = { fail: e.message }; trouble(e.message, 'query'); }
     clearInterval(tick);
     running = 0;
     if (result?.parts?.some(p => p.error)) trouble('', 'query');

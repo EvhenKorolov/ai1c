@@ -536,40 +536,60 @@ impl Console {
             let opened = self.link.lock().unwrap().as_ref().map(|l| l.exe.clone());
             let exe = opened.or(exe).ok_or(crate::platform::NONE)?;
             let text = module(&r.text, &kind, &r.args, client, r.timed);
-            let mark: String = {
-                use sha2::{Digest, Sha256};
-                Sha256::digest(text.as_bytes()).iter().take(6).map(|b| format!("{b:02x}")).collect()
-            };
-            let dir = self.dir().ok_or("База не подключена")?;
-            let out = dir.join(format!("{mark}.epf"));
-            let _one = self.making.lock().await;
-            // Пока ждали очереди, текст могли поменять.
-            if turn.is_some_and(|t| t != self.warm.load(SeqCst)) {
-                return Ok((kind, None, client));
+            match self.assembled(exe, text, client, turn).await? {
+                Some(out) => file = Some(out),
+                None => return Ok((kind, None, client)),
             }
-            if !out.is_file() {
-                let to = out.clone();
-                tokio::task::spawn_blocking(move || {
-                    let spec = Spec { name: format!("Код{mark}"), title: "Код из помощника".into(), ..Default::default() };
-                    onec::assemble(&exe, &update::local().join("build"), &spec.name, &[], &to, |version| {
-                        let mut f = onec::files(&spec, &Code::default(), version);
-                        f.insert(if client { format!("{}/Forms/Форма/Ext/Form/Module.bsl", spec.name) } else { format!("{}/Ext/ObjectModule.bsl", spec.name) }, text.clone());
-                        if client {
-                            // Событиям формы в этом модуле отвечать нечем.
-                            let events = regex::Regex::new(r"(?s)<Events>.*?</Events>").unwrap();
-                            if let Some(x) = f.get_mut(&format!("{}/Forms/Форма/Ext/Form.xml", spec.name)) {
-                                *x = events.replace_all(x, "").into_owned();
-                            }
-                        }
-                        f
-                    })
-                })
-                .await
-                .map_err(|e| e.to_string())??;
-            }
-            file = Some(out);
         }
         Ok((kind, file, client))
+    }
+
+    /// Временная обработка с этим модулем. Пусто, если заготовка уже не нужна.
+    async fn assembled(&self, exe: PathBuf, text: String, client: bool, turn: Option<u64>) -> Result<Option<PathBuf>, String> {
+        let mark: String = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(text.as_bytes()).iter().take(6).map(|b| format!("{b:02x}")).collect()
+        };
+        let dir = self.dir().ok_or("База не подключена")?;
+        let out = dir.join(format!("{mark}.epf"));
+        let _one = self.making.lock().await;
+        // Пока ждали очереди, текст могли поменять.
+        if turn.is_some_and(|t| t != self.warm.load(SeqCst)) {
+            return Ok(None);
+        }
+        if !out.is_file() {
+            let to = out.clone();
+            tokio::task::spawn_blocking(move || {
+                let spec = Spec { name: format!("Код{mark}"), title: "Код из помощника".into(), ..Default::default() };
+                onec::assemble(&exe, &update::local().join("build"), &spec.name, &[], &to, |version| {
+                    let mut f = onec::files(&spec, &Code::default(), version);
+                    f.insert(if client { format!("{}/Forms/Форма/Ext/Form/Module.bsl", spec.name) } else { format!("{}/Ext/ObjectModule.bsl", spec.name) }, text.clone());
+                    if client {
+                        // Событиям формы в этом модуле отвечать нечем.
+                        let events = regex::Regex::new(r"(?s)<Events>.*?</Events>").unwrap();
+                        if let Some(x) = f.get_mut(&format!("{}/Forms/Форма/Ext/Form.xml", spec.name)) {
+                            *x = events.replace_all(x, "").into_owned();
+                        }
+                    }
+                    f
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+        }
+        Ok(Some(out))
+    }
+
+    /// Выполнить функцию ради состава её результата. Изменения в базе всегда откатываются.
+    pub async fn shape(&self, module: String, lines: usize) -> Result<String, String> {
+        let exe = self.link.lock().unwrap().as_ref().map(|l| l.exe.clone()).ok_or("База не подключена")?;
+        let file = self.assembled(exe, module, false, None).await?;
+        let job = json!({"what": "code", "text": "", "args": [], "rollback": true, "limit": 1});
+        let v = self.send(&job, file.as_deref(), false).await?;
+        if let Some(e) = v["error"].as_str() {
+            return Err(error(e, lines, 0)["text"].as_str().unwrap_or("").to_owned());
+        }
+        Ok(v["messages"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"))
     }
 
     pub async fn code(&self, exe: Option<PathBuf>, r: Run) -> Result<Value, String> {

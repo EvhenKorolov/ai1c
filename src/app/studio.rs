@@ -68,6 +68,7 @@ impl Shared {
                 let root = project_dir(&self.cfg.lock().unwrap());
                 let task = self.rt.spawn(async move {
                     ctx.about = tokio::task::spawn_blocking(move || crate::around::facts(&title, &file, root.as_deref(), 1500)).await.unwrap_or_default();
+                    ctx.about += &crate::shape::told(&ctx.prefix);
                     reply(me.ghost(ctx).await.map(Value::from))
                 });
                 // Прошлая подсказка уже не нужна, модель освобождаем сразу.
@@ -240,6 +241,37 @@ impl Shared {
                         tokio::task::spawn_blocking(move || crate::meta::learn(root.as_deref(), &said)).await.map_err(|e| e.to_string())?
                     };
                     reply(run.await.map(|t| json!(t)));
+                });
+            }
+            // Выполнить функцию ради состава её результата.
+            "shape.run" => {
+                let root = project_dir(&self.cfg.lock().unwrap()).and_then(|r| project::resolve(&r, "").ok());
+                self.rt.spawn(async move {
+                    let run = async {
+                        let (key, agreed) = (arg["key"].as_str().unwrap_or("").to_owned(), arg["agreed"] == true);
+                        let a: tools::Arg = serde_json::from_value(arg).map_err(|e| e.to_string())?;
+                        let want = tokio::task::spawn_blocking(move || {
+                            let help = help::ready().unwrap_or_default();
+                            crate::shape::wants(&a.scope(root.as_deref(), &help)).into_iter().find(|w| w.key == key)
+                        });
+                        // Пока ждали, код поменялся.
+                        let Some(want) = want.await.map_err(|e| e.to_string())? else { return Ok(Value::Null) };
+                        if !want.risk.is_empty() && !agreed {
+                            return Err(format!("Без вашего согласия не выполняется: {}", want.risk.join(", ")));
+                        }
+                        let (module, lines) = want.job();
+                        let shape = me.console.shape(module, lines);
+                        tokio::pin!(shape);
+                        let said = tokio::select! {
+                            r = &mut shape => r?,
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
+                                me.console.stop_waiting();
+                                shape.await.map_err(|_| "выполняется дольше минуты, ждать не стал".to_owned())?
+                            }
+                        };
+                        Ok(json!(want.learn(&said)))
+                    };
+                    reply(run.await);
                 });
             }
             "launch" => reply(if text("name").is_empty() { crate::start::launcher() } else { crate::start::open(&text("name")) }.map(|_| Value::Null)),

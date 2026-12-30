@@ -45,6 +45,7 @@ mod screens;
 mod secret;
 mod server;
 mod settings;
+mod shape;
 mod skd;
 mod spec;
 mod start;

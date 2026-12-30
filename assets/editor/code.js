@@ -567,7 +567,7 @@ const Code = (() => {
     Code.onspeed?.();
   }
   // Проверка сервером и своя: имена по типам, скорость.
-  function check() { lint(); look(); Runner.warm(); }
+  function check() { lint(); look(); Runner.warm(); Shapes.check(); }
   window.addEventListener('focus', () => call('fresh').catch(() => {}));
   function look() {
     clearTimeout(looking);
@@ -732,7 +732,7 @@ const Code = (() => {
     // Для палитры: методы открытого кода и сами вкладки.
     outline: () => open && editor ? [...text().matchAll(METHOD)].map(m => ({ name: m[1], line: text().slice(0, m.index + m[0].length).split('\n').length })) : [],
     leaves: () => all.map(t => ({ title: label(t), on: t === me, go: () => { showTab('code'); to(t); } })),
-    theme, refresh, say, ghost, options, title: () => title, context: () => Near.now().title, nearfile: () => Near.now().file, recheck: () => { if (open && editor) check(); }, costs: () => open && perf ? perf.methods : [], repaint: () => { if (open && editor) { check(); refresh(); } },
+    theme, refresh, say, ghost, options, title: () => title, shown: () => Boolean(open && editor), context: () => Near.now().title, nearfile: () => Near.now().file, recheck: () => { if (open && editor) check(); }, costs: () => open && perf ? perf.methods : [], repaint: () => { if (open && editor) { check(); refresh(); } },
     // Вызвать, когда Monaco загрузится.
     ready(f) { if (monaco) f(monaco); else { ready.push(f); load(); } },
     draft() { Code.open({ title: 'Новый код', text: localStorage.getItem('draft') || '', writable: true, draft: true, hunks: [] }); },

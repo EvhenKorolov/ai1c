@@ -184,9 +184,11 @@ function hints(monaco, names) {
   // Над методами: сколько раз они обращаются к базе.
   const changed = new monaco.Emitter();
   Code.onspeed = () => changed.fire();
+  Shapes.onlens(() => changed.fire());
+  monaco.editor.registerCommand('ai1c.shape', (_, key) => Shapes.press(key));
   L.registerCodeLensProvider('bsl', {
     onDidChange: changed.event,
-    provideCodeLenses: model => ({ lenses: (Outer.title(model) === null ? Code.costs() : []).map(c => ({ range: new monaco.Range(c.line + 1, 1, c.line + 1, 1), command: { id: 'ai1c.speed', title: `Обращений к базе: ${c.formula}, оценка ${c.score}` } })), dispose() {} }),
+    provideCodeLenses: model => ({ lenses: (Outer.title(model) === null ? Shapes.lenses() : []).map(w => ({ range: new monaco.Range(w.line + 1, 1, w.line + 1, 1), command: { id: 'ai1c.shape', title: w.title, arguments: [w.key] } })).concat((Outer.title(model) === null ? Code.costs() : []).map(c => ({ range: new monaco.Range(c.line + 1, 1, c.line + 1, 1), command: { id: 'ai1c.speed', title: `Обращений к базе: ${c.formula}, оценка ${c.score}` } }))), dispose() {} }),
   });
   L.registerCodeActionProvider('bsl', {
     provideCodeActions(model, range, ctx) {

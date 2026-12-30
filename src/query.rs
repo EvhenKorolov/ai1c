@@ -783,8 +783,8 @@ pub fn literal(text: &str, indent: &str) -> String {
 pub fn value_for(name: &str) -> &'static str {
     let l = name.to_lowercase();
     match () {
-        _ if l.starts_with("начал") => "НачалоМесяца(ТекущаяДатаСеанса())",
-        _ if l.starts_with("конец") || l.starts_with("конч") => "КонецДня(ТекущаяДатаСеанса())",
+        _ if l.contains("начал") => "НачалоМесяца(ТекущаяДатаСеанса())",
+        _ if l.contains("конец") || l.contains("конч") || l.contains("конца") => "КонецДня(ТекущаяДатаСеанса())",
         _ if l.contains("дата") || l == "период" || l.starts_with("момент") => "ТекущаяДатаСеанса()",
         _ if l.contains("массив") || l.contains("список") => "Новый Массив",
         _ => "",

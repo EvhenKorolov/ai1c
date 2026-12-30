@@ -33,8 +33,14 @@ pub struct Arg {
     pub dialect: Option<Dialect>,
 }
 
+impl Arg {
+    pub fn scope<'a>(&'a self, root: Option<&'a Path>, help: &'a Help) -> Scope<'a> {
+        Scope::new(&self.text, help, root, &self.title).within(if self.file.is_empty() { None } else { around::get(&around::folder(), &self.file, root) })
+    }
+}
+
 pub fn call(what: &str, a: &Arg, root: Option<&Path>, help: &Help) -> Result<Value, String> {
-    let scope = || Scope::new(&a.text, help, root, &a.title).within(if a.file.is_empty() { None } else { around::get(&around::folder(), &a.file, root) });
+    let scope = || a.scope(root, help);
     let at = || Scope::offset(&a.text, a.line, a.col);
     let dialect = || a.dialect.unwrap_or_else(|| Dialect::guess(&a.text));
     let need = || root.ok_or_else(|| "Укажите в настройках папку с выгрузкой конфигурации в файлы".to_owned());
@@ -59,6 +65,8 @@ pub fn call(what: &str, a: &Arg, root: Option<&Path>, help: &Help) -> Result<Val
         "audit.progress" => crate::audit::progress(),
         "audit.stop" => json!(crate::audit::stop()),
         "audit.open" => crate::audit::open(need()?, &a.name)?,
+        // Каких функций по тексту не понять.
+        "shape" => json!(crate::shape::wants(&scope()).iter().map(crate::shape::Want::about).collect::<Vec<_>>()),
         "complete" => scope().complete(at()),
         "hover" => scope().hover(at()),
         "signature" => scope().signature(at()),
