@@ -5,11 +5,17 @@ const Shapes = (() => {
   const failed = new Map(), agreed = new Set(), ran = new Set();
   let list = [], timer, turn = 0, run = null, looking = false;
   let onlens = () => {};
-  // Кнопка над функцией: для опасных, неудавшихся и когда самому выполнять запрещено.
-  const lenses = () => run ? [] : list.filter(w => !ready(w)).map(w => ({ line: w.line, title: failed.has(w.key) ? `▶ Выполнить ещё раз. Не вышло: ${failed.get(w.key).split('\n')[0].slice(0, 90)}` : `▶ Выполнить с откатом${w.risk.length ? '. Не только читает: ' + w.risk.join(', ') : ' и узнать состав'}`, key: w.key }));
+  // Кнопка стоит и над функцией, и над строкой, где её вызывают. Читающую подключённая база выполнит сама.
+  function title(w) {
+    if (run?.key === w.key) return 'Узнаю колонки, подождите';
+    if (failed.has(w.key)) return `▶ Выполнить ещё раз. Не вышло: ${failed.get(w.key).split('\n')[0].slice(0, 90)}`;
+    if (w.risk.length) return `▶ Выполнить с откатом. Не только читает: ${w.risk.join(', ')}`;
+    return Base.opening() ? 'Открываю базу, чтобы узнать колонки' : Base.on() ? '▶ Узнать колонки' : '▶ Узнать колонки: подключить базу';
+  }
+  const lenses = () => list.filter(w => run?.key === w.key || !Base.on() || !ready(w)).flatMap(w => [...new Set([w.line, ...w.calls])].map(line => ({ line, title: title(w), key: w.key })));
   const auto = () => localStorage.getItem('shapes') !== 'off';
   const allowed = w => agreed.has(w.key);
-  const ready = w => !failed.has(w.key) && !ran.has(w.key) && (allowed(w) || auto() && !w.risk.length);
+  const ready = w => !failed.has(w.key) && !ran.has(w.key) && (allowed(w) || auto() && w.used && !w.risk.length);
   const open = () => list.filter(w => !failed.has(w.key));
   function check(ms = 1500) {
     clearTimeout(timer);
@@ -33,7 +39,7 @@ const Shapes = (() => {
   }
   async function go(w, c, text) {
     let again = false;
-    run = { name: w.name };
+    run = { name: w.name, key: w.key };
     run.done = (async () => {
       try {
         const said = await call('shape.run', { title: c.title, file: c.file, text, key: w.key, agreed: allowed(w) });
@@ -57,8 +63,8 @@ const Shapes = (() => {
     const b = $('shape'), left = open(), bad = list.filter(w => failed.has(w.key));
     b.hidden = !run && !left.length && !bad.length;
     if (b.hidden) return;
-    const text = run ? 'Узнаю состав' : left.length ? Base.on() ? `Узнать состав: ${left.length}` : 'Состав: нужна база' : 'Состав не узнан';
-    b.replaceChildren(icon(run ? 'clock' : left.length ? 'spark' : 'warn', 14), el('span', { text }));
+    const text = run ? 'Узнаю состав' : left.length ? Base.on() ? `Узнать состав: ${left.length}` : Base.opening() ? 'Открываю базу' : 'Состав: нужна база' : 'Состав не узнан';
+    b.replaceChildren(icon(run || left.length && Base.opening() ? 'clock' : left.length ? 'spark' : 'warn', 14), el('span', { text }));
     b.setAttribute('aria-label', text);
     b.title = run ? `База выполняет ${run.name} с откатом, чтобы узнать состав результата. Нажмите, чтобы не ждать` : 'Редактор не видит по тексту, что возвращают: ' + list.map(w => w.name).join(', ');
   }
@@ -67,22 +73,32 @@ const Shapes = (() => {
     failed.delete(w.key);
     ran.delete(w.key);
     agreed.add(w.key);
-    if (Base.on()) check(0); else setTimeout(() => Base.choose($('shape'), () => check(0)), 60);
+    // Когда база откроется, функция выполнится сама.
+    if (Base.on()) check(0); else if (Base.opening()) Code.say(Base.opening()); else connect();
   }
+  const connect = () => Base.choose($('shape'), () => check(0));
   const why = w => w.risk.length ? `откат может не всё отменить: ${w.risk.join(', ')}` : 'только читает данные';
   function menu() {
     const b = $('shape');
     if (run) return call('con.stop');
+    if (Base.opening()) return openMenu(b, [Base.opening(), ['close', 'Отменить', 'Не подключать базу', Base.drop]]);
+    // Без базы нужен только её выбор.
+    if (!Base.on()) return connect();
     openMenu(b, [
       'Выполнить в базе с откатом и запомнить колонки',
       ...list.map(w => [failed.has(w.key) ? 'warn' : 'play', w.name, failed.get(w.key)?.split('\n')[0] || (w.risk.length ? `Сама не запустится, ${why(w)}` : 'Только читает данные'), () => ask(w)]),
       null,
-      !Base.on() && ['play', 'Подключить базу', 'Функции выполняет она', () => setTimeout(() => Base.choose(b, () => check(0)), 60)],
       ['spark', 'Выполнять самому', 'Только те, что лишь читают данные', () => { localStorage.setItem('shapes', auto() ? 'off' : 'on'); check(0); }, auto()],
-    ].filter(i => i !== false));
+    ]);
   }
   $('shape').onclick = menu;
-  let was = false;
-  Base.heard(() => { const on = Base.on(); if (on !== was) { was = on; draw(); if (on) check(300); } });
+  let was = false, told = false;
+  Base.heard(() => {
+    const on = Base.on(), opening = Boolean(Base.opening()) && !$('shape').hidden;
+    draw();
+    // В узком окне у кнопки виден только значок, поэтому пишем и внизу.
+    if (opening !== told) { told = opening; Code.say(opening ? 'Открываю базу. Войдите в неё в окне 1С' : ''); }
+    if (on !== was) { was = on; if (on) check(300); }
+  });
   return { check, lenses, press: key => { const w = list.find(w => w.key === key); if (w) ask(w); }, onlens: f => { onlens = f; }, quiet: () => run?.done };
 })();

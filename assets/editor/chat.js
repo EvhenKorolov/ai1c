@@ -7,13 +7,14 @@ const calm = matchMedia('(prefers-reduced-motion: reduce)');
 // ---------- меню ----------
 const menu = $('menu');
 let owner = null;
+// После выбора пункта кнопка сразу свободна: следующий список может открыться у неё же.
 // items: [значок, название, пояснение, действие, выбран, примерка] либо null: черта, строка: заголовок.
 let closed = null;
 function openMenu(btn, items, after = null) {
   if (owner === btn) return menu.hidePopover();
   owner = btn;
   closed = after;
-  menu.replaceChildren(...items.map(i => i === null ? el('hr') : typeof i === 'string' ? el('h4', { text: i }) : el('button', { role: 'menuitem', onmouseenter: () => i[5]?.(), onfocus: () => i[5]?.(), class: i[4] ? 'on' : '', onclick: () => { menu.hidePopover(); i[3](); } }, i[0] && (typeof i[0] === 'string' ? icon(i[0], 16) : i[0]), el('span', {}, el('b', { text: i[1] }), i[2] && el('small', { text: i[2] })), i[4] && icon('check', 15))));
+  menu.replaceChildren(...items.map(i => i === null ? el('hr') : typeof i === 'string' ? el('h4', { text: i }) : el('button', { role: 'menuitem', onmouseenter: () => i[5]?.(), onfocus: () => i[5]?.(), class: i[4] ? 'on' : '', onclick: () => { menu.hidePopover(); owner = null; i[3](); } }, i[0] && (typeof i[0] === 'string' ? icon(i[0], 16) : i[0]), el('span', {}, el('b', { text: i[1] }), i[2] && el('small', { text: i[2] })), i[4] && icon('check', 15))));
   menu.showPopover();
   // Пока готовился список, кнопку могли перерисовать: берём ту, что сейчас на экране.
   const at = btn.isConnected ? btn : [...document.querySelectorAll('.chip.base')].find(c => c.checkVisibility()) || btn;

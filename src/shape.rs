@@ -49,6 +49,10 @@ pub struct Want {
     pub risk: Vec<String>,
     /// Над какой строкой показать кнопку запуска.
     line: usize,
+    /// Строки вызовов: там кнопка нужнее всего.
+    calls: Vec<usize>,
+    /// К результату уже обращаются. Пока нет, функция сама не запускается.
+    used: bool,
     place: String,
     module: String,
     lines: usize,
@@ -56,7 +60,7 @@ pub struct Want {
 
 impl Want {
     pub fn about(&self) -> Value {
-        json!({"name": self.name, "key": self.key, "risk": self.risk, "line": self.line})
+        json!({"name": self.name, "key": self.key, "risk": self.risk, "line": self.line, "calls": self.calls, "used": self.used})
     }
     pub fn job(&self) -> (String, usize) {
         (self.module.clone(), self.lines)
@@ -157,6 +161,11 @@ fn called(s: &Scope, i: usize) -> Option<Call> {
     None
 }
 
+/// Результат положили в переменную: `ТЗ = Получить();`
+fn kept(s: &Scope, i: usize) -> bool {
+    i >= 2 && s.sign(i - 1, "=") && s.toks[i - 2].k == K::Word && (i == 2 || s.sign(i - 3, ";") || s.word(i - 3, &["тогда", "then", "иначе", "else", "цикл", "do", "попытка", "try"]) || !s.sign(i - 3, ".") && s.toks[i - 3].line != s.toks[i - 2].line)
+}
+
 /// Обращаются ли к содержимому результата: через точку, скобки или в цикле.
 fn used(s: &Scope, i: usize, open: usize) -> bool {
     let from = |k: usize| k > 0 && s.word(k - 1, &["из", "in"]);
@@ -164,7 +173,7 @@ fn used(s: &Scope, i: usize, open: usize) -> bool {
     if s.sign(next, ".") || s.sign(next, "[") || from(i) {
         return true;
     }
-    if i < 2 || !s.sign(i - 1, "=") || s.toks[i - 2].k != K::Word || i > 2 && s.sign(i - 3, ".") {
+    if !kept(s, i) {
         return false;
     }
     let (low, end) = (&s.toks[i - 2].low, s.method_of(i).map_or(s.toks.len(), |m| m.to));
@@ -178,7 +187,7 @@ pub fn wants(s: &Scope) -> Vec<Want> {
     for i in 0..s.toks.len() {
         let Some(c) = called(s, i) else { continue };
         let own = c.module.is_none().then(|| s.method_named(&s.toks[c.name].low)).flatten();
-        if own.is_some_and(|m| !s.methods[m].function || s.methods[m].directive == "&наклиенте" || s.methods[m].directive == "&atclient") || !used(s, i, c.open) {
+        if own.is_some_and(|m| !s.methods[m].function || s.methods[m].directive == "&наклиенте" || s.methods[m].directive == "&atclient") || !used(s, i, c.open) && !(own.is_some() && kept(s, i)) {
             continue;
         }
         let name = match &c.module {
@@ -189,8 +198,11 @@ pub fn wants(s: &Scope) -> Vec<Want> {
             continue;
         }
         // Из всех вызовов берём тот, где известно больше значений.
-        let same = (0..s.toks.len()).filter(|k| s.toks[*k].low == s.toks[i].low).filter_map(|k| called(s, k)).filter(|x| s.toks[x.name].low == s.toks[c.name].low);
-        let args = same.map(|x| s.args(x.open).iter().map(|a| given(s, a.0, a.1)).collect::<Vec<_>>()).min_by_key(|l| l.iter().filter(|a| *a == "Неопределено").count()).unwrap_or_default().join(", ");
+        let same: Vec<(usize, Call)> = (0..s.toks.len()).filter(|k| s.toks[*k].low == s.toks[i].low).filter_map(|k| Some((k, called(s, k)?))).filter(|x| s.toks[x.1.name].low == s.toks[c.name].low).collect();
+        let mut calls: Vec<usize> = same.iter().filter(|(k, x)| used(s, *k, x.open) || kept(s, *k)).map(|(k, _)| s.toks[*k].line).collect();
+        calls.dedup();
+        let used = same.iter().any(|(k, x)| used(s, *k, x.open));
+        let args = same.iter().map(|x| &x.1).map(|x| s.args(x.open).iter().map(|a| given(s, a.0, a.1)).collect::<Vec<_>>()).min_by_key(|l| l.iter().filter(|a| *a == "Неопределено").count()).unwrap_or_default().join(", ");
         let mut risk = vec![];
         let (code, place) = match (&c.module, own) {
             (None, Some(m)) => {
@@ -224,7 +236,7 @@ pub fn wants(s: &Scope) -> Vec<Want> {
             continue;
         }
         let module = module(s, &code, &format!("{name}({args})"));
-        out.push(Want { line: own.map_or(s.toks[i].line, |m| s.methods[m].line), name, key, risk, place, module, lines: code.lines().count() });
+        out.push(Want { line: own.map_or(s.toks[i].line, |m| s.methods[m].line), calls, used, name, key, risk, place, module, lines: code.lines().count() });
     }
     out
 }
@@ -616,14 +628,24 @@ pub mod tests {
         assert!(w[0].module.contains("ИИ_Рез = Х(\"Код,Имя\");"), "{}", w[0].module);
     }
 
+    /// Кнопка нужна у вызова, даже если к результату ещё не обращались.
+    #[test]
+    fn shows_calls() {
+        let text = "Функция Х(А)\n\tВозврат А;\nКонецФункции\nПроцедура Ж()\n\tТЗ = Х(1);\n\tЕсли ТЗ = Х(2) Тогда\n\tКонецЕсли;\nКонецПроцедуры";
+        let look = |t: &str| wants(&Scope::new(t, crate::help::none(), None, "проба мест")).iter().map(|w| (w.line, w.calls.clone(), w.used)).collect::<Vec<_>>();
+        assert_eq!(look(text), [(0, vec![4], false)]);
+        assert_eq!(look(&text.replace("КонецЕсли;", "КонецЕсли;\n\tДля Каждого С Из ТЗ Цикл\n\tКонецЦикла;")), [(0, vec![4], true)]);
+    }
+
     #[test]
     fn sees_danger() {
         let help = crate::help::none();
         let text = "Функция Х()\n\tС = Новый COMОбъект(\"ADODB.Connection\");\n\tДок.Записать();\n\tВозврат С.Execute(\"\");\nКонецФункции\nПроцедура П()\n\tА = Х().Fields;\nКонецПроцедуры";
         let w = wants(&Scope::new(text, help, None, "проба опасного"));
         assert_eq!(w[0].risk, ["Новый COMОбъект", "Док.Записать", "Execute"]);
-        // К содержимому не обращаются: выполнять незачем.
-        assert!(wants(&Scope::new(&text.replace("Х().Fields", "Х()"), help, None, "проба опасного")).is_empty());
+        // К содержимому не обращаются: кнопка есть, но сама функция не запускается. Без переменной нет и кнопки.
+        assert!(!wants(&Scope::new(&text.replace("Х().Fields", "Х()"), help, None, "проба опасного"))[0].used);
+        assert!(wants(&Scope::new(&text.replace("А = Х().Fields", "Х()"), help, None, "проба опасного")).is_empty());
     }
 
     /// Удаление, проведение и всё незнакомое сами не запускаются, чтение запускается.

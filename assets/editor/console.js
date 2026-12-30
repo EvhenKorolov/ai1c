@@ -23,7 +23,7 @@ const Base = (() => {
     const my = ++turn;
     now = { state: 'wait', base: name, seconds: 0 };
     tell();
-    try { await call('con.open', { name }); if (my === turn) poll(); } catch (e) { if (my !== turn) return; now = { state: 'none', error: e.message }; then = null; tell(); }
+    try { await call('con.open', { name }); if (my === turn) poll(); } catch (e) { if (my !== turn) return; now = { state: 'none', error: e.message }; then = null; tell(); alarm(`Не удалось открыть базу «${short(name)}». ${e.message}`); }
   }
   async function drop() {
     clearTimeout(timer);
@@ -64,7 +64,7 @@ const Base = (() => {
     el('button.tool', { title: 'Открыть файл', 'aria-label': 'Открыть файл', onclick: () => call('load').then(t => { if (t !== null) put(t); }).catch(e => say(e.message, true)) }, icon('folder', 17)),
     el('button.tool', { title: 'Сохранить в файл', 'aria-label': 'Сохранить в файл', onclick: () => call('save', { text: get(), name: kind === 'code' ? 'Код.bsl' : 'Запрос.sdbl' }).then(n => { if (n) say('Сохранено: ' + n); }).catch(e => say(e.message, true)) }, icon('save', 17))];
   return {
-    server, chip, guard, question, waiting, lim, past, files, remember, choose, on: () => now.state === 'on', working: () => now.state === 'on' && now.working, name: () => short(now.base), error: () => now.error, keep: () => keep, limit: () => limit,
+    server, chip, guard, question, waiting, lim, past, files, remember, choose, on: () => now.state === 'on', opening: () => now.state === 'wait' && waits(), drop, working: () => now.state === 'on' && now.working, name: () => short(now.base), error: () => now.error, keep: () => keep, limit: () => limit,
     heard: f => heard.push(f),
     again: () => now.base && open(now.base),
     // Выполнить, когда база подключена. Если нет, сначала предложить её выбрать.
