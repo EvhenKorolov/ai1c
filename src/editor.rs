@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Gdi::ClientToScreen;
-use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+use windows::Win32::System::DataExchange::{CountClipboardFormats, GetClipboardSequenceNumber};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -146,16 +146,30 @@ fn restore_clipboard(s: Saved) {
 fn copy(host: Win, wait_ms: u64) -> Res<Option<String>> {
     let before = unsafe { GetClipboardSequenceNumber() };
     chord(host, &[VK_CONTROL, VK_C])?;
-    let end = Instant::now() + Duration::from_millis(wait_ms);
+    let start = Instant::now();
+    let mut again = false;
     while unsafe { GetClipboardSequenceNumber() } == before {
-        if Instant::now() > end {
+        let ms = start.elapsed().as_millis() as u64;
+        if ms > wait_ms {
             return Ok(None);
+        }
+        // Пока буфер держит кто-то ещё, конфигуратор молча пропускает копирование. Нажимаем второй раз.
+        if !again && ms > wait_ms / 2 {
+            again = true;
+            chord(host, &[VK_CONTROL, VK_C])?;
         }
         sleep(8);
     }
     // Буфер могут держать журнал буфера обмена и другие программы.
+    let mut empty = 0;
     for _ in 0..60 {
         sleep(15);
+        // За концом строки конфигуратор выделяет пустоту и при копировании только очищает буфер.
+        // Пуст он бывает и на миг перед записью, поэтому ждём.
+        empty = if unsafe { CountClipboardFormats() } == 0 { empty + 1 } else { 0 };
+        if empty > 20 {
+            return Ok(Some(String::new()));
+        }
         if let Ok(t) = clipboard().and_then(|mut c| c.get_text().map_err(|e| e.to_string())) {
             return Ok(Some(t.replace("\r\n", "\n")));
         }
@@ -205,10 +219,13 @@ fn copy_selected(h: &mut impl Hands, wait: u64, edge: Edge) -> Res<Option<String
     let (there, back) = nudge(edge);
     h.press(&[VK_SHIFT, there])?;
     h.rest(30);
-    let moved = h.copy(wait)?.unwrap_or_default();
+    let moved = h.copy(wait)?;
     h.press(&[VK_SHIFT, back])?;
     h.rest(30);
-    Ok(really_selected(&t, &moved, edge).then_some(t))
+    // Выделена пустая первая строка: каретка ушла за её конец, и в выделении ничего не осталось.
+    // Без выделения там скопировался бы перевод строки.
+    let blank = edge == Edge::Start && t == "\n" && moved.as_deref() == Some("");
+    Ok((blank || really_selected(&t, &moved.unwrap_or_default(), edge)).then_some(t))
 }
 
 const SLOW: &str = "Конфигуратор не успел отдать весь модуль. Подождите, пока он освободится, и повторите";
@@ -230,6 +247,44 @@ fn steady(h: &mut impl Hands, wait: u64) -> Res<Option<String>> {
 /// Текст от каретки до края модуля, он уже выделен. Пустая копия бывает и на самом краю, и когда конфигуратор
 /// занят. Различаем их, выделив один знак: на краю скопируется он один. None: не скопировалось и это.
 fn side(h: &mut impl Hands, wait: u64, edge: Edge) -> Res<Option<String>> {
+    // С начала строки Shift+влево не уходит на прошлую, а обратное Shift+вправо сдвинуло бы каретку за конец строки.
+    // Модуль с переводом строки в конце кончается как раз началом пустой строки, поэтому его край проверяем иначе.
+    if edge == Edge::End {
+        match h.copy(wait)? {
+            None => {
+                // На пустой последней строке копировать нечего. Строка выше скопируется, если конфигуратор не занят.
+                h.press(&[VK_SHIFT, VK_UP])?;
+                h.rest(30);
+                let above = steady(h, wait.max(1500));
+                h.press(&[VK_SHIFT, VK_DOWN])?;
+                h.rest(30);
+                if above?.is_none() {
+                    // Строки выше нет и в пустом модуле. Тогда копируется пустота за концом строки.
+                    h.press(&[VK_SHIFT, VK_RIGHT])?;
+                    h.rest(30);
+                    let past = steady(h, wait.max(1500));
+                    h.press(&[VK_SHIFT, VK_LEFT])?;
+                    h.rest(30);
+                    return Ok(past?.filter(|t| t.is_empty()));
+                }
+                match h.copy(wait)? {
+                    None => return Ok(Some(String::new())),
+                    Some(_) => {
+                        if let Some(t) = steady(h, 2000)?.filter(|t| t.ends_with('\n')) {
+                            return Ok(Some(t));
+                        }
+                    }
+                }
+            }
+            // Последняя строка без выделения копируется без перевода строки, значит это выделение.
+            Some(t) if t.ends_with('\n') => {
+                if let Some(t) = steady(h, 2000)?.filter(|t| t.ends_with('\n')) {
+                    return Ok(Some(t));
+                }
+            }
+            Some(_) => {}
+        }
+    }
     if let Some(t) = copy_selected(h, wait, edge)? {
         return Ok(Some(t));
     }
@@ -238,8 +293,10 @@ fn side(h: &mut impl Hands, wait: u64, edge: Edge) -> Res<Option<String>> {
     h.rest(30);
     let one = steady(h, wait.max(1500));
     // Один знак остаётся и от выделения в два знака. Ещё шаг: на краю станет два, а там не останется ничего.
+    // У начала модуля это не помогает: из пустой первой строки каретка уходит за её конец. Там копируем ещё раз.
     let mut edgy = false;
-    if let Ok(Some(t)) = &one
+    if edge != Edge::Start
+        && let Ok(Some(t)) = &one
         && t.chars().count() <= 1
     {
         h.press(&[VK_SHIFT, there])?;
@@ -251,14 +308,15 @@ fn side(h: &mut impl Hands, wait: u64, edge: Edge) -> Res<Option<String>> {
     }
     h.press(&[VK_SHIFT, back])?;
     h.rest(30);
-    if one?.is_none() {
-        return Ok(None);
-    }
+    let Some(one) = one? else { return Ok(None) };
     if edgy {
         return Ok(Some(String::new()));
     }
     // Текст есть, он просто опоздал.
-    let Some(t) = steady(h, 2000)? else { return Err(SLOW.into()) };
+    let Some(t) = steady(h, 2000)? else {
+        // Ответил пустотой, а копировать нечего: модуль пуст.
+        return if one.is_empty() { Ok(Some(one)) } else { Err(SLOW.into()) };
+    };
     if t.trim_end_matches('\n').contains('\n') {
         return Ok(Some(t));
     }
@@ -387,6 +445,18 @@ fn repeat(host: Win, keys: &[VIRTUAL_KEY], n: usize) -> Res<()> {
 /// Изменить модуль: `f` получает его текст и возвращает новый. Заменяются только отличающиеся строки,
 /// всё вместе отменяется одним Ctrl+Z. Перед вставкой проверяем, что выделено именно то, что нужно.
 pub fn rewrite(host: Win, f: impl Fn(&str) -> Res<String>) -> Res<()> {
+    for _ in 0..3 {
+        if put(host, &f)? {
+            return Ok(());
+        }
+        #[cfg(debug_assertions)]
+        eprintln!("вставка пропущена, повторяем");
+    }
+    Err("Конфигуратор не принял вставку, модуль не изменён. Повторите".into())
+}
+
+/// Одна попытка. false: конфигуратор пропустил вставку, модуль остался прежним. Так бывает, когда буфер в этот миг держит кто-то ещё.
+fn put(host: Win, f: &impl Fn(&str) -> Res<String>) -> Res<bool> {
     /// Дальше идти стрелками долго, проще заменить модуль целиком.
     const FAR: usize = 1500;
     let read = |wait| {
@@ -403,12 +473,13 @@ pub fn rewrite(host: Win, f: impl Fn(&str) -> Res<String>) -> Res<()> {
     // Конфигуратор мог не успеть скопировать: прежде чем отказать, читаем ещё раз и ждём дольше.
     let (line, new, old) = read(700).or_else(|_: String| read(2000))?;
     let (a, b): (Vec<&str>, Vec<&str>) = (old.split('\n').collect(), new.split('\n').collect());
-    let Some((from, to, end)) = span(&a, &b) else { return Ok(()) };
+    let Some((from, to, end)) = span(&a, &b) else { return Ok(true) };
     let _g = BUSY.lock().unwrap_or_else(|e| e.into_inner());
     activate(host)?;
     let saved = save_clipboard();
     let r = (|| {
         let mut text = b[from..end].join("\n");
+        let mut picked = a[from..to].join("\n");
         let mut ready = false;
         if from.abs_diff(line) + (to - from) < FAR {
             chord(host, &[VK_HOME])?;
@@ -417,8 +488,7 @@ pub fn rewrite(host: Win, f: impl Fn(&str) -> Res<String>) -> Res<()> {
             repeat(host, &[VK_SHIFT, VK_DOWN], to - from - 1)?;
             chord(host, &[VK_SHIFT, VK_END])?;
             sleep(60);
-            let want = a[from..to].join("\n");
-            ready = copy(host, 700)?.is_some_and(|t| t == want);
+            ready = copy(host, 700)?.is_some_and(|t| t == picked);
         }
         if !ready {
             // Свёрнутые процедуры сбивают счёт строк: берём весь модуль.
@@ -430,11 +500,33 @@ pub fn rewrite(host: Win, f: impl Fn(&str) -> Res<String>) -> Res<()> {
                 return Err("Не удалось точно выделить код в модуле, он не изменён. Скопируйте новый текст вручную".into());
             }
             text = new.clone();
+            picked = old.clone();
         }
-        set_text(&text.replace('\n', "\r\n"))?;
-        chord(host, &[VK_CONTROL, VK_V])?;
-        sleep(250);
-        Ok(())
+        // Конфигуратор включает вставку не сразу после смены буфера, а до того молча пропускает Ctrl+V.
+        for pause in [120, 400, 1000] {
+            set_text(&text.replace('\n', "\r\n"))?;
+            sleep(pause);
+            chord(host, &[VK_CONTROL, VK_V])?;
+            sleep(250);
+            // После вставки выделения нет, и копируется уже другое.
+            match copy(host, 700)? {
+                Some(t) if t != picked => return Ok(true),
+                // Прежние строки всё ещё выделены: вставки не было, жмём снова.
+                Some(_) if copy_selected(&mut { host }, 700, Edge::End)?.as_ref() == Some(&picked) => {}
+                _ => break,
+            }
+            #[cfg(debug_assertions)]
+            eprintln!("вставка пропущена после паузы {pause}");
+        }
+        // По копии не понять. Читаем модуль и смотрим, что в нём.
+        let c = patient(&mut { host }, 700)?;
+        let now = c.prefix + &c.suffix;
+        let same = |t: &str| now.trim_end_matches('\n') == t.trim_end_matches('\n');
+        match () {
+            _ if same(&new) => Ok(true),
+            _ if same(&old) => Ok(false),
+            _ => Err("После вставки модуль отличается от ожидаемого. Проверьте его, вернуть прежний можно по Ctrl+Z".into()),
+        }
     })();
     restore_clipboard(saved);
     r
@@ -509,6 +601,8 @@ mod tests {
         text: Vec<char>,
         caret: usize,
         anchor: usize,
+        /// На сколько знаков каретка ушла за конец строки.
+        beyond: usize,
         now: u64,
         /// До какого времени редактор занят: копии, начатые раньше, придут только тогда.
         busy: u64,
@@ -519,14 +613,29 @@ mod tests {
         fn new(text: &str, caret: usize, busy: u64) -> Self {
             Fake { text: text.chars().collect(), caret, anchor: caret, busy, ..Default::default() }
         }
-        fn picked(&self) -> String {
+        fn picked(&self) -> Option<String> {
             let (a, b) = (self.caret.min(self.anchor), self.caret.max(self.anchor));
-            if a < b {
-                return self.text[a..b].iter().collect();
+            // За концом строки перевод строки остаётся слева от каретки.
+            let past = usize::from(self.beyond > 0 && self.caret < self.text.len());
+            if a < b || self.beyond > 0 {
+                let (a, b) = if self.caret < self.anchor { (a + past, b) } else { (a, b + past) };
+                return Some(self.text[a..b].iter().collect());
             }
             let from = self.text[..a].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1);
             let to = self.text[a..].iter().position(|c| *c == '\n').map_or(self.text.len(), |i| a + i + 1);
-            self.text[from..to].iter().collect()
+            Some(self.text[from..to].iter().collect()).filter(|t: &String| !t.is_empty())
+        }
+        fn line(&self, at: usize) -> usize {
+            self.text[..at].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1)
+        }
+        fn end(&self, at: usize) -> usize {
+            self.text[at..].iter().position(|c| *c == '\n').map_or(self.text.len(), |i| at + i)
+        }
+        /// Поставить каретку в строку, что начинается с `line`, не меняя колонку.
+        fn column(&mut self, line: usize, col: usize) -> usize {
+            let end = self.end(line);
+            self.beyond = (line + col).saturating_sub(end);
+            (line + col).min(end)
         }
     }
 
@@ -534,13 +643,31 @@ mod tests {
         fn press(&mut self, keys: &[VIRTUAL_KEY]) -> Res<()> {
             let (key, shift) = (*keys.last().unwrap(), keys.contains(&VK_SHIFT));
             let (a, b) = (self.caret.min(self.anchor), self.caret.max(self.anchor));
+            let (line, end) = (self.line(self.caret), self.end(self.caret));
+            let (col, beyond) = (self.caret - line + self.beyond, self.beyond);
+            self.beyond = 0;
             self.caret = match key {
+                VK_UP if line > 0 => self.column(self.line(line - 1), col),
+                VK_DOWN if end < self.text.len() => self.column(end + 1, col),
+                VK_UP | VK_DOWN => {
+                    self.beyond = beyond;
+                    self.caret
+                }
                 VK_HOME => 0,
                 VK_END => self.text.len(),
                 VK_LEFT if !shift && a < b => a,
                 VK_RIGHT if !shift && a < b => b,
-                VK_LEFT => self.caret.saturating_sub(1),
-                _ => (self.caret + 1).min(self.text.len()),
+                // Влево с начала строки пути нет, а вправо каретка уходит за конец строки.
+                VK_LEFT if beyond > 0 => {
+                    self.beyond = beyond - 1;
+                    self.caret
+                }
+                VK_LEFT => self.caret.saturating_sub(1).max(line),
+                _ if self.caret == end => {
+                    self.beyond = beyond + 1;
+                    self.caret
+                }
+                _ => self.caret + 1,
             };
             if !shift {
                 self.anchor = self.caret;
@@ -548,9 +675,13 @@ mod tests {
             Ok(())
         }
         fn copy(&mut self, wait: u64) -> Res<Option<String>> {
-            let t = self.picked();
-            if !t.is_empty() {
-                self.coming.push((self.busy.max(self.now + 10), t));
+            if let Some(t) = self.picked() {
+                let when = self.busy.max(self.now + 10);
+                self.coming.push((when, t.clone()));
+                // Не дождавшись, жмём ещё раз, и придут обе копии.
+                if when > self.now + wait / 2 {
+                    self.coming.push((when + 10, t));
+                }
             }
             let end = self.now + wait;
             // Любое изменение буфера принимается за ответ, даже опоздавшее.
@@ -574,7 +705,7 @@ mod tests {
     fn whole_module_even_when_busy() {
         let text = "#Область А\n\n// Описание\nПроцедура Б()\n\tВ = 1;\nКонецПроцедуры\n";
         let n = text.chars().count();
-        for body in [text, text.trim_end(), "А = 1;"] {
+        for body in [text, text.trim_end(), "А = 1;", "\nА = 1;\n", "\n\nА = 1;\n\n"] {
             for caret in 0..=body.chars().count() {
                 for busy in (0..9000).step_by(150) {
                     let mut f = Fake::new(body, caret, busy);
@@ -587,6 +718,7 @@ mod tests {
                             // Одинокий перевод строки в конце не отличить от пустой строки, и код от него не зависит.
                             assert!(got == body || body.strip_suffix('\n') == Some(got.as_str()), "каретка {caret}, занят {busy}: {got:?}");
                             assert!(c.prefix.chars().count().abs_diff(caret) <= slack, "каретка {caret}, занят {busy}");
+                            assert!(busy > 700 || f.beyond == 0, "каретка {caret} ушла за конец строки, занят {busy}");
                         }
                         Err(e) => {
                             // Об ошибке скажут, а каретка у зависшего редактора может сдвинуться на знак.
@@ -618,5 +750,82 @@ mod tests {
             assert_eq!(put(x, y), y);
         }
         assert!(span(&["а"], &["а"]).is_none());
+    }
+
+    /// Живая проверка, запускать руками: впереди пробный конфигуратор с открытым модулем.
+    #[test]
+    #[ignore]
+    fn live_every_edge() {
+        let host = win::foreground();
+        assert!(win::is_configurator(host));
+        let go = |keys: &[&[VIRTUAL_KEY]]| keys.iter().for_each(|k| { chord(host, k).unwrap(); sleep(80) });
+        let (top, end) = ([VK_CONTROL, VK_HOME], [VK_CONTROL, VK_END]);
+        let whole = |c: &Context| c.prefix.clone() + &c.suffix;
+        go(&[&end, &[VK_UP], &[VK_UP]]);
+        let want = whole(&context(host).unwrap());
+        for (name, keys) in [
+            ("конец", vec![&end[..]]),
+            ("начало", vec![&top[..]]),
+            ("предпоследняя", vec![&end[..], &[VK_UP], &[VK_HOME]]),
+            ("конец предпоследней", vec![&end[..], &[VK_UP], &[VK_END]]),
+            ("вторая", vec![&top[..], &[VK_DOWN]]),
+        ] {
+            go(&keys);
+            let t = Instant::now();
+            let (a, ms) = (context(host), t.elapsed().as_millis());
+            let t = Instant::now();
+            let (b, again) = (context(host), t.elapsed().as_millis());
+            println!("{name}: {ms} и {again} мс, модуль цел {}, каретка на месте {}, {:?}", a.as_ref().is_ok_and(|c| whole(c) == want), a == b, a.map(|c| (c.prefix.len(), c.suffix.len())));
+        }
+    }
+
+    /// Живая проверка вставки, запускать руками на пробном модуле: он меняется и возвращается отменой.
+    #[test]
+    #[ignore]
+    fn live_rewrite() {
+        let host = win::foreground();
+        assert!(win::is_configurator(host));
+        let go = |keys: &[&[VIRTUAL_KEY]]| keys.iter().for_each(|k| { chord(host, k).unwrap(); sleep(80) });
+        let read = || context(host).map(|c| c.prefix + &c.suffix).unwrap();
+        let (top, end) = ([VK_CONTROL, VK_HOME], [VK_CONTROL, VK_END]);
+        go(&[&end, &[VK_UP], &[VK_UP]]);
+        let old = read();
+        let lines: Vec<&str> = old.split('\n').collect();
+        let at = |i: usize, new: &str| {
+            let mut l = lines.clone();
+            l[i] = new;
+            l.join("\n")
+        };
+        let last = lines.iter().rposition(|l| !l.is_empty()).unwrap();
+        let mut bad = 0;
+        for (place, keys) in [("конец", vec![&end[..]]), ("начало", vec![&top[..]]), ("вторая", vec![&top[..], &[VK_DOWN]])] {
+            for (what, new) in [
+                ("первая строка", at(0, "// Проверка")),
+                ("середина", at(lines.len() / 2, "\t// Проверка")),
+                ("последняя строка", at(last, "// Проверка")),
+                ("дописать в конец", format!("{}\n\n// Проверка\n", old.trim_end())),
+            ] {
+                go(&keys);
+                let t = Instant::now();
+                let r = rewrite(host, |_| Ok(new.clone()));
+                let ms = t.elapsed().as_millis();
+                let got = read();
+                let put = got == new;
+                if !put {
+                    let i = got.chars().zip(new.chars()).take_while(|(a, b)| a == b).count();
+                    let near = |s: &str| s.chars().skip(i.saturating_sub(20)).take(60).collect::<String>();
+                    println!("  знаков {} вместо {}, расходится с {i}: {:?} вместо {:?}; ещё раз верно: {}", got.chars().count(), new.chars().count(), near(&got), near(&new), read() == new);
+                }
+                go(&[&[VK_CONTROL, VK_Z]]);
+                sleep(150);
+                let undone = read() == old;
+                bad += usize::from(r.is_err() || !put || !undone);
+                println!("каретка: {place}, правка: {what}: {ms} мс, {r:?}, вставлено верно {put}, отменилось {undone}");
+                if !undone {
+                    return assert!(undone, "модуль не вернулся");
+                }
+            }
+        }
+        assert_eq!(bad, 0);
     }
 }
