@@ -89,8 +89,9 @@ function fill(t) { $('input').value = t; grow(); $('input').focus(); }
 function hero() {
   const card = (tint, i, t, about, f) => el('button.card', { 'data-tint': tint, onclick: f }, el('span.badge', {}, icon(i, 22)), el('b', { text: t }), el('small', { text: about }));
   $('hero').append(
-    el('div.stage', {}, el('pre.typed', { 'aria-hidden': 'true' }), logo(84)),
+    el('div.stage', {}, el('pre.typed', { 'aria-hidden': 'true' }), pan(214)),
     el('h1', { text: 'ИИшница 1С' }),
+    el('p.slogan', { text: 'Готовим код, пока греется сковородка' }),
     el('p', { text: 'AI-помощник: пишет, проверяет и правит код рядом с конфигуратором' }),
     el('button.primary.launch', { id: 'launch', hidden: true, onclick: () => start1c($('launch')) }, icon('play', 17), 'Запустить конфигуратор 1С'),
     el('div.cards', {},

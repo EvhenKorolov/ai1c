@@ -37,6 +37,25 @@ function logo(size) {
   for (const [x, y, width, height, c] of [[15, 17, 20, 5, 'line'], [15, 27, 11, 5, 'line'], [15, 37, 9, 5, 'line'], [41, 13, 4, 13, 'caret']]) add('rect', { x, y, width, height, rx: 1.6, class: c });
   return s;
 }
+// Та же яичница на сковородке, вид сверху: для первого экрана.
+const STEAM = ['M54 24c-5-6 5-10 0-17', 'M74 20c-5-6 5-10 0-17', 'M94 24c-5-6 5-10 0-17'];
+function pan(width) {
+  const s = document.createElementNS(NS, 'svg');
+  for (const [k, v] of Object.entries({ viewBox: '0 0 220 150', width, 'aria-hidden': 'true', class: 'logo pan' })) s.setAttribute(k, v);
+  const add = (tag, attrs, to = s) => { const e = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); to.append(e); return e; };
+  add('rect', { x: 124, y: 78, width: 90, height: 17, rx: 8.5, class: 'handle' });
+  add('circle', { cx: 204, cy: 86.5, r: 3.4, class: 'eye' });
+  add('circle', { cx: 74, cy: 86, r: 61, class: 'rim' });
+  add('circle', { cx: 74, cy: 86, r: 54, class: 'base' });
+  const egg = add('g', { transform: 'translate(30 42) scale(1.38)' });
+  add('path', { d: EGG, transform: 'translate(0 1.8)', fill: '#d9a900' }, egg);
+  add('path', { d: EGG, fill: '#fffdf6' }, egg);
+  add('circle', { cx: 41, cy: 39, r: 11, fill: '#ff9a1f' }, egg);
+  add('circle', { cx: 37.5, cy: 35, r: 2.6, fill: '#ffd9a0' }, egg);
+  for (const [x, y, width, height, c] of [[15, 17, 20, 5, 'line'], [15, 27, 11, 5, 'line'], [15, 37, 9, 5, 'line'], [41, 13, 4, 13, 'caret']]) add('rect', { x, y, width, height, rx: 1.6, class: c }, egg);
+  for (const d of STEAM) add('path', { d, class: 'steam' });
+  return s;
+}
 // Элемент: el('button.primary', {onclick}, 'текст', узел)
 function el(spec, props, ...kids) {
   const [tag, ...cls] = spec.split('.'), e = document.createElement(tag || 'div');

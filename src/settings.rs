@@ -40,6 +40,8 @@ const NAME: &str = "Настройки ИИшницы 1С";
 
 pub struct Window {
     pub open: bool,
+    /// Когда открыто: первую секунду окно перерисовывается само, иначе на заднем плане оно остаётся белым.
+    since: Option<std::time::Instant>,
     tab: Tab,
     pos: Option<egui::Pos2>,
     /// Для какой темы уже перекрашен заголовок окна.
@@ -76,7 +78,7 @@ struct Sheet {
 
 impl Default for Window {
     fn default() -> Self {
-        Self { open: false, tab: Tab::Model, pos: None, title: None, auto: false, rules: None, link: None, moved: None }
+        Self { open: false, since: None, tab: Tab::Model, pos: None, title: None, auto: false, rules: None, link: None, moved: None }
     }
 }
 
@@ -175,7 +177,7 @@ fn server_fields(ui: &mut Ui, c: &mut Config, slot: &mut Option<Link>, rt: &toki
     let at = url.as_ref().map(|u| server::origin(u)).unwrap_or_default();
     let saved = !at.is_empty() && l.known == at;
     look::setting(ui, "Ключ доступа", "Своему серверу обычно не нужен. Windows хранит его зашифрованным", |ui| {
-        ui.add(egui::TextEdit::singleline(&mut l.key).password(true).desired_width(FIELD - 20.0).margin(Margin::symmetric(10, 7)).hint_text(if saved { "Сохранён" } else { "Без ключа" }));
+        ui.add(egui::TextEdit::singleline(&mut l.key).password(true).desired_width(if saved { FIELD - 40.0 } else { FIELD }).margin(Margin::symmetric(10, 7)).background_color(look::pal(ui).bg).hint_text(if saved { "Сохранён" } else { "Без ключа" }));
         if saved && look::icon_button(ui, icon::CLOSE, "Удалить сохранённый ключ", idle).clicked() {
             l.error = secret::write("", "").err();
             l.known.clear();
@@ -328,12 +330,16 @@ impl App {
         });
         self.settings.title = None;
         (self.settings.rules, self.settings.link, self.settings.moved) = (None, None, None);
+        self.settings.since = Some(std::time::Instant::now());
         self.settings.open = true;
     }
 
     pub fn settings_window(&mut self, ctx: &egui::Context) {
         if !self.settings.open {
             return;
+        }
+        if self.settings.since.is_some_and(|t| t.elapsed().as_millis() < 1000) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
         let mut b = egui::ViewportBuilder::default()
             .with_title(NAME)
@@ -465,7 +471,7 @@ impl App {
                 "Точнее и быстрее. Приложенный код уходит в интернет, нужен доступ к API"
             };
             look::setting(ui, "Где работает модель", hint, |ui| {
-                ui.add_enabled_ui(idle, |ui| look::segmented(ui, &mut c.backend, &[(Backend::Local, "Этот компьютер"), (Backend::Claude, "Claude API"), (Backend::Server, "Свой сервер")]));
+                ui.add_enabled_ui(idle, |ui| look::segmented(ui, &mut c.backend, &[(Backend::Local, "Компьютер"), (Backend::Claude, "Claude API"), (Backend::Server, "Свой сервер")]));
             });
             if c.backend == Backend::Server {
                 server_fields(ui, c, &mut self.settings.link, &self.sh.rt, idle);

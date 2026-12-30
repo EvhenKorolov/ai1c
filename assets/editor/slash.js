@@ -35,7 +35,7 @@ const Slash = (() => {
     if (text.includes('{diagnostics}') && !notes.length) return alarm(Code.on() ? 'В открытом коде замечаний нет' : 'Сначала откройте код в редакторе: замечания берутся оттуда'), false;
     const had = text.includes('{query}');
     // Подставляем за один проход: в словах человека скобки ничего не значат.
-    let t = text.replace(/\{(query|code|diagnostics)\}/g, (_, k) => k === 'query' ? q : k === 'code' ? 'приложенный код' : notes.slice(0, 40).join('\n'));
+    let t = text.replace(/\{(query|code|diagnostics)\}/g, (_, k) => k === 'query' ? q : k === 'code' ? '«приложенный код»' : notes.slice(0, 40).join('\n'));
     if (q && !had) t += `\n\nУточнение: ${q}`;
     send({ type: 'order', name: title, text: t.trim(), edit, need, code: need && Code.on() ? Code.now() : null });
   }
@@ -74,6 +74,8 @@ const Slash = (() => {
       $('input').addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== $('input')) hide(); }, 150));
     }
     box.replaceChildren(...rows.map((c, i) => el('button', { id: 'sl' + i, role: 'option', tabindex: '-1', onmousedown: e => e.preventDefault(), onclick: () => pick(i), onpointermove: () => at !== i && mark(i) }, icon(c.icon, 16), el('b', { text: `/${c.name}` }), c.want && el('i', { text: c.want }), el('small', { text: c.about }))));
+    // Высокое поле ввода оставляет сверху мало места: список не должен уйти за край окна.
+    box.style.maxHeight = Math.max(120, Math.min(330, $('composer').getBoundingClientRect().top - 14)) + 'px';
     box.hidden = false;
     $('input').setAttribute('aria-expanded', 'true');
     mark(0);
