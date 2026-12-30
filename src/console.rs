@@ -2,7 +2,7 @@
 //! а помощник передаёт ей задания файлами из своей папки. Пароли к базам помощник не видит.
 use crate::onec::{self, Code};
 use crate::spec::{Field, Spec};
-use crate::{ patch, query, start, tidy, update};
+use crate::{measure, patch, plan as dbms, query, start, tidy, update};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 const MODULE: &str = include_str!("../assets/console/Module.bsl");
-const VERSION: &str = "5";
+const VERSION: &str = "6";
 /// Код человека стоит в попытке, чтобы после ошибки показать, до чего дошли переменные.
 const TRY: &str = "Попытка ";
 const CATCH: &str = ";Исключение ИИ_Итог.Вставить(\"ИИ_Ошибка\", ПодробноеПредставлениеОшибки(ИнформацияОбОшибке())); КонецПопытки;\n";
@@ -44,6 +44,8 @@ pub struct Console {
     n: AtomicU64,
     busy: AtomicBool,
     stop: AtomicBool,
+    /// 1С уже пишет планы запросов.
+    planning: AtomicBool,
     /// Номер подключения: отменённое не должно открыть базу позже.
     turn: AtomicU64,
 }
@@ -93,6 +95,8 @@ impl Console {
         if gone {
             let _ = std::fs::remove_dir_all(&l.dir);
             let base = link.take().unwrap().base;
+            self.planning.store(false, SeqCst);
+            dbms::disable();
             return json!({"state": "none", "lost": base});
         }
         let about: Option<Value> = std::fs::read(l.dir.join("alive.json")).ok().and_then(|b| serde_json::from_str(&onec::decode(&b)).ok());
@@ -120,6 +124,8 @@ impl Console {
     pub fn close(&self) {
         self.stop.store(true, SeqCst);
         self.turn.fetch_add(1, SeqCst);
+        self.planning.store(false, SeqCst);
+        dbms::disable();
         let link = self.link.lock().unwrap().take();
         if let Some(l) = link {
             let _ = put(&l.dir, &format!("{}\r\nquit", self.n.fetch_add(1, SeqCst) + 1));
@@ -136,19 +142,23 @@ impl Console {
 
     /// Передать задание и дождаться ответа. Файл ответа с данными базы сразу удаляется.
     pub async fn run(&self, job: &Value, file: Option<&Path>) -> Result<Value, String> {
+        self.send(job, file, false).await
+    }
+
+    async fn send(&self, job: &Value, file: Option<&Path>, client: bool) -> Result<Value, String> {
         let dir = self.dir().filter(|_| self.state()["state"] == "on").ok_or("База не подключена")?;
         if self.busy.swap(true, SeqCst) {
             return Err("Прошлый запуск ещё не закончился".into());
         }
         self.stop.store(false, SeqCst);
-        let r = self.wait(&dir, job, file).await;
+        let r = self.wait(&dir, job, file, client).await;
         self.busy.store(false, SeqCst);
         r
     }
 
-    async fn wait(&self, dir: &Path, job: &Value, file: Option<&Path>) -> Result<Value, String> {
+    async fn wait(&self, dir: &Path, job: &Value, file: Option<&Path>, client: bool) -> Result<Value, String> {
         let n = self.n.fetch_add(1, SeqCst) + 1;
-        put(dir, &format!("{n}\r\nrun\r\n{}\r\n{job}", file.map_or(String::new(), |f| f.display().to_string())))?;
+        put(dir, &format!("{n}\r\n{}\r\n{}\r\n{job}", if client { "client" } else { "run" }, file.map_or(String::new(), |f| f.display().to_string())))?;
         let out = dir.join(format!("out-{n}.json"));
         loop {
             tokio::time::sleep(Duration::from_millis(80)).await;
@@ -241,7 +251,7 @@ fn names(code: &str) -> Vec<String> {
     let re = regex::Regex::new(r"(?im)(?:^|;|\bтогда\b|\bцикл\b|\bиначе\b|\bпопытка\b)[ \t]*(?:для\s+)?([\p{L}_][\p{L}\d_]*)[ \t]*=").unwrap();
     let mut out: Vec<String> = vec![];
     for c in re.captures_iter(code) {
-        if out.len() < 60 && !out.iter().any(|o| o.to_lowercase() == c[1].to_lowercase()) {
+        if out.len() < 60 && !c[1].starts_with("ИИ_") && !out.iter().any(|o| o.to_lowercase() == c[1].to_lowercase()) {
             out.push(c[1].to_owned());
         }
     }
@@ -264,7 +274,7 @@ pub fn describe(text: &str, at: usize) -> Result<Value, String> {
         Kind::Body(_) => ("код модуля".into(), vec![], text.to_owned()),
         Kind::Method(m) => (m.name.clone(), tidy::params(&m.head).into_iter().map(|p| json!({"name": p.name, "optional": p.optional, "value": query::value_for(&p.name)})).collect(), text.to_owned()),
     };
-    Ok(json!({"name": name, "params": params, "writes": writes(&code), "build": kind != Kind::Text}))
+    Ok(json!({"client": client(text, &kind), "name": name, "params": params, "writes": writes(&code), "build": kind != Kind::Text}))
 }
 
 fn keep(vars: &[(String, String)]) -> String {
@@ -276,14 +286,79 @@ fn wrapped(text: &str) -> String {
     format!("{TRY}{}\n{CATCH}{}", text.replace('\r', ""), keep(&vars))
 }
 
-/// Модуль временной обработки. Номера строк те же, что в редакторе.
-fn module(text: &str, kind: &Kind, args: &[String]) -> String {
-    let mut lines: Vec<String> = text.lines().map(|l| if l.trim_start().starts_with('&') { String::new() } else { l.to_owned() }).collect();
+/// Метод с директивой &НаКлиенте.
+fn at_client(text: &str, m: &patch::Method) -> bool {
+    side(text, m).is_some_and(|s| matches!(s.as_str(), "наклиенте" | "atclient"))
+}
+
+/// Директива метода без знака &.
+fn side(text: &str, m: &patch::Method) -> Option<String> {
+    text.lines().skip(m.from).take(m.to - m.from).find_map(|l| Some(l.trim_start().strip_prefix('&')?.chars().take_while(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()))
+}
+
+/// Запуск идёт на клиенте: так помечен сам метод.
+fn client(text: &str, kind: &Kind) -> bool {
+    matches!(kind, Kind::Method(m) if at_client(text, m))
+}
+
+/// Код для запуска: с отметками времени и без методов другой стороны.
+fn ready(text: &str, kind: &Kind, client: bool, timed: bool) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let all = patch::methods(text);
+    if client {
+        // Без директивы метод формы работает на сервере, а человек выбрал клиент.
+        for m in all.iter().filter(|m| side(text, m).is_none()) {
+            let head = |l: &String| ["процедура", "функция", "procedure", "function"].iter().any(|w| l.trim_start().to_lowercase().starts_with(w));
+            if let Some(l) = lines[m.from..m.to].iter_mut().find(|l| head(l)) {
+                l.insert_str(0, "&НаКлиенте ");
+            }
+        }
+    } else {
+        for m in all.iter().filter(|m| at_client(text, m) && *kind != Kind::Method((*m).clone())) {
+            lines[m.from..m.to].iter_mut().for_each(String::clear);
+        }
+    }
+    let text = lines.join("\n");
+    if client {
+        // Сообщения клиентского кода собираем сами: окно 1С обычно свёрнуто.
+        lines = said(&text, &all).lines().map(str::to_owned).collect();
+    }
+    if !timed {
+        return lines.join("\n");
+    }
+    let mut parts: Vec<measure::Part> = all.iter().filter(|m| at_client(&text, m) == client).map(|m| measure::Part { from: m.from, to: m.to, body: false }).collect();
+    if let Kind::Body(i) = kind {
+        parts.push(measure::Part { from: *i, to: lines.len(), body: true });
+    }
+    measure::mark(&lines.join("\n"), &parts)
+}
+
+fn said(text: &str, all: &[patch::Method]) -> String {
+    let t = query::tokens(text);
+    let mut out = String::new();
+    let mut at = 0;
+    for (i, k) in t.iter().enumerate() {
+        let call = matches!(k.low.as_str(), "сообщить" | "message") && t.get(i + 1).is_some_and(|n| n.text == "(") && (i == 0 || t[i - 1].text != ".");
+        let server = all.iter().any(|m| (m.from..m.to).contains(&k.line) && !at_client(text, m));
+        if call && !server {
+            out.push_str(&text[at..k.at]);
+            out.push_str("ИИ_Сообщить");
+            at = k.end();
+        }
+    }
+    out + &text[at..]
+}
+
+/// Модуль временной обработки, а для клиента модуль её формы. Номера строк те же, что в редакторе.
+fn module(text: &str, kind: &Kind, args: &[String], client: bool, timed: bool) -> String {
+    let side = if client { "&НаКлиенте " } else { "" };
+    let mut lines: Vec<String> = ready(text, kind, client, timed).lines().map(|l| if !client && l.trim_start().starts_with('&') { String::new() } else { l.to_owned() }).collect();
+    let extra = format!("{}{}", if timed { "Если ИИ_Сч <> Неопределено Тогда ИИ_Итог.Вставить(\"ИИ_Замер\", ИИ_Собрать()); КонецЕсли;\n" } else { "" }, if client { "ИИ_Итог.Вставить(\"ИИ_Сообщения\", ИИ_Слова());\n" } else { "" });
     match kind {
         Kind::Body(i) => {
             let vars: Vec<(String, String)> = names(&lines[*i..].join("\n")).into_iter().map(|n| (n.clone(), n)).collect();
-            lines[*i] = format!("Функция ИИ_Тело(ИИ_П) Экспорт ИИ_Итог = Новый Структура; {TRY}{}", lines[*i]);
-            lines.push(format!("{CATCH}{}Возврат ИИ_Итог;\nКонецФункции", keep(&vars)));
+            lines[*i] = format!("{side}Функция ИИ_Тело(ИИ_П) Экспорт ИИ_Итог = Новый Структура; {TRY}{}", lines[*i]);
+            lines.push(format!("{CATCH}{}{extra}Возврат ИИ_Итог;\nКонецФункции", keep(&vars)));
         }
         Kind::Method(m) => {
             // Команды после методов при этом не нужны, а стоять они могут только в самом конце модуля.
@@ -297,16 +372,31 @@ fn module(text: &str, kind: &Kind, args: &[String]) -> String {
             let function = regex::Regex::new(r"(?i)^\s*(?:асинх\s+|async\s+)?(функция|function)\b").unwrap().is_match(&m.head);
             let call = if function { format!("ИИ_Итог.Вставить(\"Результат\", {call});") } else { format!("{call};") };
             let back: Vec<(String, String)> = params.iter().enumerate().filter(|(i, p)| given(*i) || !p.optional).map(|(i, p)| (p.name.clone(), format!("ИИ_{i}"))).collect();
-            lines.push(format!("Функция ИИ_Тело(ИИ_П) Экспорт\nИИ_Итог = Новый Структура;\n{set}{call}\n{}Возврат ИИ_Итог;\nКонецФункции", keep(&back)));
+            // С замером ошибка не должна оборвать запуск: до неё время уже посчитано.
+            let call = if timed || client { format!("{TRY}{call}\n{CATCH}") } else { call };
+            lines.push(format!("{side}Функция ИИ_Тело(ИИ_П) Экспорт\nИИ_Итог = Новый Структура;\n{set}{call}\n{}{extra}Возврат ИИ_Итог;\nКонецФункции", keep(&back)));
         }
         Kind::Text => {}
+    }
+    let mut own = String::new();
+    if timed {
+        own += "ИИ_Сч, ИИ_Вр, ";
+        lines.push(measure::helpers(side));
+    }
+    if client {
+        own += "ИИ_Речь, ";
+        lines.push("&НаКлиенте Процедура ИИ_Сообщить(ИИ_Т, ИИ_С = Неопределено) Если ИИ_Речь = Неопределено Тогда ИИ_Речь = Новый Массив; КонецЕсли; ИИ_Речь.Добавить(Строка(ИИ_Т)); КонецПроцедуры\n&НаКлиенте Функция ИИ_Слова() Возврат ?(ИИ_Речь = Неопределено, Новый Массив, ИИ_Речь); КонецФункции".into());
+    }
+    // Переменные модуля стоят раньше методов, но не в строке препроцессора.
+    if let (Some(v), Some(l)) = (own.strip_suffix(", "), lines.iter_mut().find(|l| !l.trim_start().starts_with('#'))) {
+        *l = format!("{side}Перем {v}; {l}");
     }
     lines.join("\n")
 }
 
 /// Из ответа 1С оставить слова об ошибке в коде человека и её место.
 fn error(text: &str, total: usize, shift: usize) -> Value {
-    let here = regex::Regex::new(r"\{(?:ВнешняяОбработка\.Код\w+\.МодульОбъекта)?\((\d+)(?:,\s*(\d+))?\)\}").unwrap();
+    let here = regex::Regex::new(r"\{(?:ВнешняяОбработка\.Код\w+\.(?:МодульОбъекта|Форма\.Форма\.Форма))?\((\d+)(?:,\s*(\d+))?\)\}").unwrap();
     let place = here.captures_iter(text).filter_map(|c| Some((c[1].parse::<usize>().ok()?, c.get(2).and_then(|x| x.as_str().parse::<usize>().ok()).unwrap_or(1)))).find(|p| p.0 <= total);
     let inner = regex::Regex::new(r"^\{ВнешняяОбработка\.ПосредникПомощника\.").unwrap();
     let mark = regex::Regex::new(r"\{[^{}\n]*\(\d+(?:,\s*\d+)?\)\}:?\s*").unwrap();
@@ -339,15 +429,24 @@ pub struct Run {
     pub args: Vec<String>,
     pub rollback: bool,
     pub limit: u64,
+    /// Измерить время каждой строки.
+    pub timed: bool,
+    /// Выполнить в клиентском приложении. Без указания решает директива метода.
+    pub client: Option<bool>,
 }
 
 impl Console {
     pub async fn code(&self, exe: Option<PathBuf>, r: Run) -> Result<Value, String> {
-        let kind = plan(&r.text, r.at)?;
+        let mut kind = plan(&r.text, r.at)?;
+        let client = r.client.unwrap_or_else(|| client(&r.text, &kind));
+        if let (true, Kind::Text) = (client || r.timed, &kind) {
+            // Отметкам и клиенту нужен настоящий модуль.
+            kind = Kind::Body(r.text.lines().position(plain).unwrap_or(0));
+        }
         let mut file = None;
         if kind != Kind::Text {
             let exe = exe.ok_or("Платформа 1С не найдена")?;
-            let text = module(&r.text, &kind, &r.args);
+            let text = module(&r.text, &kind, &r.args, client, r.timed);
             let mark: String = {
                 use sha2::{Digest, Sha256};
                 Sha256::digest(text.as_bytes()).iter().take(6).map(|b| format!("{b:02x}")).collect()
@@ -360,7 +459,14 @@ impl Console {
                     let spec = Spec { name: format!("Код{mark}"), title: "Код из помощника".into(), ..Default::default() };
                     onec::assemble(&exe, &update::local().join("build"), &spec.name, &[], &to, |version| {
                         let mut f = onec::files(&spec, &Code::default(), version);
-                        f.insert(format!("{}/Ext/ObjectModule.bsl", spec.name), text.clone());
+                        f.insert(if client { format!("{}/Forms/Форма/Ext/Form/Module.bsl", spec.name) } else { format!("{}/Ext/ObjectModule.bsl", spec.name) }, text.clone());
+                        if client {
+                            // Событиям формы в этом модуле отвечать нечем.
+                            let events = regex::Regex::new(r"(?s)<Events>.*?</Events>").unwrap();
+                            if let Some(x) = f.get_mut(&format!("{}/Forms/Форма/Ext/Form.xml", spec.name)) {
+                                *x = events.replace_all(x, "").into_owned();
+                            }
+                        }
                         f
                     })
                 })
@@ -370,20 +476,82 @@ impl Console {
             file = Some(out);
         }
         let job = json!({"what": "code", "text": if kind == Kind::Text { wrapped(&r.text) } else { String::new() }, "args": r.args, "rollback": r.rollback, "limit": r.limit});
-        let mut v = self.run(&job, file.as_deref()).await?;
+        let mut v = self.send(&job, file.as_deref(), client).await?;
         if let Some(e) = v["error"].as_str() {
             v["error"] = error(e, r.text.lines().count(), if kind == Kind::Text { TRY.chars().count() } else { 0 });
+            if r.timed || client {
+                // Вставки сдвигают место внутри строки.
+                v["error"]["col"] = Value::Null;
+            }
+        }
+        Ok(v)
+    }
+
+    /// Запрос вместе с планом СУБД. Планы на сервере 1С пишет он сам, тогда `logs`: папка его журнала.
+    pub async fn planned(&self, text: &str, params: Value, limit: u64, logs: Option<PathBuf>) -> Result<Value, String> {
+        let server = self.state()["about"]["base"].as_str().is_some_and(|b| b.to_lowercase().starts_with("srvr"));
+        if server && logs.is_none() {
+            return Err("Для серверной базы план пишет сервер 1С. Настройте на нём журнал и укажите его папку".into());
+        }
+        let own = dbms::own();
+        let to = logs.clone().unwrap_or(own);
+        if !self.planning.load(SeqCst) {
+            if logs.is_none() {
+                dbms::enable(&to)?;
+            }
+            // Настройку журнала платформа перечитывает раз в минуту.
+            let t = Instant::now();
+            loop {
+                let mark = self.n.fetch_add(1, SeqCst) * 1000 + 7_000_000_000;
+                self.run(&json!({"what": "query", "parts": [], "params": [], "limit": 1, "rollback": false, "mark": mark}), None).await?;
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                if dbms::reached(&to, mark) {
+                    break;
+                }
+                if self.stop.load(SeqCst) {
+                    return Err("Ожидание остановлено".into());
+                }
+                if t.elapsed() > Duration::from_secs(if logs.is_some() { 20 } else { 100 }) {
+                    return Err(if logs.is_some() { format!("В папке {} нет запросов консоли. Проверьте настройку журнала на сервере 1С и доступ к папке", to.display()) } else { "1С не начала записывать планы. Закройте базу, подключите её снова и повторите".into() });
+                }
+            }
+            self.planning.store(true, SeqCst);
+        }
+        let mut v = self.ask(text, params, limit, true).await?;
+        let mark = v["mark"].as_u64().unwrap_or(0);
+        let count = split(text).len();
+        // После ошибки последняя отметка стоит раньше.
+        let done = v["parts"].as_array().map_or(0, |p| p.len()).min(count);
+        let t = Instant::now();
+        while !dbms::reached(&to, mark + done as u64) && t.elapsed() < Duration::from_secs(12) {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        let mut plans = dbms::collect(&to, mark, done);
+        let used = dbms::tables(&plans);
+        if !used.is_empty()
+            && let Ok(n) = self.run(&json!({"what": "names", "tables": used}), None).await
+        {
+            dbms::rename(&mut plans, &n["list"]);
+        }
+        for (p, plan) in v["parts"].as_array_mut().into_iter().flatten().zip(plans) {
+            p["plans"] = plan;
         }
         Ok(v)
     }
 
     pub async fn query(&self, text: &str, params: Value, limit: u64) -> Result<Value, String> {
+        self.ask(text, params, limit, false).await
+    }
+
+    async fn ask(&self, text: &str, params: Value, limit: u64, want: bool) -> Result<Value, String> {
         let parts = split(text);
         if parts.is_empty() {
             return Err("Запрос пуст".into());
         }
         // Запрос данных не меняет, а выражения параметров на всякий случай откатываем.
-        self.run(&json!({"what": "query", "parts": parts, "params": params, "limit": limit, "rollback": false}), None).await.map(|mut v| {
+        let mark = if want { self.n.fetch_add(1, SeqCst) * 1000 + 7_000_000_000 } else { 0 };
+        self.run(&json!({"what": "query", "parts": parts, "params": params, "limit": limit, "rollback": false, "mark": mark}), None).await.map(|mut v| {
+            v["mark"] = mark.into();
             for p in v["parts"].as_array_mut().into_iter().flatten() {
                 if let Some(e) = p["error"].as_str() {
                     p["error"] = e.replace("<<?>>", "⟶").into();
@@ -445,12 +613,30 @@ mod tests {
 
     #[test]
     fn keeps_line_numbers() {
-        let m = module(CODE, &Kind::Body(5), &[]);
+        let m = module(CODE, &Kind::Body(5), &[], false, false);
         let l: Vec<&str> = m.lines().collect();
         assert_eq!((l[0], l[1], l[5]), ("", "Функция Сумма(А, Б = 2)", "Функция ИИ_Тело(ИИ_П) Экспорт ИИ_Итог = Новый Структура; Попытка Итог = Сумма(1);"));
         let Ok(k) = plan(CODE, 1) else { panic!() };
-        let m = module(CODE, &k, &["5".into(), String::new()]);
+        let m = module(CODE, &k, &["5".into(), String::new()], false, false);
         assert!(m.contains("ИИ_Итог.Вставить(\"Результат\", Сумма(ИИ_0));") && !m.contains("ИИ_1") && !m.contains("Итог = Сумма(1)"), "{m}");
+    }
+
+    #[test]
+    fn prepares_client_and_timed() {
+        const FORM: &str = "&НаКлиенте\nПроцедура Нажать(Х)\n\tСообщить(Х);\n\tПроверить();\nКонецПроцедуры\n\n&НаСервере\nПроцедура Проверить()\n\tСообщить(1);\nКонецПроцедуры";
+        let k = plan(FORM, 2).unwrap();
+        assert!(client(FORM, &k) && !client(FORM, &plan(FORM, 8).unwrap()));
+        let m = module(FORM, &k, &["5".into()], true, true);
+        let l: Vec<&str> = m.lines().collect();
+        assert_eq!(l[0], "&НаКлиенте Перем ИИ_Сч, ИИ_Вр, ИИ_Речь; &НаКлиенте");
+        assert_eq!((l[2], l[8]), ("\tИИ_Н = 0; ИИ_Т = 0; ИИ_З(ИИ_Н, ИИ_Т, 3); ИИ_Сообщить(Х);", "\tСообщить(1);"));
+        assert!(m.contains("&НаКлиенте Функция ИИ_Тело(ИИ_П) Экспорт") && m.contains("ИИ_Собрать()"));
+        // Методу без директивы клиент указываем сами.
+        let m = module("Функция А()\n\tВозврат 1;\nКонецФункции", &plan("Функция А()\n\tВозврат 1;\nКонецФункции", 1).unwrap(), &[], true, false);
+        assert!(m.starts_with("&НаКлиенте Перем ИИ_Речь; &НаКлиенте Функция А()"), "{m}");
+        // На сервере клиентских методов нет, номера строк те же.
+        let m = module(FORM, &plan(FORM, 8).unwrap(), &[], false, false);
+        assert!(!m.contains("Нажать") && m.lines().nth(7) == Some("Процедура Проверить()"), "{m}");
     }
 
     #[test]
@@ -485,7 +671,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         println!("{:.1?} {}", t.elapsed(), c.state());
-        let run = |text: &str, at: usize, args: &[&str], rollback: bool| c.code(Some(exe.clone()), Run { text: text.into(), at, args: args.iter().map(|a| a.to_string()).collect(), rollback, limit: 100 });
+        let run = |text: &str, at: usize, args: &[&str], rollback: bool| c.code(Some(exe.clone()), Run { text: text.into(), at, args: args.iter().map(|a| a.to_string()).collect(), rollback, limit: 100, timed: false, client: None });
         for (name, r) in [
             ("text", run("А = 2;\nРезультат = А * 21;\nСообщить(\"Привет\");\nТ = Новый ТаблицаЗначений;\nТ.Колонки.Добавить(\"Имя\");\nТ.Добавить().Имя = \"я\";\nС = Новый Структура(\"К, М\", 1, Новый Массив);\nД = '20260131';", 0, &[], true).await),
             ("fail", run("А = 1;\nБ = 0;\nВ = А / Б;", 0, &[], true).await),
@@ -497,6 +683,20 @@ mod tests {
             ("query", c.query("ВЫБРАТЬ 1 КАК А, \"х\" КАК Б, NULL КАК Ц, &Дата КАК Г ПОМЕСТИТЬ ВТ ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ 2, \"у\", 3, &Дата;\nВЫБРАТЬ А, Б, Ц, Г ИЗ ВТ ИТОГИ СУММА(А) ПО ОБЩИЕ, Б;\nУНИЧТОЖИТЬ ВТ", json!([{"name": "Дата", "value": "ТекущаяДатаСеанса()"}]), 100).await),
             ("query fail", c.query("ВЫБРАТЬ 1;\nВЫБРАТЬ Х ИЗ Нет", json!([]), 100).await),
             ("types", c.run(&json!({"what": "types", "text": "ВЫБРАТЬ 1 ГДЕ &П > 1"}), None).await),
+        ] {
+            println!("--- {name} {:.1?}\n{}", t.elapsed(), r.map_or_else(|e| e, |v| v.to_string()));
+        }
+        let timed = |text: &str, at: usize, args: &[&str], timed: bool, client: Option<bool>| c.code(Some(exe.clone()), Run { text: text.into(), at, args: args.iter().map(|a| a.to_string()).collect(), rollback: true, limit: 100, timed, client });
+        const LOOP: &str = "Функция Долго(Раз)\n\tИтог = 0;\n\tДля Сч = 1 По Раз Цикл\n\t\tИтог = Итог + Сч % 7;\n\tКонецЦикла;\n\tЕсли Итог > 5 Тогда Возврат Итог КонецЕсли;\nКонецФункции\n\nА = Долго(20000);\nБ = А + Долго(10);";
+        const FORM: &str = "&НаКлиенте\nФункция Нажать(Х)\n\tСообщить(\"Клиент \" + Х);\n\tВозврат НаСервере(Х) + 1;\nКонецФункции\n\n&НаСервере\nФункция НаСервере(Х)\n\tВозврат Х * 2;\nКонецФункции";
+        for (name, r) in [
+            ("timed body", timed(LOOP, 9, &[], true, None).await),
+            ("timed text", timed("А = 1;\nБ = 2 / 0;", 0, &[], true, None).await),
+            ("client method", timed(FORM, 2, &["20"], true, None).await),
+            ("client text", timed("А = ПолучитьОкна().Количество();\nСообщить(\"тут\");", 0, &[], false, Some(true)).await),
+            ("client fail", timed("А = 1;\nБ = 1 / 0;", 0, &[], false, Some(true)).await),
+            ("client syntax", timed("А = 1;\nБ = Новый ТаблицаЗначений + ;", 0, &[], false, Some(true)).await),
+            ("planned", c.planned("ВЫБРАТЬ А.Ссылка ПОМЕСТИТЬ ВТ ИЗ Справочник.Номенклатура КАК А ГДЕ А.Наименование ПОДОБНО \"%а%\";\nВЫБРАТЬ Б.Наименование ИЗ ВТ КАК ВТ ВНУТРЕННЕЕ СОЕДИНЕНИЕ Справочник.Номенклатура КАК Б ПО Б.Ссылка = ВТ.Ссылка", json!([]), 100, None).await),
         ] {
             println!("--- {name} {:.1?}\n{}", t.elapsed(), r.map_or_else(|e| e, |v| v.to_string()));
         }

@@ -135,7 +135,7 @@ const Query = (() => {
     $('qsend').replaceChildren(icon(busy ? 'stop' : 'up', 16));
     $('qinput').disabled = busy;
     const tabs = [['advice', `Замечания ${info?.advice.length || ''}`], ['map', 'Схема'], ['tree', 'Строение'], ['params', `Параметры ${info?.params.length || ''}`], ['result', 'Результат']];
-    $('qhead').replaceChildren(el('div.seg', { role: 'tablist' }, ...tabs.map(([id, n]) => el('button', { role: 'tab', 'aria-selected': String(part === id), text: n, onclick: () => { part = id; folded = false; if (id === 'params') learn(); refresh(); } }))), ...(part === 'result' || part === 'params' ? [Base.chip()] : []), ...(part === 'result' ? [Base.lim(refresh), Base.past('query', t => { set(t); look(); }), before !== null && before !== text() && c1 && el('button.small', { title: 'Выполнить прежний и новый текст, сравнить строки и время', disabled: Boolean(running), onclick: e => versus(e.currentTarget) }, icon('split', 14), 'Сравнить с прежним') || ''] : []), el('span.grow'), ...Base.files('query', text, t => { set(t); look(); }, say), sizeBtn(whole, () => { whole = !whole; folded = false; refresh(); }), !whole && el('button.tool', { title: folded ? 'Показать панель' : 'Свернуть панель', 'aria-label': folded ? 'Показать панель' : 'Свернуть панель', onclick: () => { folded = !folded; if (folded) unlift(); refresh(); } }, icon(folded ? 'up' : 'down', 16)) || '');
+    $('qhead').replaceChildren(el('div.seg', { role: 'tablist' }, ...tabs.map(([id, n]) => el('button', { role: 'tab', 'aria-selected': String(part === id), text: n, onclick: () => { part = id; folded = false; if (id === 'params') learn(); refresh(); } }))), ...(part === 'result' || part === 'params' ? [Base.chip()] : []), ...(part === 'result' ? [planner(), Base.lim(refresh), Base.past('query', t => { set(t); look(); }), before !== null && before !== text() && c1 && el('button.small', { title: 'Выполнить прежний и новый текст, сравнить строки и время', disabled: Boolean(running), onclick: e => versus(e.currentTarget) }, icon('split', 14), 'Сравнить с прежним') || ''] : []), el('span.grow'), ...Base.files('query', text, t => { set(t); look(); }, say), sizeBtn(whole, () => { whole = !whole; folded = false; refresh(); }), !whole && el('button.tool', { title: folded ? 'Показать панель' : 'Свернуть панель', 'aria-label': folded ? 'Показать панель' : 'Свернуть панель', onclick: () => { folded = !folded; if (folded) unlift(); refresh(); } }, icon(folded ? 'up' : 'down', 16)) || '');
     $('qhead').parentElement.classList.toggle('whole', whole);
     $('qhead').parentElement.classList.toggle('folded', folded);
     const note = t => [el('p', { text: t })], icons = ['', 'error', 'warn', 'info'];
@@ -146,6 +146,22 @@ const Query = (() => {
     $('qrows').replaceChildren(...(empty || !info ? note('Вставьте запрос, возьмите его из кода или опишите словами внизу.') : part === 'tree' ? info.tree.flatMap(tree)
       : part === 'params' ? (info.params.length ? info.params.map(p => el('div.row', {}, icon('code', 14), el('span.what', { text: p }))) : note('Параметров нет.'))
       : info.advice.length ? info.advice.map(a => el('details.adv', {}, el('summary', {}, el('span.lv' + a.level, {}, icon(icons[a.level], 15)), el('span.ln', { text: a.line + 1 }), el('span', { text: a.title })), el('p', { text: a.why }), el('p', { text: a.how }), a.sample && el('pre', { text: a.sample }), el('div.row', {}, el('button.small', { onclick: () => goto(a.line) }, 'Показать строку')))) : note('Замечаний нет.')));
+  }
+  // ---------- план СУБД ----------
+  let plans = false, ready = false;
+  const logs = () => localStorage.getItem('planlogs') || '';
+  const planner = () => el('button.chip.opt', { 'aria-pressed': String(plans), disabled: Boolean(running), title: plans ? 'Вместе с результатом показывается план запроса СУБД' : 'Показывать, как СУБД выполняет запрос: индексы, просмотры таблиц', onclick: () => { plans = !plans; drawResult.done = null; refresh(); } }, icon('tree', 14), el('span', { text: 'План' }));
+  // Для серверной базы журнал настраивает администратор: нужна его папка.
+  function setup() {
+    const input = el('input', { value: logs(), spellcheck: 'false', placeholder: '\\\\server\\logs\\ai1c', oninput: e => localStorage.setItem('planlogs', e.target.value.trim()) });
+    return el('details.var', { open: !logs() || Boolean(result?.fail) }, el('summary', {}, el('b', { text: 'План на сервере 1С' })), el('p', { text: 'План этой базы пишет сервер 1С в свой технологический журнал. Скопируйте настройку в файл logcfg.xml папки conf на сервере и укажите папку журнала, доступную вам по сети. В журнал попадут только запросы этой консоли.' }),
+      el('div.args', {}, el('label', {}, el('span', { text: 'Папка журнала' }), input, el('button.small', { type: 'button', onclick: () => logs() ? call('con.planlog', { name: logs() }).then(t => { send({ type: 'copy', text: t }); say('Настройка журнала скопирована'); }) : say('Сначала укажите папку журнала', true) }, icon('copy', 14), 'Копировать настройку'))));
+  }
+  function planView(p) {
+    if (!p.plans) return '';
+    const n = p.plans.reduce((s, x) => s + x.notes.length, 0);
+    if (!p.plans.length) return el('p', { text: p.error ? '' : 'План этого запроса в журнал не попал. Выполните запрос ещё раз.' });
+    return el('details.var.plan', { open: n > 0 }, el('summary', {}, el('b', { text: 'План СУБД' }), el('span.val', { text: n ? `замечаний: ${n}` : 'замечаний нет' })), ...p.plans.flatMap(x => [...x.notes.map(t => el('div.note', {}, icon('warn', 15), el('span', { text: t }))), el('pre', { text: x.plan || 'СУБД не вернула план.' }), el('details.var', {}, el('summary', {}, el('b', { text: 'Запрос к СУБД' }), el('span.val', { text: spent(Math.round(x.ms * 100) / 100) })), el('pre', { text: x.sql }))]));
   }
   // ---------- выполнение ----------
   const values = () => JSON.parse(localStorage.getItem('qparams') || '{}');
@@ -180,10 +196,10 @@ const Query = (() => {
     const s = editor.getSelection(), some = !s.isEmpty(), t = some ? model.getValueInRange(s, 1) : text();
     part = 'result';
     result = null;
-    Base.need(btn, () => go(async () => { result = await one(t, some ? s.startLineNumber - 1 : 0); Base.remember('query', t); }));
+    Base.need(btn, () => go(async () => { result = await one(t, some ? s.startLineNumber - 1 : 0, plans); Base.remember('query', t); }));
     refresh();
   }
-  const one = async (t, from) => { const r = await call('con.query', { text: t, params: await inputs(t), limit: Base.limit() }); if (r.error) throw new Error(typeof r.error === 'string' ? r.error : r.error.text); r.from = from; return r; };
+  const one = async (t, from, plan = false) => { const r = await call('con.query', { text: t, params: await inputs(t), limit: Base.limit(), plan, logs: Base.server() ? logs() : '' }); ready ||= plan; if (r.error) throw new Error(typeof r.error === 'string' ? r.error : r.error.text); r.from = from; return r; };
   async function inputs(t) { const v = await call('query.look', { text: t, dialect: '1c' }); return v.params.map(p => ({ name: p, value: value(p) })); }
   async function go(f) {
     running = Date.now();
@@ -220,16 +236,17 @@ const Query = (() => {
     if (key && drawResult.done === key && $('qrows').dataset.of === 'result') return;
     drawResult.done = key;
     $('qrows').dataset.of = 'result';
-    if (running) return $('qrows').replaceChildren(el('div.running', {}, el('i.pulse', {}), el('span', { text: `Запрос выполняется ${Math.floor((Date.now() - running) / 1000)} с` }), el('button.small', { onclick: () => call('con.stop') }, 'Не ждать')));
+    if (running) return $('qrows').replaceChildren(el('div.running', {}, el('i.pulse', {}), el('span', { text: `${plans && !ready ? '1С включает запись планов, в первый раз это до двух минут.' : 'Запрос выполняется'} ${Math.floor((Date.now() - running) / 1000)} с` }), el('button.small', { onclick: () => call('con.stop') }, 'Не ждать')));
     const fail = t => el('div.fail', {}, icon('error', 16), el('pre', { text: t }));
     if (!result && Base.waiting()) return $('qrows').replaceChildren(Base.waiting());
+    if (!result && plans && Base.server()) return $('qrows').replaceChildren(setup());
     if (!result) return $('qrows').replaceChildren(Base.error() ? fail(Base.error()) : el('p', { text: 'Ctrl+Enter выполняет запрос или его выделенную часть в подключённой базе. Для каждого запроса пакета видны строки, время и содержимое временных таблиц.' }));
-    if (result.fail) return $('qrows').replaceChildren(fail(result.fail));
+    if (result.fail) return $('qrows').replaceChildren(fail(result.fail), plans && Base.server() ? setup() : '');
     const v = result.versus, same = v && !v.gone && !v.added && v.a === v.b, list = result.parts, main = list.findLastIndex(p => p.columns && !p.temp);
     $('qrows').replaceChildren(...[
       v && el('div.versus' + (same ? '.same' : ''), {}, icon(same ? 'check' : 'warn', 16), el('span', { text: `${same ? (v.cut ? 'Показанные строки совпали' : 'Результаты совпали') : `Результаты различаются: пропало ${rowsOf(v.gone)}, добавилось ${rowsOf(v.added)}`}. Было ${spent(v.was)}, стало ${spent(v.now)}` })),
       list.length > 1 && el('p.fact', { text: `Запросов: ${list.length}, всего ${spent(list.reduce((s, p) => s + (p.ms || 0), 0))}` }),
-      ...list.map((p, i) => p.error ? fail(p.error) : el('details.var', { open: i === main }, el('summary', {}, el('b', { text: p.temp || (p.columns ? 'Выборка' : 'Без результата') }), el('small', { text: `строка ${p.line + result.from + 1}` }), el('span.val', { text: [p.total !== undefined && rowsOf(p.total), spent(p.ms)].filter(Boolean).join(', ') })), p.columns ? (p.rows.length ? grid(p, p.temp || 'Результат') : el('p', { text: 'Строк нет.' })) : '')),
+      ...list.map((p, i) => p.error ? fail(p.error) : el('details.var', { open: i === main || p.plans?.some(x => x.notes.length) }, el('summary', {}, el('b', { text: p.temp || (p.columns ? 'Выборка' : 'Без результата') }), el('small', { text: `строка ${p.line + result.from + 1}` }), el('span.val', { text: [p.total !== undefined && rowsOf(p.total), spent(p.ms), p.plans?.some(x => x.notes.length) && 'есть замечания к плану'].filter(Boolean).join(', ') })), planView(p), p.columns ? (p.rows.length ? grid(p, p.temp || 'Результат') : el('p', { text: 'Строк нет.' })) : '')),
       ...(result.messages || []).map(m => el('p', { text: m }))].filter(Boolean));
   }
   function open(t, place = null) {
@@ -247,6 +264,6 @@ const Query = (() => {
       if (f.joined) setTimeout(() => say('Запрос собирают из частей, здесь одна из них. Обратно он вставится у каретки'), 0);
     } catch (e) { tab === 'query' ? say(e.message, true) : Code.say(e.message, true); }
   }
-  Base.heard(() => { if (built && part === 'params') learn(); refresh(); });
+  Base.heard(() => { if (!Base.on()) ready = false; if (built && part === 'params') learn(); refresh(); });
   return { shown() { if (!built) build(); else refresh(); }, refresh, open, fromCode, pending: null };
 })();

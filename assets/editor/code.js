@@ -476,6 +476,15 @@ const Code = (() => {
     monaco.editor.setModelMarkers(model, 'run', e ? [{ severity: monaco.MarkerSeverity.Error, message: e.text, source: 'запуск', startLineNumber: Math.min(e.line + 1, model.getLineCount()), endLineNumber: Math.min(e.line + 1, model.getLineCount()), startColumn: (e.col || 0) + 1, endColumn: 1000 }] : []);
     if (e) editor.revealLineInCenterIfOutsideViewport(Math.min(e.line + 1, model.getLineCount()));
   }
+  // Время строк рядом с кодом: только заметное, до следующего запуска.
+  let took = null;
+  function times(list) {
+    if (took && !took.m.isDisposed()) took.m.deltaDecorations(took.ids, []);
+    took = null;
+    const top = list?.[0]?.ms || 0;
+    if (!top) return;
+    took = { m: model, ids: model.deltaDecorations([], list.filter(l => l.ms >= Math.max(1, top / 100) && l.line < model.getLineCount()).map(l => { const end = model.getLineMaxColumn(l.line + 1); return { range: new monaco.Range(l.line + 1, end, l.line + 1, end), options: { showIfCollapsed: true, after: { content: `   ${spent(l.ms)}${l.count > 1 ? `, ${timesOf(l.count)}` : ''}`, inlineClassName: l.ms >= top / 3 ? 'took hot' : 'took' } } }; })) };
+  }
   function problems() {
     $('problems').hidden = !panel || !asked && !notes.length && !perf?.list.length || mode === 'diff';
     $('problems').classList.toggle('whole', whole && !$('problems').hidden);
@@ -677,7 +686,7 @@ const Code = (() => {
   });
 
   return {
-    fault, goto: (l, c) => go(l, c),
+    fault, times, line: n => n <= model.getLineCount() ? model.getLineContent(n) : '', goto: (l, c) => go(l, c),
     // Показать вкладку панели и перерисовать её.
     panel(t) { if (!open) return; panel = asked = true; ptab = t; drawn = ''; refresh(); },
     rerun() { if (ptab === 'run') drawn = ''; refresh(); },

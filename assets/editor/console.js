@@ -57,12 +57,14 @@ const Base = (() => {
     // Очень длинный код в историю не помещаем: место на странице ограничено.
     if (text.length < 60000) try { localStorage.setItem('runs-' + kind, JSON.stringify(list)); } catch { localStorage.removeItem('runs-' + kind); }
   }
+  // Планы запросов серверной базы пишет сервер 1С, а не это приложение.
+  const server = () => now.state === 'on' && /^srvr/i.test(now.about.base || '');
   const past = (kind, put) => el('button.tool', { title: 'Прошлые запуски', 'aria-label': 'Прошлые запуски', onclick: e => { const l = history(kind); openMenu(e.currentTarget, l.length ? ['Прошлые запуски', ...l.slice(0, 15).map(r => ['clock', r.text.trim().split('\n').find(x => x.trim() && !x.trim().startsWith('//'))?.trim().slice(0, 60) || 'Код', new Date(r.when).toLocaleString('ru', { dateStyle: 'short', timeStyle: 'short' }), () => put(r.text)])] : ['Запусков ещё не было']); } }, icon('clock', 17));
   const files = (kind, get, put, say) => [
     el('button.tool', { title: 'Открыть файл', 'aria-label': 'Открыть файл', onclick: () => call('load').then(t => { if (t !== null) put(t); }).catch(e => say(e.message, true)) }, icon('folder', 17)),
     el('button.tool', { title: 'Сохранить в файл', 'aria-label': 'Сохранить в файл', onclick: () => call('save', { text: get(), name: kind === 'code' ? 'Код.bsl' : 'Запрос.sdbl' }).then(n => { if (n) say('Сохранено: ' + n); }).catch(e => say(e.message, true)) }, icon('save', 17))];
   return {
-    chip, guard, question, waiting, lim, past, files, remember, choose, on: () => now.state === 'on', name: () => short(now.base), error: () => now.error, keep: () => keep, limit: () => limit,
+    server, chip, guard, question, waiting, lim, past, files, remember, choose, on: () => now.state === 'on', name: () => short(now.base), error: () => now.error, keep: () => keep, limit: () => limit,
     heard: f => heard.push(f),
     // Выполнить, когда база подключена. Если нет, сначала предложить её выбрать.
     need(btn, f) { if (now.state === 'on') f(); else if (now.state === 'wait') then = f; else choose(btn, f); },
@@ -70,7 +72,8 @@ const Base = (() => {
 })();
 
 // Время запуска словами.
-const spent = ms => ms === undefined ? '' : ms < 1000 ? `${ms} мс` : `${(ms / 1000).toLocaleString('ru', { maximumFractionDigits: 2 })} с`;
+const spent = ms => ms === undefined ? '' : ms < 1000 ? `${ms.toLocaleString('ru')} мс` : `${(ms / 1000).toLocaleString('ru', { maximumFractionDigits: 2 })} с`;
+const timesOf = n => `${n.toLocaleString('ru')} ${n % 10 > 1 && n % 10 < 5 && (n % 100 < 12 || n % 100 > 14) ? 'раза' : 'раз'}`;
 const rowsOf = n => { const d = n % 10, h = n % 100; return `${n.toLocaleString('ru')} ${d === 1 && h !== 11 ? 'строка' : d > 1 && d < 5 && (h < 12 || h > 14) ? 'строки' : 'строк'}`; };
 
 // Таблица результата: порядок, отбор, итоги чисел, выгрузка.
@@ -119,7 +122,8 @@ function valueView(v, open) {
 
 // ---------- запуск кода ----------
 const Runner = (() => {
-  let state = 'idle', began = 0, result = null, form = null, risk = null, ran = null, tick;
+  let state = 'idle', began = 0, result = null, form = null, risk = null, ran = null, tick, side = null, timed = localStorage.getItem('timed') === 'yes', agreed = '';
+  const atClient = plan => side === null ? plan.client : side;
   const show = () => Code.panel('run');
   const cell = v => el('span', { text: v });
   async function start(btn) {
@@ -139,28 +143,42 @@ const Runner = (() => {
   }
   // Без отката каждый запуск кода, который пишет данные, подтверждаем отдельно.
   function check(c, plan, args) {
-    if (Base.keep() && plan.writes.length) { risk = { c, plan, args }; return show(); }
+    // На клиенте отката нет. О нём предупреждаем раз на базу, а о записи данных всякий раз.
+    if (atClient(plan) ? plan.writes.length || agreed !== Base.name() : Base.keep() && plan.writes.length) { risk = { c, plan, args }; return show(); }
     go(c, plan, args);
   }
   async function go(c, plan, args) {
     form = risk = null;
+    if (atClient(plan)) agreed = Base.name();
     state = 'run'; began = Date.now(); result = null; ran = c;
     Code.fault(null);
+    Code.times(null);
     Base.remember('code', c.text);
     clearInterval(tick);
     tick = setInterval(() => Code.rerun(), 500);
     show();
     const kept = Base.keep();
-    try { result = await call('con.code', { text: c.text, line: c.at, args, rollback: !kept, limit: Base.limit() }); result.saved = kept; if (result.error) trouble('', 'run'); }
+    try { result = await call('con.code', { text: c.text, line: c.at, args, rollback: !kept, limit: Base.limit(), timed, client: side }); result.saved = kept; if (result.error) trouble('', 'run'); }
     catch (e) { trouble(e.message, 'run'); result = { error: { text: e.message, line: null } }; }
     clearInterval(tick);
     state = 'idle';
+    if (result.lines) { result.lines = result.lines.map(l => ({ ...l, line: l.line + c.from })).sort((a, b) => b.ms - a.ms || b.count - a.count); Code.times(result.lines); }
     if (result.error && result.error.line !== null) Code.fault({ line: result.error.line + c.from, col: result.error.col, text: result.error.text });
     show();
   }
+  // Самые долгие строки. Время вызова включает всё, что сделал вызванный метод.
+  function times(list) {
+    const top = list[0].ms, box = el('div.times', {});
+    const draw = n => box.replaceChildren(...list.slice(0, n).map(l => el('button', { title: 'Показать строку', onclick: () => Code.goto(l.line + 1, 1) }, el('i', { style: `width:${top ? Math.max(1, l.ms / top * 100) : 0}%` }), el('span.n', { text: l.line + 1 }), el('code', { text: Code.line(l.line + 1).trim() }), el('small', { text: timesOf(l.count) }), el('b', { text: l.ms ? spent(l.ms) : 'меньше 1 мс' }))), list.length > n ? el('button.small', { onclick: () => draw(list.length) }, `Все строки: ${list.length}`) : '');
+    draw(8);
+    return el('details.var', { open: true }, el('summary', {}, el('b', { text: 'Время по строкам' }), el('span.val', { text: 'вместе с вызванными методами' })), box);
+  }
+  const sides = () => el('button.chip', { title: 'Где выполнять код', onclick: e => openMenu(e.currentTarget, ['Где выполнять', ['code', 'По директиве метода', '&НаКлиенте на клиенте, остальное на сервере', () => { side = null; Code.refresh(); }, side === null], ['data', 'На сервере', 'Изменения можно откатить', () => { side = false; Code.refresh(); }, side === false], ['window', 'На клиенте', 'Работают окна и формы, отката нет', () => { side = true; Code.refresh(); }, side === true]]) }, icon(side ? 'window' : 'data', 14), el('span', { text: side === null ? 'Авто' : side ? 'Клиент' : 'Сервер' }));
+  const meter = () => el('button.chip.opt', { 'aria-pressed': String(timed), title: timed ? 'Время каждой строки измеряется. Сам код от этого работает медленнее' : 'Измерить время каждой строки при запуске', onclick: () => { timed = !timed; localStorage.setItem('timed', timed ? 'yes' : 'no'); Code.refresh(); } }, icon('clock', 14), el('span', { text: 'Замер' }));
   function body() {
     const out = [Base.question(), Base.waiting()];
-    if (risk) out.push(el('div.warnbox', {}, icon('warn', 17), el('span', { text: `Код изменит базу «${Base.name()}» без отката. В нём есть: ${risk.plan.writes.join(', ')}.` }), el('button.small', { onclick: () => { risk = null; show(); } }, 'Отмена'), el('button.small.danger', { onclick: () => go(risk.c, risk.plan, risk.args) }, 'Выполнить и сохранить')));
+    if (risk && atClient(risk.plan)) out.push(el('div.warnbox', {}, icon('warn', 17), el('span', { text: `Код выполнится на клиенте 1С. Отката там нет: всё, что он запишет, останется в базе «${Base.name()}».${risk.plan.writes.length ? ` В нём есть: ${risk.plan.writes.join(', ')}.` : ''}` }), el('button.small', { onclick: () => { risk = null; show(); } }, 'Отмена'), el('button.small.danger', { onclick: () => go(risk.c, risk.plan, risk.args) }, 'Выполнить на клиенте')));
+    else if (risk) out.push(el('div.warnbox', {}, icon('warn', 17), el('span', { text: `Код изменит базу «${Base.name()}» без отката. В нём есть: ${risk.plan.writes.join(', ')}.` }), el('button.small', { onclick: () => { risk = null; show(); } }, 'Отмена'), el('button.small.danger', { onclick: () => go(risk.c, risk.plan, risk.args) }, 'Выполнить и сохранить')));
     if (form) {
       const f = form, submit = () => { const saved = JSON.parse(localStorage.getItem('args') || '{}'); f.plan.params.forEach((p, i) => { saved[p.name.toLowerCase()] = f.values[i]; }); localStorage.setItem('args', JSON.stringify(saved)); form = null; check(f.c, f.plan, f.values); };
       out.push(el('form.args', { onsubmit: e => { e.preventDefault(); submit(); } }, el('h4', { text: `Параметры метода ${f.plan.name}` }), ...f.plan.params.map((p, i) => el('label', {}, el('span', { text: p.name + (p.optional ? ', не обязательно' : '') }), el('input', { value: f.values[i], spellcheck: 'false', placeholder: 'Выражение 1С: 10, "текст", ТекущаяДата()', oninput: e => { f.values[i] = e.target.value; } }))), el('div.row', {}, el('button.small.primary', { type: 'submit' }, icon('play', 14), 'Выполнить'), el('button.small', { type: 'button', onclick: () => { form = null; show(); } }, 'Отмена'))));
@@ -169,12 +187,13 @@ const Runner = (() => {
     else if (result) {
       const r = result, line = r.error?.line;
       if (r.error) out.push(el('div.fail', {}, icon('error', 16), el('pre', { text: r.error.text }), line !== null && line !== undefined && el('button.small', { onclick: () => Code.goto(line + (ran?.from || 0) + 1, (r.error.col || 0) + 1) }, `Строка ${line + (ran?.from || 0) + 1}`)));
-      if (r.ms !== undefined) out.push(el('p.fact', { text: `${r.error ? 'Остановлено' : 'Выполнено'} за ${spent(r.ms)}. ${r.kept ? 'Код сам завершил транзакцию, поэтому его изменения остались в базе.' : r.saved ? (r.open ? 'Код не закрыл свою транзакцию, её изменения отменены.' : 'Изменения сохранены в базе.') : 'Изменения в базе отменены.'}` }));
+      if (r.ms !== undefined) out.push(el('p.fact', { text: `${r.error ? 'Остановлено' : 'Выполнено'} за ${spent(r.ms)}${r.client ? ' на клиенте' : ''}. ${r.client ? 'Отката на клиенте нет.' : r.kept ? 'Код сам завершил транзакцию, поэтому его изменения остались в базе.' : r.saved ? (r.open ? 'Код не закрыл свою транзакцию, её изменения отменены.' : 'Изменения сохранены в базе.') : 'Изменения в базе отменены.'}` }));
+      if (r.lines?.length) out.push(times(r.lines));
       if (r.messages?.length) out.push(el('h4', { text: 'Сообщения' }), el('pre.says', { text: r.messages.join('\n') }));
       if (r.vars?.length) out.push(el('h4', { text: 'Переменные' }), ...r.vars.map((v, i) => valueView(v, i === 0 && Boolean(v.columns || v.items))));
-    } else if (!form && !risk && !out.some(Boolean)) out.push(Base.error() ? el('div.fail', {}, icon('error', 16), el('pre', { text: Base.error() })) : el('p', { text: 'Ctrl+Enter выполняет выделенные строки, весь код или процедуру под курсором на сервере 1С. Здесь появятся сообщения, значения переменных и ошибки.' }));
+    } else if (!form && !risk && !out.some(Boolean)) out.push(Base.error() ? el('div.fail', {}, icon('error', 16), el('pre', { text: Base.error() })) : el('p', { text: 'Ctrl+Enter выполняет выделенные строки, весь код или процедуру под курсором. Методы с &НаКлиенте работают на клиенте 1С, остальное на сервере. Здесь появятся сообщения, значения переменных и ошибки.' }));
     return out.filter(Boolean);
   }
   Base.heard(() => Code.rerun());
-  return { start, body, busy: () => state === 'run', head: () => [Base.chip(), Base.guard(), Base.lim(() => Code.refresh()), Base.past('code', t => Code.put(t))] };
+  return { start, body, busy: () => state === 'run', head: () => [Base.chip(), Base.guard(), sides(), meter(), Base.lim(() => Code.refresh()), Base.past('code', t => Code.put(t))] };
 })();

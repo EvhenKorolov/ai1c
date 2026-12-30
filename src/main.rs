@@ -16,6 +16,7 @@ mod local;
 mod look;
 mod make;
 mod markup;
+mod measure;
 mod menu;
 mod meta;
 mod onec;
@@ -23,6 +24,7 @@ mod optimize;
 mod patch;
 mod pattern;
 mod perf;
+mod plan;
 mod popup;
 mod project;
 mod query;
@@ -102,6 +104,10 @@ fn main() -> eframe::Result {
     } else {
         None
     };
+    // После сбоя могла остаться запись планов запросов.
+    if win::ONLY_PID.get().is_none() {
+        plan::disable();
+    }
     // Место уточнит поток стыковки, а размер сразу близок к нужному.
     let (c, _) = config::Config::load();
     let wide = c.view != config::View::Chat;
@@ -128,6 +134,7 @@ fn main() -> eframe::Result {
         let _ = demo;
         Ok(Box::new(app))
     }));
+    plan::disable();
     // На сервере без видеокарты Direct3D может не запуститься: пробуем OpenGL в новой копии.
     if let Err(e) = &r {
         drop(_lock);
