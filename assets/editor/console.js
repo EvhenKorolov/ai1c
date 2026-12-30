@@ -1,32 +1,48 @@
 // Консоль: подключение к базе, выполнение кода и запросов, таблица результата.
 'use strict';
 const Base = (() => {
-  let now = { state: 'none' }, timer = null, then = null, limit = Number(localStorage.getItem('limit')) || 1000, keep = false, asking = false;
+  let now = { state: 'none' }, timer = null, then = null, limit = Number(localStorage.getItem('limit')) || 1000, keep = false, asking = false, turn = 0;
   const heard = [];
   const tell = () => heard.forEach(f => f());
   async function poll() {
     clearTimeout(timer);
-    const was = now.state;
-    now = await call('con.state').catch(() => ({ state: 'none' }));
+    const was = now.state, my = turn, v = await call('con.state').catch(() => ({ state: 'none' }));
+    // Пока ждали ответ, подключение отменили или выбрали другую базу.
+    if (my !== turn) return;
+    now = v;
     if (now.lost) keep = false;
-    if (now.state !== was || now.state === 'wait') tell();
+    if (now.failed) { then = null; alarm(`Не удалось открыть базу «${short(now.failed)}». ${now.why}`); }
+    // Пока ждём, меняем только надпись: перерисовка мешала бы работать дальше.
+    if (now.state !== was) tell(); else if (now.state === 'wait') document.querySelectorAll('.basewait > span').forEach(s => { s.textContent = waits(); });
     if (now.state === 'on' && then) { const f = then; then = null; f(); }
     if (now.state !== 'none') timer = setTimeout(poll, now.state === 'wait' ? 700 : 2500);
   }
   async function open(name, after) {
     keep = asking = false;
     then = after || null;
+    const my = ++turn;
     now = { state: 'wait', base: name, seconds: 0 };
     tell();
-    try { await call('con.open', { name }); poll(); } catch (e) { now = { state: 'none', error: e.message }; then = null; tell(); }
+    try { await call('con.open', { name }); if (my === turn) poll(); } catch (e) { if (my !== turn) return; now = { state: 'none', error: e.message }; then = null; tell(); }
   }
+  async function drop() {
+    clearTimeout(timer);
+    turn++;
+    then = null;
+    now = { state: 'none' };
+    tell();
+    await call('con.close').catch(() => {});
+  }
+  const waits = () => `Открываю «${short(now.base)}», ${now.seconds || 0} с. ` + ((now.seconds || 0) < 40 ? 'Войдите в базу в окне 1С. Помощником можно пользоваться и дальше' : 'Если 1С показала ошибку, закройте её окно и нажмите «Отменить»');
+  const waiting = () => now.state === 'wait' && el('div.running.basewait', {}, el('i.pulse', {}), el('span', { text: waits() }), el('button.small', { onclick: drop }, 'Отменить'));
   const choose = (btn, after) => pickBase(btn, 'Подключить базу. Входите в неё сами, пароль помощник не видит', name => open(name, after));
   const short = n => String(n || '').split('\\').filter(Boolean).at(-1) || '';
   function chip() {
     const on = now.state === 'on', wait = now.state === 'wait';
-    const b = el('button.chip.base', { title: on ? `${now.about.config} ${now.about.release}\nПользователь: ${now.about.user || 'без имени'}\nПлатформа ${now.about.platform}\n${now.about.base}` : wait ? 'В первый раз это занимает до минуты. Войдите в базу, когда откроется окно 1С. Если 1С спросит про внешнюю обработку помощника, разрешите её' : 'Код и запросы выполняются в открытой базе 1С' }, icon('plug', 14), el('span', { text: on ? short(now.base) : wait ? `Открываю ${short(now.base)}` : 'Подключить базу' }));
+    const b = el('button.chip.base', { title: on ? `${now.about.config} ${now.about.release}\nПользователь: ${now.about.user || 'без имени'}\nПлатформа ${now.about.platform}\n${now.about.base}` : wait ? 'Нажмите, чтобы отменить. В первый раз это занимает до минуты. Войдите в базу, когда откроется окно 1С. Если 1С спросит про внешнюю обработку помощника, разрешите её' : 'Код и запросы выполняются в открытой базе 1С' }, icon('plug', 14), el('span', { text: on ? short(now.base) : wait ? `Открываю ${short(now.base)}` : 'Подключить базу' }));
     b.dataset.state = now.state;
-    b.onclick = () => now.state === 'none' ? choose(b) : openMenu(b, [on ? `${now.about.config}, ${now.about.user || 'без имени'}` : 'Жду входа в базу', ['swap', 'Другая база', 'Эта отключится', () => setTimeout(() => choose(b), 150)], ['close', 'Отключить', 'Сама 1С останется открытой', async () => { await call('con.close'); poll(); }]]);
+    if (wait) b.append(icon('close', 13));
+    b.onclick = () => wait ? drop() : now.state === 'none' ? choose(b) : openMenu(b, [`${now.about.config}, ${now.about.user || 'без имени'}`, ['swap', 'Другая база', 'Эта отключится', () => setTimeout(() => choose(b), 150)], ['close', 'Отключить', 'Сама 1С останется открытой', drop]]);
     return b;
   }
   // Откат включён всегда, пока его не выключили для этой базы.
@@ -46,7 +62,7 @@ const Base = (() => {
     el('button.tool', { title: 'Открыть файл', 'aria-label': 'Открыть файл', onclick: () => call('load').then(t => { if (t !== null) put(t); }).catch(e => say(e.message, true)) }, icon('folder', 17)),
     el('button.tool', { title: 'Сохранить в файл', 'aria-label': 'Сохранить в файл', onclick: () => call('save', { text: get(), name: kind === 'code' ? 'Код.bsl' : 'Запрос.sdbl' }).then(n => { if (n) say('Сохранено: ' + n); }).catch(e => say(e.message, true)) }, icon('save', 17))];
   return {
-    chip, guard, question, lim, past, files, remember, choose, on: () => now.state === 'on', name: () => short(now.base), error: () => now.error, keep: () => keep, limit: () => limit,
+    chip, guard, question, waiting, lim, past, files, remember, choose, on: () => now.state === 'on', name: () => short(now.base), error: () => now.error, keep: () => keep, limit: () => limit,
     heard: f => heard.push(f),
     // Выполнить, когда база подключена. Если нет, сначала предложить её выбрать.
     need(btn, f) { if (now.state === 'on') f(); else if (now.state === 'wait') then = f; else choose(btn, f); },
@@ -143,7 +159,7 @@ const Runner = (() => {
     show();
   }
   function body() {
-    const out = [Base.question()];
+    const out = [Base.question(), Base.waiting()];
     if (risk) out.push(el('div.warnbox', {}, icon('warn', 17), el('span', { text: `Код изменит базу «${Base.name()}» без отката. В нём есть: ${risk.plan.writes.join(', ')}.` }), el('button.small', { onclick: () => { risk = null; show(); } }, 'Отмена'), el('button.small.danger', { onclick: () => go(risk.c, risk.plan, risk.args) }, 'Выполнить и сохранить')));
     if (form) {
       const f = form, submit = () => { const saved = JSON.parse(localStorage.getItem('args') || '{}'); f.plan.params.forEach((p, i) => { saved[p.name.toLowerCase()] = f.values[i]; }); localStorage.setItem('args', JSON.stringify(saved)); form = null; check(f.c, f.plan, f.values); };
@@ -156,7 +172,7 @@ const Runner = (() => {
       if (r.ms !== undefined) out.push(el('p.fact', { text: `${r.error ? 'Остановлено' : 'Выполнено'} за ${spent(r.ms)}. ${r.kept ? 'Код сам завершил транзакцию, поэтому его изменения остались в базе.' : r.saved ? (r.open ? 'Код не закрыл свою транзакцию, её изменения отменены.' : 'Изменения сохранены в базе.') : 'Изменения в базе отменены.'}` }));
       if (r.messages?.length) out.push(el('h4', { text: 'Сообщения' }), el('pre.says', { text: r.messages.join('\n') }));
       if (r.vars?.length) out.push(el('h4', { text: 'Переменные' }), ...r.vars.map((v, i) => valueView(v, i === 0 && Boolean(v.columns || v.items))));
-    } else if (!form && !risk) out.push(Base.error() ? el('div.fail', {}, icon('error', 16), el('pre', { text: Base.error() })) : el('p', { text: 'Ctrl+Enter выполняет выделенные строки, весь код или процедуру под курсором на сервере 1С. Здесь появятся сообщения, значения переменных и ошибки.' }));
+    } else if (!form && !risk && !out.some(Boolean)) out.push(Base.error() ? el('div.fail', {}, icon('error', 16), el('pre', { text: Base.error() })) : el('p', { text: 'Ctrl+Enter выполняет выделенные строки, весь код или процедуру под курсором на сервере 1С. Здесь появятся сообщения, значения переменных и ошибки.' }));
     return out.filter(Boolean);
   }
   Base.heard(() => Code.rerun());

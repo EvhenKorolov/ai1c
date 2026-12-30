@@ -3,7 +3,7 @@
 const PATHS = {
   bolt: 'M13 3L5 14h6l-1 7 8-11h-6z', spark: 'M12 3l2 6 6 2-6 2-2 6-2-6-6-2 6-2zM19 16v4M17 18h4', palette: 'M12 3a9 9 0 100 18c1.500 0 2-1 1.500-2.200-.6-1.500.3-2.800 2-2.800H18a3 3 0 003-3c0-5.500-4-10-9-10zM7.500 12h.01M9.500 8h.01M14 7.500h.01M17 10.500h.01', plus: 'M12 5v14M5 12h14',
   help: 'M12 3a9 9 0 100 18 9 9 0 000-18zM9.500 9.500a2.500 2.500 0 115 0c0 1.700-2.500 2-2.500 4M12 16.800h.01', swap: 'M4 8h15M15 4l4 4-4 4M20 16H5M9 12l-4 4 4 4', play: 'M7 5l12 7-12 7z', tree: 'M5 4v14h5M5 10h5M13 7.500h7v5h-7zM13 15.500h7v5h-7z',
-  minus: 'M5 12h14', again: 'M19 12a7 7 0 11-2.200-5.100M19 4v5h-5', pencil: 'M4 20l1-4L16.500 4.500l3 3L8 19zM14 7l3 3', keys: 'M3 7h18v10H3zM7 10.500h.01M11 10.500h.01M15 10.500h.01M18 10.500h.01M8 14h8', left: 'M14 7l-5 5 5 5', graph: 'M3 9h6v6H3zM15 3h6v6h-6zM15 15h6v6h-6zM9 12h3M15 6h-3v12h3', expand2: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5',
+  minus: 'M5 12h14', again: 'M19 12a7 7 0 11-2.200-5.100M19 4v5h-5', pencil: 'M4 20l1-4L16.500 4.500l3 3L8 19zM14 7l3 3', keys: 'M3 7h18v10H3zM7 10.500h.01M11 10.500h.01M15 10.500h.01M18 10.500h.01M8 14h8', left: 'M14 7l-5 5 5 5', graph: 'M3 9h6v6H3zM15 3h6v6h-6zM15 15h6v6h-6zM9 12h3M15 6h-3v12h3', shrink: 'M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5', expand2: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5',
   chat: 'M4 5h16v11H9l-5 4z', split: 'M3 5h18v14H3zM12 5v14', code: 'M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16',
   screens: 'M2 6h9v8H2zM13 6h9v8h-9zM6.5 14v4M17.5 14v4M4 18h5M15 18h5', pin: 'M9 3h6l-1 7 4 3v2H6v-2l4-3zM12 15v6', dock: 'M3 5h18v14H3zM15 5v14', compact: 'M4 12h11M11 8l4 4-4 4M20 5v14', expand: 'M20 12H9M13 8l-4 4 4 4M4 5v14',
   trash: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5', gear: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 4.5v5M9 14.5v5', close: 'M6 6l12 12M18 6L6 18',
@@ -55,6 +55,9 @@ function swap(box, ...kids) {
   box.sig = sig;
   box.replaceChildren(...kids);
 }
+// Развернуть нижнюю панель на всю вкладку и вернуть обратно. Esc тоже возвращает.
+const sizeBtn = (on, f) => el('button.tool' + (on ? '.on' : ''), { title: on ? 'Вернуть обычный размер (Esc)' : 'Развернуть на всю вкладку', 'aria-label': on ? 'Вернуть обычный размер' : 'Развернуть на всю вкладку', 'aria-pressed': String(on), 'data-size': '', onclick: f }, icon(on ? 'shrink' : 'expand2', 16));
+addEventListener('keydown', e => { if (e.key !== 'Escape' || e.defaultPrevented || document.querySelector(':popover-open, dialog[open], #palette:not([hidden])')) return; const b = [...document.querySelectorAll('.whole [data-size]')].find(x => x.checkVisibility()); if (b) { e.preventDefault(); b.click(); } });
 // Верхняя кромка нижней панели: тянется мышью или стрелками до самого верха, двойной щелчок возвращает размер.
 function lift(panel, key) {
   const bar = el('div.lift', { role: 'separator', tabindex: '0', 'aria-orientation': 'horizontal', 'aria-label': 'Высота нижней панели', title: 'Потяните вверх или вниз. Двойной щелчок вернёт размер' });

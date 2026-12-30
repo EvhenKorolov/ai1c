@@ -108,7 +108,8 @@ impl App {
         self.models = engine::models();
         self.settings.auto = start::registered();
         if self.settings.open {
-            // Окно могло уйти под конфигуратор.
+            // Окно могло уйти под конфигуратор или остаться свёрнутым.
+            ctx.send_viewport_cmd_to(id(), egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd_to(id(), egui::ViewportCommand::Focus);
             return;
         }

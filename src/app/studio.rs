@@ -130,8 +130,10 @@ impl Shared {
                 reply(Ok(v));
             }
             "con.close" => {
-                self.console.close();
-                reply(Ok(Value::Null));
+                self.rt.spawn_blocking(move || {
+                    me.console.close();
+                    reply(Ok(Value::Null));
+                });
             }
             "con.stop" => {
                 self.console.stop_waiting();

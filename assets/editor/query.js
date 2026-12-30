@@ -2,7 +2,7 @@
 'use strict';
 const DIALECTS = [['1c', '1С'], ['mssql', 'MS SQL Server'], ['mysql', 'MySQL'], ['postgres', 'PostgreSQL'], ['oracle', 'Oracle'], ['sqlite', 'SQLite']];
 const Query = (() => {
-  let monaco, editor, model, differ, old, info = null, dialect = '', from = null, before = null, comparing = false, part = 'advice', result = null, running = 0, typed = {}, tall = false, unlift, tick, timer, count = 0, lit = 0, built = false;
+  let monaco, editor, model, differ, old, info = null, dialect = '', from = null, before = null, comparing = false, part = 'advice', result = null, running = 0, typed = {}, unlift, tick, timer, count = 0, lit = 0, built = false, whole = false, folded = false;
   const text = () => model.getValue(1), name = d => DIALECTS.find(x => x[0] === d)?.[1] || '', now = () => dialect || info?.dialect || '1c';
   const say = (t, bad) => { if (bad && t) trouble(t); $('qstatus').textContent = t || ''; $('qstatus').className = 'status' + (bad ? ' bad' : ''); };
   const attempt = f => async (...a) => { say(''); try { await f(...a); } catch (e) { say(e.message, true); } };
@@ -94,7 +94,7 @@ const Query = (() => {
     refresh();
     Code.put(await call('query.literal', { text: t, name: '\t' }));
   }
-  function goto(line) { compare(false); editor.setPosition({ lineNumber: line + 1, column: 1 }); editor.revealLineInCenterIfOutsideViewport(line + 1); editor.focus(); }
+  function goto(line) { if (whole) { whole = false; refresh(); } compare(false); editor.setPosition({ lineNumber: line + 1, column: 1 }); editor.revealLineInCenterIfOutsideViewport(line + 1); editor.focus(); }
   const line = (l, t, sub, cls = '') => el('button.row' + cls, { onclick: () => goto(l) }, el('span.ln', { text: l + 1 }), el('span.what', { text: t, title: t }), sub && el('small', { text: sub }));
   // Строение запроса: пакет, таблицы, соединения, условия.
   function tree(q, i) {
@@ -135,8 +135,9 @@ const Query = (() => {
     $('qsend').replaceChildren(icon(busy ? 'stop' : 'up', 16));
     $('qinput').disabled = busy;
     const tabs = [['advice', `Замечания ${info?.advice.length || ''}`], ['map', 'Схема'], ['tree', 'Строение'], ['params', `Параметры ${info?.params.length || ''}`], ['result', 'Результат']];
-    $('qhead').replaceChildren(el('div.seg', { role: 'tablist' }, ...tabs.map(([id, n]) => el('button', { role: 'tab', 'aria-selected': String(part === id), text: n, onclick: () => { part = id; if (id === 'params') learn(); refresh(); } }))), ...(part === 'result' || part === 'params' ? [Base.chip()] : []), ...(part === 'result' ? [Base.lim(refresh), Base.past('query', t => { set(t); look(); }), before !== null && before !== text() && c1 && el('button.small', { title: 'Выполнить прежний и новый текст, сравнить строки и время', disabled: Boolean(running), onclick: e => versus(e.currentTarget) }, icon('split', 14), 'Сравнить с прежним') || ''] : []), el('span.grow'), ...Base.files('query', text, t => { set(t); look(); }, say), el('button.tool', { title: tall ? 'Уменьшить' : 'Увеличить', 'aria-label': tall ? 'Уменьшить' : 'Увеличить', onclick: () => { tall = !tall; unlift(); refresh(); } }, icon(tall ? 'down' : 'up', 16)));
-    $('qhead').parentElement.classList.toggle('tall', tall);
+    $('qhead').replaceChildren(el('div.seg', { role: 'tablist' }, ...tabs.map(([id, n]) => el('button', { role: 'tab', 'aria-selected': String(part === id), text: n, onclick: () => { part = id; folded = false; if (id === 'params') learn(); refresh(); } }))), ...(part === 'result' || part === 'params' ? [Base.chip()] : []), ...(part === 'result' ? [Base.lim(refresh), Base.past('query', t => { set(t); look(); }), before !== null && before !== text() && c1 && el('button.small', { title: 'Выполнить прежний и новый текст, сравнить строки и время', disabled: Boolean(running), onclick: e => versus(e.currentTarget) }, icon('split', 14), 'Сравнить с прежним') || ''] : []), el('span.grow'), ...Base.files('query', text, t => { set(t); look(); }, say), sizeBtn(whole, () => { whole = !whole; folded = false; refresh(); }), !whole && el('button.tool', { title: folded ? 'Показать панель' : 'Свернуть панель', 'aria-label': folded ? 'Показать панель' : 'Свернуть панель', onclick: () => { folded = !folded; if (folded) unlift(); refresh(); } }, icon(folded ? 'up' : 'down', 16)) || '');
+    $('qhead').parentElement.classList.toggle('whole', whole);
+    $('qhead').parentElement.classList.toggle('folded', folded);
     const note = t => [el('p', { text: t })], icons = ['', 'error', 'warn', 'info'];
     if (part === 'result') return drawResult();
     $('qrows').dataset.of = part;
@@ -221,6 +222,7 @@ const Query = (() => {
     $('qrows').dataset.of = 'result';
     if (running) return $('qrows').replaceChildren(el('div.running', {}, el('i.pulse', {}), el('span', { text: `Запрос выполняется ${Math.floor((Date.now() - running) / 1000)} с` }), el('button.small', { onclick: () => call('con.stop') }, 'Не ждать')));
     const fail = t => el('div.fail', {}, icon('error', 16), el('pre', { text: t }));
+    if (!result && Base.waiting()) return $('qrows').replaceChildren(Base.waiting());
     if (!result) return $('qrows').replaceChildren(Base.error() ? fail(Base.error()) : el('p', { text: 'Ctrl+Enter выполняет запрос или его выделенную часть в подключённой базе. Для каждого запроса пакета видны строки, время и содержимое временных таблиц.' }));
     if (result.fail) return $('qrows').replaceChildren(fail(result.fail));
     const v = result.versus, same = v && !v.gone && !v.added && v.a === v.b, list = result.parts, main = list.findLastIndex(p => p.columns && !p.temp);

@@ -21,6 +21,21 @@ struct Link {
     since: Instant,
     /// Панель уже знает, что база открылась.
     seen: bool,
+    /// Когда смотрели, работает ли эта 1С.
+    looked: Instant,
+    /// 1С запускалась и с какого времени её нет.
+    ran: bool,
+    gone: Option<Instant>,
+}
+
+/// Почему ждать базу больше незачем. `gone`: сколько 1С нет на месте.
+fn given_up(ran: bool, gone: Option<Duration>) -> Option<&'static str> {
+    // Окно запуска сменяется самой 1С не мгновенно, а первый старт бывает долгим.
+    match (ran, gone?.as_secs()) {
+        (true, 4..) => Some("1С закрылась, не открыв базу. Проверьте, что база открывается без помощника и её не занял конфигуратор, и попробуйте ещё раз"),
+        (false, 40..) => Some("1С не запустилась. Попробуйте открыть базу обычным способом"),
+        _ => None,
+    }
 }
 
 #[derive(Default)]
@@ -29,6 +44,8 @@ pub struct Console {
     n: AtomicU64,
     busy: AtomicBool,
     stop: AtomicBool,
+    /// Номер подключения: отменённое не должно открыть базу позже.
+    turn: AtomicU64,
 }
 
 fn age(p: &Path) -> Option<Duration> {
@@ -39,6 +56,7 @@ impl Console {
     /// Собрать посредника, если его ещё нет, и открыть базу в режиме предприятия.
     pub fn open(&self, exe: &Path, base: &str) -> Result<(), String> {
         self.close();
+        let turn = self.turn.load(SeqCst);
         let home = update::local().join("console");
         // Папки прошлых запусков, которые не успели убраться.
         for e in std::fs::read_dir(&home).into_iter().flatten().flatten() {
@@ -54,8 +72,12 @@ impl Console {
         let dir = home.join(onec::uuid());
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         put(&dir, "0")?;
+        if self.turn.load(SeqCst) != turn {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err("Подключение отменено".into());
+        }
         start::launch("ENTERPRISE", base, &format!("/Execute \"{}\" /C \"ai1c={}\"", bridge.display(), dir.display()))?;
-        *self.link.lock().unwrap() = Some(Link { dir, base: base.to_owned(), since: Instant::now(), seen: false });
+        *self.link.lock().unwrap() = Some(Link { dir, base: base.to_owned(), since: Instant::now(), seen: false, looked: Instant::now(), ran: false, gone: Some(Instant::now()) });
         Ok(())
     }
 
@@ -74,6 +96,20 @@ impl Console {
             return json!({"state": "none", "lost": base});
         }
         let about: Option<Value> = std::fs::read(l.dir.join("alive.json")).ok().and_then(|b| serde_json::from_str(&onec::decode(&b)).ok());
+        if about.is_none() && l.looked.elapsed() > Duration::from_secs(1) {
+            l.looked = Instant::now();
+            let mark = l.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if crate::win::started_with(&mark) {
+                (l.ran, l.gone) = (true, None);
+            } else {
+                l.gone.get_or_insert_with(Instant::now);
+            }
+            if let Some(why) = given_up(l.ran, l.gone.map(|g| g.elapsed())) {
+                let _ = std::fs::remove_dir_all(&l.dir);
+                let base = link.take().unwrap().base;
+                return json!({"state": "none", "failed": base, "why": why});
+            }
+        }
         match about {
             Some(a) => json!({"state": "on", "base": l.base, "about": a, "fresh": !std::mem::replace(&mut l.seen, true)}),
             None => json!({"state": "wait", "base": l.base, "seconds": l.since.elapsed().as_secs()}),
@@ -83,7 +119,9 @@ impl Console {
     /// Отключиться. Сама 1С остаётся открытой, закрывается только форма посредника.
     pub fn close(&self) {
         self.stop.store(true, SeqCst);
-        if let Some(l) = self.link.lock().unwrap().take() {
+        self.turn.fetch_add(1, SeqCst);
+        let link = self.link.lock().unwrap().take();
+        if let Some(l) = link {
             let _ = put(&l.dir, &format!("{}\r\nquit", self.n.fetch_add(1, SeqCst) + 1));
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(3));
@@ -381,6 +419,19 @@ pub fn split(text: &str) -> Vec<Value> {
 mod tests {
     use super::*;
     const CODE: &str = "&НаСервере\nФункция Сумма(А, Б = 2)\n\tВозврат А + Б;\nКонецФункции\n\nИтог = Сумма(1);\nСообщить(Итог);";
+
+    #[test]
+    fn stops_waiting_for_closed_base() {
+        let s = |n| Some(Duration::from_secs(n));
+        // Работает, человек входит в базу: ждём сколько нужно.
+        assert_eq!(given_up(true, None), None);
+        assert_eq!((given_up(true, s(2)), given_up(false, s(20))), (None, None));
+        assert!(given_up(true, s(5)).unwrap().contains("закрылась") && given_up(false, s(41)).unwrap().contains("не запустилась"));
+        // Командная строка чужой программы читается: по ней узнаём свою 1С.
+        let me = crate::win::command_line(std::process::id()).unwrap();
+        assert!(me.contains("ai1c"), "{me}");
+        assert!(!crate::win::started_with("нет-такой-пометки"));
+    }
 
     #[test]
     fn picks_what_to_run() {

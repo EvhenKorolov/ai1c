@@ -201,6 +201,48 @@ pub fn exe(w: Win) -> Option<std::path::PathBuf> {
     Some(String::from_utf16_lossy(&buf[..n as usize]).into())
 }
 
+/// Работает ли 1С, которую запустили с этой пометкой в командной строке.
+pub fn started_with(mark: &str) -> bool {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    unsafe {
+        let Ok(all) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return true };
+        let mut more = Process32FirstW(all, &mut e).is_ok();
+        let mut found = false;
+        while more && !found {
+            let n = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
+            if String::from_utf16_lossy(&e.szExeFile[..n]).to_lowercase().starts_with("1c") {
+                found = command_line(e.th32ProcessID).is_some_and(|l| l.contains(mark));
+            }
+            more = Process32NextW(all, &mut e).is_ok();
+        }
+        let _ = CloseHandle(all);
+        found
+    }
+}
+
+/// С чем запустили программу. Документация Windows: NtQueryInformationProcess, ProcessCommandLineInformation.
+pub fn command_line(pid: u32) -> Option<String> {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(process: HANDLE, class: u32, info: *mut core::ffi::c_void, size: u32, need: *mut u32) -> i32;
+    }
+    // Ответ: UNICODE_STRING (длина в байтах, запас, указатель), сразу за ней сам текст.
+    let mut buf = vec![0u64; 8200];
+    let r = unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let r = NtQueryInformationProcess(p, 60, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut 0);
+        let _ = CloseHandle(p);
+        r
+    };
+    if r < 0 {
+        return None;
+    }
+    let units: Vec<u16> = buf.iter().flat_map(|q| q.to_le_bytes()).collect::<Vec<u8>>().chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+    let len = units[0] as usize / 2;
+    units.get(8..8 + len).map(String::from_utf16_lossy)
+}
+
 /// Версия платформы берётся из пути: ...\1cv8\8.3.16.1502\bin\1cv8.exe
 pub fn platform_version(w: Win) -> Option<String> {
     version_from_path(&exe(w)?.to_string_lossy())

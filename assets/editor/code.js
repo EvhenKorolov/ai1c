@@ -100,7 +100,7 @@ const Code = (() => {
   // Открытый код: у каждой вкладки своя модель Monaco, поэтому отмена и место в тексте у них свои.
   let all = [], me = null, tabs = 0;
   let open = false, fresh = false, writable = true, title = '', base = '', hunks = [], busy = false, saving = false, linted = 0, timer, quiet = false, mode = 'edit';
-  let draft = false, put = null, lints = [], slips = [], perf = null, before = null, looked = 0, ptab = 'notes', asked = false, looking, tall = false;
+  let draft = false, put = null, lints = [], slips = [], perf = null, before = null, looked = 0, ptab = 'notes', asked = false, looking, whole = false;
   const unfolded = new Set();
   let notes = [], shown = [], note = -1, state = 'wait', panel = localStorage.getItem('problems') !== 'no', levels = JSON.parse(localStorage.getItem('levels') || '[1,2]');
 
@@ -212,7 +212,7 @@ const Code = (() => {
   const touched = t => t.offers.length > 0 || now1(t) !== (t === me ? base : t.base);
   // Из конфигуратора модули приходят без имени: различаем их по первому методу.
   const label = t => {
-    if (t.draft) return 'Новый код';
+    if (t.draft) return t.title;
     if (t.named !== t.base) { t.named = t.base; const m = t.title === 'модуль' && [...t.base.matchAll(METHOD)][0]; t.label = m ? `${t.title} · ${m[1]}` : t.title; }
     return t.label;
   };
@@ -256,15 +256,24 @@ const Code = (() => {
     editor.focus();
   }
   const side = d => { if (all.length > 1) to(all[(all.indexOf(me) + d + all.length) % all.length]); };
+  // Главный черновик один, его хранит refresh. Остальные чистые листы берегутся вместе с правками модулей, см. keep.
+  const idle = () => !all.some(t => t.draft && !t.extra);
+  function sheet(fill = '') {
+    if (idle() && !fill && !(localStorage.getItem('draft') || '').trim()) return send({ type: 'draft' });
+    let n = 2;
+    while (all.some(t => t.draft && t.title === `Новый код ${n}`)) n++;
+    Code.open({ title: `Новый код ${n}`, text: '', fill, writable: true, draft: true, extra: true });
+    editor?.focus();
+  }
   let seen = null;
   function strip() {
     const box = $('sheets');
-    box.hidden = all.length < 2;
+    box.hidden = !all.length;
     if (box.hidden) return;
     swap(box, ...all.map(t => el('div.leaf' + (t === me ? '.on' : ''), { 'data-n': String(t.n) },
       el('button', { role: 'tab', 'aria-selected': String(t === me), title: t.writable ? label(t) : label(t) + ', только просмотр', onclick: () => to(t), onauxclick: e => { if (e.button === 1) close(t); } }, el('span', { text: label(t) }), !t.draft && t.writable && touched(t) && el('i', { title: 'Есть незаписанные правки' })),
       el('button.tool', { title: 'Закрыть', 'aria-label': 'Закрыть: ' + label(t), onclick: () => close(t) }, icon('close', 12)))),
-      ...(all.some(t => t.draft) ? [] : [el('button.tool', { title: 'Новый код', 'aria-label': 'Новый код', onclick: () => send({ type: 'draft' }) }, icon('plus', 15))]));
+      el('button.tool.more', { title: 'Новая вкладка с чистым листом', 'aria-label': 'Новая вкладка', onclick: () => sheet() }, icon('plus', 16)));
     if (seen !== me) { seen = me; box.querySelector('.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }
   }
   addEventListener('keydown', e => {
@@ -302,7 +311,7 @@ const Code = (() => {
   function keep() {
     clearTimeout(keeping);
     keeping = 0;
-    store('desks', all.filter(t => t.writable && !t.draft).map(t => ({ title: t.title, base: t === me ? base : t.base, text: now1(t) })).filter(t => t.text !== t.base && t.text.trim()));
+    store('desks', all.filter(t => t.writable && (!t.draft || t.extra)).map(t => ({ draft: t.draft, title: t.title, base: t === me ? base : t.base, text: now1(t) })).filter(t => t.text !== t.base && t.text.trim()));
   }
   function lose(list) {
     if (list.length) store('lost', [...list, ...kept('lost').filter(o => !list.some(n => n.title === o.title && n.text === o.text))].slice(0, 10));
@@ -313,8 +322,8 @@ const Code = (() => {
     $('lost').hidden = !d;
     if (!d) return;
     const drop = () => { store('lost', more); drawLost(); };
-    $('lost').replaceChildren(icon('undo', 17), el('span', { text: `Правки не записаны в модуль: ${d.title}${more.length ? `, и ещё ${more.length}` : ''}`, title: d.title }), el('button', { text: 'Не нужны', onclick: drop }),
-      el('button.primary', { text: 'Вернуть', onclick: () => { if (S.running || busy || saving) return trouble('Модель занята'), say('Модель занята'); drop(); send({ type: 'reopen', ...d }); } }));
+    $('lost').replaceChildren(icon('undo', 17), el('span', { text: `${d.draft ? 'Закрытый черновик' : 'Правки не записаны в модуль'}: ${d.title}${more.length ? `, и ещё ${more.length}` : ''}`, title: d.title }), el('button', { text: 'Не нужны', onclick: drop }),
+      el('button.primary', { text: 'Вернуть', onclick: () => { if (S.running || busy || saving) return trouble('Модель занята'), say('Модель занята'); drop(); if (d.draft) sheet(d.text); else send({ type: 'reopen', ...d }); } }));
   }
 
   // ---------- вид ----------
@@ -348,6 +357,8 @@ const Code = (() => {
     rows();
   }
   function go(line, col) {
+    // Строку кода не видно за развёрнутой панелью.
+    if (whole) { whole = false; refresh(); }
     setMode('edit');
     editor.setPosition({ lineNumber: line, column: col });
     editor.revealLineInCenterIfOutsideViewport(line);
@@ -357,11 +368,11 @@ const Code = (() => {
   function refresh() {
     if (!open || !editor) return;
     const n = hunks.length, changed = text() !== base, ctx = localStorage.getItem('draftctx') || '';
-    if (draft && !n) localStorage.setItem('draft', text());
-    if (!draft && !keeping) keeping = setTimeout(keep, 400);
+    if (draft && !me.extra && !n) localStorage.setItem('draft', text());
+    if ((!draft || me.extra) && !keeping) keeping = setTimeout(keep, 400);
     strip();
-    $('title').textContent = draft ? 'Новый код' + (ctx ? ` · ${ctx}` : '') : title + (changed ? ' •' : '');
-    $('title').title = draft ? 'Черновик хранится в помощнике, пока вы его не очистите' : writable ? title : title + ', только просмотр';
+    $('title').textContent = draft ? title + (ctx ? ` · ${ctx}` : '') : title + (changed ? ' •' : '');
+    $('title').title = draft ? me.extra ? 'Черновик. Если закрыть вкладку, его можно вернуть' : 'Черновик хранится в помощнике, пока вы его не очистите' : writable ? title : title + ', только просмотр';
     $('offer').hidden = !n;
     const gain = before !== null && perf && before !== perf.score ? `, скорость: ${before} → ${perf.score}` : '';
     if (n) $('offer').replaceChildren(el('span', { text: `Правок: ${n}${gain}` }), el('span.grow'), el('button.small', { text: 'Отклонить всё', disabled: busy || saving, onclick: () => [...hunks].reverse().forEach(reject) }), el('button.small.primary', { disabled: busy || saving, onclick: () => { [...hunks].forEach(drop); refresh(); } }, icon('check', 15), 'Принять всё'));
@@ -383,7 +394,7 @@ const Code = (() => {
     const runs = Runner.busy();
     swap($('codetools'), el('button.tool.run' + (runs ? '.on' : ''), { title: runs ? 'Не ждать окончания' : 'Выполнить в базе 1С, Ctrl+Enter', 'aria-label': runs ? 'Не ждать окончания' : 'Выполнить код', disabled: !text().trim() || n > 0 || busy, onclick: e => Runner.start(e.currentTarget) }, icon(runs ? 'stop' : 'play', 17)), el('i.sep'), t('prev', `Назад: ${what}`, () => step(-1), none), t('down', `Дальше: ${what}`, () => step(1), none), el('i.sep'),
       t('shield', 'Исправить замечания', () => job('fix'), locked() || n > 0 || !notes.length || state === 'none'), t('format', 'Форматировать код', () => job('format'), locked() || n > 0 || state === 'none'), ghostButton(), t('graph', 'Схема: кто кого вызывает', () => toggle('map')), t('dots', 'Другие действия', more), el('i.sep'),
-      t('close', draft ? 'Закрыть. Черновик сохранится' : 'Закрыть код', () => close(), busy || saving));
+      t('close', draft ? me.extra ? 'Закрыть. Черновик можно будет вернуть' : 'Закрыть. Черновик сохранится' : 'Закрыть код', () => close(), busy || saving));
     const s = $('save');
     s.replaceChildren(icon(writable ? 'insert' : 'copy', 16), saving ? 'Записываю' : draft ? 'В модуль' : writable ? 'Вставить в модуль' : 'Копировать код');
     s.disabled = busy || saving || (draft ? n > 0 || !text().trim() : writable && (n > 0 || !changed));
@@ -397,7 +408,7 @@ const Code = (() => {
   }
   function close(t = me) {
     if (!t || t === me && (busy || saving)) return;
-    if (t.writable && !t.draft && now1(t) !== (t === me ? base : t.base) && now1(t).trim()) lose([{ title: t.title, base: t === me ? base : t.base, text: now1(t) }]);
+    if (t.writable && (!t.draft || t.extra) && now1(t) !== (t === me ? base : t.base) && now1(t).trim()) lose([{ draft: t.draft, title: t.title, base: t === me ? base : t.base, text: now1(t) }]);
     const i = all.indexOf(t);
     all.splice(i, 1);
     if (t === me) {
@@ -438,7 +449,7 @@ const Code = (() => {
       ['chat', 'Список методов', 'Ctrl+Alt+P', () => run('editor.action.quickOutline')], ['data', 'Запрос под курсором', 'Открыть на вкладке «Запрос»', () => Query.fromCode()], ['help', 'Справка по слову', 'Ctrl+F1', () => Syntax.word(word())],
       free && ['doc', 'Добавить описания', 'Комментарии к процедурам и функциям', () => job('describe')], free && ['bolt', 'Ускорить весь код', 'AI перепишет медленные места', () => faster(null)], ['spark', 'Дополнить код', 'Alt+\\', () => run('editor.action.inlineSuggest.trigger')],
       ['folder', 'Открыть файл', 'Код .bsl попадёт к каретке', () => call('load').then(t => { if (t !== null) add(t); }).catch(e => say(e.message, true))], ['save', 'Сохранить в файл', '', () => call('save', { text: text(), name: 'Код.bsl' }).then(n => { if (n) say('Сохранено: ' + n); }).catch(e => say(e.message, true))],
-      !draft && ['plus', 'Новый код', 'Чистый лист в соседней вкладке', () => send({ type: 'draft' })], draft && ctx && ['close', 'Сбросить контекст', ctx, () => { localStorage.removeItem('draftctx'); check(); refresh(); }],
+      ['plus', 'Новая вкладка', 'Чистый лист рядом с открытым кодом', () => sheet()], idle() && (localStorage.getItem('draft') || '').trim() && ['undo', 'Открыть черновик', 'Код, который вы писали раньше', () => send({ type: 'draft' })], draft && ctx && ['close', 'Сбросить контекст', ctx, () => { localStorage.removeItem('draftctx'); check(); refresh(); }],
       draft && free && ['trash', 'Очистить черновик', 'Вернуть можно через Ctrl+Z', () => { editor.pushUndoStop(); editor.executeEdits('ai1c', [{ range: model.getFullModelRange(), text: '' }]); editor.pushUndoStop(); }]].filter(Boolean));
   }
   const word = () => { const s = editor.getSelection(); return s.isEmpty() ? model.getWordAtPosition(editor.getPosition())?.word || '' : model.getValueInRange(s).slice(0, 80); };
@@ -467,7 +478,7 @@ const Code = (() => {
   }
   function problems() {
     $('problems').hidden = !panel || !asked && !notes.length && !perf?.list.length || mode === 'diff';
-    $('problems').classList.toggle('tall', (ptab === 'run' || ptab === 'map') && tall);
+    $('problems').classList.toggle('whole', whole && !$('problems').hidden);
     $('problems').classList.toggle('runs', ptab === 'run' || ptab === 'map');
     if ($('problems').hidden) return;
     // Пока вкладку не выбрали сами, показываем ту, где что-то есть.
@@ -477,8 +488,8 @@ const Code = (() => {
     $('problems').querySelector('.head').replaceChildren(el('div.seg', { role: 'tablist' }, t('notes', `Замечания ${notes.length || ''}`), t('speed', `Скорость ${perf?.list.length || ''}`), t('run', 'Запуск'), t('map', 'Схема')),
       ...(ptab === 'map' ? Scheme.head(refresh) : ptab === 'run' ? Runner.head() : ptab === 'notes' ? [f(1, 'error', 'Ошибки'), f(2, 'warn', 'Предупреждения'), f(3, 'info', 'Советы')] : [el('small', { text: 'Оценка по коду, без замера времени' })]), el('span.grow'),
       ptab === 'speed' && perf?.list.length > 0 && el('button.small.primary', { disabled: locked() || hunks.length > 0 || S.running, onclick: () => faster(null) }, icon('bolt', 14), 'Ускорить с AI') || '',
-      (ptab === 'run' || ptab === 'map') && el('button.tool', { title: tall ? 'Уменьшить' : 'Увеличить', 'aria-label': tall ? 'Уменьшить' : 'Увеличить', onclick: () => { tall = !tall; unlift(); refresh(); } }, icon(tall ? 'down' : 'up', 16)) || '',
-      el('button.tool', { title: 'Скрыть список', 'aria-label': 'Скрыть список', onclick: () => toggle(ptab) }, icon('down', 16)));
+      sizeBtn(whole, () => { whole = !whole; refresh(); }),
+      el('button.tool', { title: 'Свернуть панель', 'aria-label': 'Свернуть панель', onclick: () => { whole = false; toggle(ptab); } }, icon('down', 16)));
     rows();
   }
   function filter() { shown = notes.filter(n => levels.includes(LEVEL(n.level))); note = -1; }
@@ -598,14 +609,14 @@ const Code = (() => {
   function show(m) {
     m = { draft: false, hunks: [], ...m };
     const free = busy || saving;
-    let t = all.find(t => m.draft ? t.draft : !t.draft && t.title === m.title && t.writable === m.writable && (t === me ? base : t.base) === m.text && (!m.hunks.length || !touched(t)));
+    let t = all.find(t => m.extra ? false : m.draft ? t.draft && !t.extra : !t.draft && t.title === m.title && t.writable === m.writable && (t === me ? base : t.base) === m.text && (!m.hunks.length || !touched(t)));
     if (!t && (t = all.find(t => kin(t, m) && !(free && t === me)))) {
       t.model.setValue(m.text);
       Object.assign(t, { base: m.text, offers: [], view: null, seen: false });
       if (t === me) base = m.text;
     }
     if (!t) {
-      all.push(t = { n: ++tabs, title: m.title, base: m.text, writable: m.writable, draft: m.draft, model: leaf(m.text), offers: [], view: null });
+      all.push(t = { n: ++tabs, title: m.title, base: m.text, writable: m.writable, draft: m.draft, extra: Boolean(m.extra), model: leaf(m.fill || m.text), offers: [], view: null });
       // Много вкладок не нужно никому: старые без правок закрываются сами.
       const old = all.length > 12 && all.find(o => o !== t && o !== me && !o.draft && !touched(o));
       if (old) close(old);
@@ -644,7 +655,7 @@ const Code = (() => {
   // Прошлый раз помощника закрыли с незаписанными правками.
   lose(kept('desks'));
   localStorage.removeItem('desks');
-  const unlift = lift($('problems'), 'lift-code');
+  lift($('problems'), 'lift-code');
   $('counts').onclick = () => toggle('notes');
   $('speed').onclick = () => toggle('speed');
   $('reset').onclick = () => { setText(base); check(); refresh(); };
