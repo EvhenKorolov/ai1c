@@ -7,6 +7,10 @@ const THEMES = {
   dawn: ['Розовый рассвет', 'faf4ed', '4f4970', 'b0446a', '8a8399', 'a05a00', 'b4553f', '7c6499', '286983', '797593'],
   paper: ['Бумага', 'f7f6f2', '37352f', '9f2f2d', '84817a', '346538', '8a5a00', '6b4aa0', '1f5f8b', '6f6c65'],
   ice: ['Лёд', 'f6fafe', '24364b', '0b63ce', '738296', '0f7f6d', 'b3420c', '7a3fc0', '15507f', '5a6b80'],
+  sakura: ['Сакура', 'fff5f7', '4a3640', 'c2255c', '9a7f89', '2b7a5b', 'b5530a', '8a3ffc', '3b5bdb', '7a616b'],
+  mint: ['Мята', 'f2fbf6', '1f3b33', '0b7a5c', '6f8f84', '8a5a00', 'b23b6b', '6a45c2', '1565a8', '557067'],
+  lavender: ['Лаванда', 'f8f6ff', '352f4d', '6b3fd4', '857da6', '2f7d4f', 'b4490f', 'b0307e', '2a62c4', '6a6288'],
+  dunes: ['Дюны', 'fbf3e4', '47382a', 'b5521b', '8f7f69', '567118', 'a3345c', '7b4fb0', '1f6f82', '7d6b55'],
   kitchend: ['ИИшница ночью', '1d1a17', 'f3ebdd', 'ffc83d', '978c7e', 'a9cf86', 'f5a462', 'ff8f73', '9ecbea', 'b9ad9c'],
   mocha: ['Мокко', '1e1e2e', 'cdd6f4', 'cba6f7', '7f849c', 'a6e3a1', 'fab387', 'f9e2af', '89b4fa', '9399b2'],
   pine: ['Розовая сосна', '191724', 'e0def4', 'eb8fa9', '8782a5', 'f6c177', 'ebbcba', 'c4a7e7', '9ccfd8', '908caa'],
@@ -15,6 +19,17 @@ const THEMES = {
   mirage: ['Мираж', '1f2430', 'cfcdc5', 'ffae66', '808a99', 'c6ee85', 'd8b9ff', 'ffd580', '78d0f5', 'a8b0ba'],
   graphite: ['Графит', '16181d', 'e4e7ec', '6ea8fe', '828a97', '7fd1a5', 'e8b26a', 'd59bf6', 'b9cdf2', '9aa3b2'],
   neon: ['Неон', '0f1020', 'e8e9ff', 'ff6ac1', '7d80a8', '5af0b0', 'ffb454', 'b79cff', '6fd3ff', 'a0a4d0'],
+  synth: ['Синтвейв', '241b2f', 'f4eeff', 'ff7edb', '8a7fa8', 'ffb067', 'f97e72', '72f1b8', '5cf0ee', 'b6a6d8'],
+  matrix: ['Матрица', '050d07', 'b9f5c4', '3dff7a', '4f8f60', 'b6ff5c', '8effd0', 'e4ff70', '7dffa8', '5fc47a'],
+  amberd: ['Янтарный терминал', '140d04', 'ffd9a0', 'ffb000', '967548', 'ffe08a', 'ff8c42', 'ff6f3c', 'ffc766', 'c99a5a'],
+  ocean: ['Глубина', '071a2b', 'cfe6f5', '4fc3f7', '6488a3', '7fe0c3', 'ffb38a', 'c3a6ff', '8ad4ff', '8fb0c7'],
+  sunset: ['Закат', '2a1726', 'ffe3d3', 'ff8a5c', 'a3808f', 'ffd166', 'ff6b9a', 'c9a0ff', 'ffb3a7', 'cfa3a8'],
+  aurora: ['Северное сияние', '0f1b24', 'd7ecec', '64e3b0', '6f8e9b', 'b5e48c', 'f2a65a', 'c792ea', '7cc6fe', '9ab8c2'],
+  space: ['Космос', '0b0d1f', 'dfe3ff', '9d8cff', '757ba8', '8be9c9', 'ffb86b', 'ff7ac6', '7fb2ff', 'a3a9d6'],
+  velvet: ['Чёрный бархат', '000000', 'e6e6e6', '82aaff', '7d7d7d', 'c3e88d', 'f78c6c', 'c792ea', '89ddff', 'a6a6a6'],
+  festive: ['Новогодняя', '10241c', 'f4efe0', 'ff7b7b', '82998c', 'ffd479', 'ffb1a0', 'ffe08a', '9fe0b4', 'b7c9bb'],
+  espresso: ['Эспрессо', '211814', 'eadccf', 'e0a070', '96806f', 'b9c98a', 'e08f7a', 'd7b98e', '9fc3c9', 'b8a394'],
+  blueprint: ['Чертёж', '0d2b52', 'e3efff', 'ffd866', '8aa7cf', 'a8e6ff', 'ffab91', 'c5b3ff', '9fd0ff', 'a9c3e6'],
   light: ['Конфигуратор', 'ffffff', '1f201d', 'c80000', '007a00', '33342f', '33342f', '8a4b00', '0000c0', 'c80000'],
   vs: ['Visual Studio', 'ffffff', '1b1b1b', '0000ff', '008000', 'a31515', '098658', '7a3e9d', '001080', '3b3b3b'],
   github: ['GitHub', 'ffffff', '1f2328', 'cf222e', '6e7781', '0a3069', '0550ae', '8250df', '1f2328', '57606a'],
@@ -35,8 +50,8 @@ const THEMES = {
   hcd: ['Контрастная', '000000', 'ffffff', 'ffd700', '7ee787', 'ffb27a', 'ffb27a', 'ff9bff', '8fd3ff', 'ffffff', 'hc-black'],
 };
 // Темы, которые красят и окно: цвет вызова метода, слова запроса в строке, цвет кнопок.
-const FULL = { kitchen: ['8a5a00', 'b4381c', 'ffd43b'], latte: ['0b7285', '8839ef', 'a8c1ff'], dawn: ['2f7f86', 'b0446a', 'f3bfa8'], paper: ['7a4f00', '9f2f2d', 'e6d3a3'], ice: ['6a3fc0', '0b63ce', '8cc4ff'], kitchend: ['ffb08f', 'ffc83d', 'ffd43b'], mocha: ['94e2d5', 'cba6f7', 'cba6f7'], pine: ['ebbcba', 'eb8fa9', 'f6c177'], kanagawa: ['e6c384', 'b49ad8', 'e6c384'], forest: ['ddbd7f', 'e68183', 'a9c47f'], mirage: ['ffd580', 'ffae66', 'ffcc66'], graphite: ['8fdcff', '6ea8fe', '8ab8ff'], neon: ['7ff5ff', 'ff6ac1', 'ff8fd0'] };
-const LIGHT = ['kitchen', 'latte', 'dawn', 'paper', 'ice', 'light', 'vs', 'github', 'one', 'solar', 'gruv', 'hcl'];
+const FULL = { kitchen: ['8a5a00', 'b4381c', 'ffd43b'], latte: ['0b7285', '8839ef', 'a8c1ff'], dawn: ['2f7f86', 'b0446a', 'f3bfa8'], paper: ['7a4f00', '9f2f2d', 'e6d3a3'], ice: ['6a3fc0', '0b63ce', '8cc4ff'], kitchend: ['ffb08f', 'ffc83d', 'ffd43b'], mocha: ['94e2d5', 'cba6f7', 'cba6f7'], pine: ['ebbcba', 'eb8fa9', 'f6c177'], kanagawa: ['e6c384', 'b49ad8', 'e6c384'], forest: ['ddbd7f', 'e68183', 'a9c47f'], mirage: ['ffd580', 'ffae66', 'ffcc66'], graphite: ['8fdcff', '6ea8fe', '8ab8ff'], neon: ['7ff5ff', 'ff6ac1', 'ff8fd0'], sakura: ['a61e6b', 'c2255c', 'ffa8c0'], mint: ['006d77', '0b7a5c', '7fd8b4'], lavender: ['8a2f9e', '6b3fd4', 'c4b0ff'], dunes: ['8a5a00', 'b5521b', 'f2b872'], synth: ['fede5d', 'ff7edb', 'ff7edb'], matrix: ['c8ffb0', '3dff7a', '3dff7a'], amberd: ['ffe9b8', 'ffb000', 'ffb000'], ocean: ['5eead4', '4fc3f7', '4fc3f7'], sunset: ['ffd9a0', 'ff8a5c', 'ff9a6c'], aurora: ['a0f0ed', '64e3b0', '64e3b0'], space: ['c7b8ff', '9d8cff', '9d8cff'], velvet: ['ffcb6b', '82aaff', '82aaff'], festive: ['ffe9a8', 'ff7b7b', 'ffcf5a'], espresso: ['f0cfa0', 'e0a070', 'e0a070'], blueprint: ['ffe9a3', 'ffd866', 'ffd866'] };
+const LIGHT = ['kitchen', 'latte', 'dawn', 'paper', 'ice', 'sakura', 'mint', 'lavender', 'dunes', 'light', 'vs', 'github', 'one', 'solar', 'gruv', 'hcl'];
 const mix = (a, b, k) => [0, 2, 4].map(i => Math.round(parseInt(a.slice(i, i + 2), 16) * (1 - k) + parseInt(b.slice(i, i + 2), 16) * k).toString(16).padStart(2, '0')).join('');
 // Яркость и контраст по WCAG. Цвет, который плохо виден на фоне, подтягиваем к цвету текста.
 const light1 = h => [0, 2, 4].map(i => parseInt(h.slice(i, i + 2), 16) / 255).map(v => v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4).reduce((s, v, i) => s + v * [.2126, .7152, .0722][i], 0);

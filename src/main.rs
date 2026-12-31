@@ -37,6 +37,7 @@ mod popup;
 mod project;
 mod query;
 mod recall;
+mod regexp;
 mod refine;
 mod risk;
 mod rules;

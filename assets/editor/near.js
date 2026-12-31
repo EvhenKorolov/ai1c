@@ -96,12 +96,12 @@ const Near = (() => {
     const others = list.filter(o => o.id !== c?.file).slice(0, 6);
     if (others.length) items.push('Недавние', ...others.map(o => ['doc', o.name, o.file, () => put({ title: kindName(o), file: o.id })]));
     if (c && about?.found) items.push(['form', Fill.opens() ? 'Открыть форму в базе' : 'Взять значения с формы', 'Введённое увидите при наведении на реквизит', () => Fill.start()]);
-    if (told.old) items.push(['swap', 'Открыть базу заново', 'Чтобы увидеть новый состав', () => Base.again()]);
+    if (told.old) items.push(['again', 'Открыть базу заново', 'Чтобы увидеть новый состав', () => Base.again()]);
     if (c) items.push(null, ['close', 'Без контекста', '', () => put(null)], c.file && ['trash', 'Убрать из недавних', 'Сам файл останется', () => call('outer.remove', { file: c.file }).then(() => put(null), e => Code.say(e.message, true))]);
     openMenu($('near'), items.filter(i => i !== undefined && i !== '' && i !== false));
   }
   $('near').onclick = menu;
-  setInterval(fresh, 3000);
+  setInterval(() => { if (!document.hidden) fresh(); }, 3000);
   addEventListener('focus', () => { fresh(); live(); });
   Base.heard(() => { const on = Base.on(); if (on && !base) live(); base = on; });
   return {

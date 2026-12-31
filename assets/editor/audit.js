@@ -44,7 +44,7 @@ const Audit = (() => {
       return list.replaceChildren();
     }
     head.replaceChildren(...[failed && el('p.bad', { text: failed }), failed && /папку с выгрузкой/.test(failed) && el('button', { onclick: () => send({ type: 'settings' }) }, icon('folder', 16), 'Открыть настройки'),
-      found && el('div.seg', { role: 'radiogroup', 'aria-label': 'Вид замечаний' }, ...found.kinds.map(k => el('button', { role: 'radio', 'aria-checked': String(k.id === kind), onclick: () => { kind = k.id; draw(); } }, KINDS[k.id][0], el('small', { text: k.total.toLocaleString('ru') })))),
+      found && el('div.seg', { role: 'radiogroup', 'aria-label': 'Вид замечаний' }, ...found.kinds.map(k => el('button', { role: 'radio', 'aria-checked': String(k.id === kind), onclick: () => { kind = k.id; draw(); } }, icon({ risk: 'shield', error: 'error', slow: 'clock', unused: 'trash' }[k.id], 14), KINDS[k.id][0], el('small', { text: k.total.toLocaleString('ru') })))),
       found && el('small', { text: `${KINDS[kind][1]}. Модулей: ${found.modules.toLocaleString('ru')}${found.failed ? `, не разобрано файлов: ${found.failed}` : ''}` })].filter(Boolean));
     if (!found) return list.replaceChildren(failed ? '' : el('div.blank', {}, icon('shield', 30), el('p', { text: 'Проверка всех модулей выгрузки: ошибки, опасные и медленные места, методы, которые никто не вызывает. Модель для этого не нужна, файлы не меняются' })));
     const k = found.kinds.find(k => k.id === kind), out = [];

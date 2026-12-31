@@ -220,6 +220,7 @@ pub fn run(dock: Arc<Dock>, rx: Receiver<Cmd>, on_key: impl Fn(Key), on_error: i
             hotkey(ID_ESC, HOT_KEY_MODIFIERS(0), VK_ESCAPE, shown);
             esc_on = shown;
         }
-        std::thread::sleep(Duration::from_millis(15));
+        // Сочетание клавиш будит поток сразу, а без подсказки на экране проверять остальное можно реже.
+        unsafe { MsgWaitForMultipleObjectsEx(None, if shown { 15 } else if active { 40 } else { 120 }, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
     }
 }

@@ -32,7 +32,7 @@ const Fill = (() => {
     if (step && whose !== id()) step = '';
     b.hidden = !step;
     if (!step) return;
-    const lack = Shapes.lack(), btn = (text, f, main) => el('button.small' + (main ? '.primary' : ''), { text, onclick: f, disabled: busy });
+    const lack = Shapes.lack(), btn = (i, text, f, main) => el('button.small' + (main ? '.primary' : ''), { onclick: f, disabled: busy }, icon(i, 14), text);
     const what = {
       opening: opening(),
       fill: lack.length ? `Заполните на форме в 1С: ${list(lack)}. После последнего поля нажмите Tab и вернитесь сюда` : `${got || 'Значения взяты'}. Можно изменить их на форме и вернуться сюда`,
@@ -41,7 +41,7 @@ const Fill = (() => {
     }[step];
     b.className = step === 'fail' ? 'bad' : '';
     b.replaceChildren(icon(step === 'opening' ? 'clock' : step === 'fail' ? 'warn' : 'form', 16), el('span', { text: what }),
-      ...step === 'opening' ? [el('button.small', { text: 'Показать 1С', onclick: () => call('form.bring').catch(() => {}) }), el('button.small', { text: 'Отменить', onclick: drop })] : [step === 'fill' ? btn('Показать форму', start) : own() && btn('Открыть форму', start, true), (step === 'fill' || !own()) && btn('Взять значения', () => read(true), true)].filter(Boolean),
+      ...step === 'opening' ? [el('button.small', { onclick: () => call('form.bring').catch(() => {}) }, icon('window', 14), 'Показать 1С'), el('button.small', { onclick: drop }, icon('close', 14), 'Отменить')] : [step === 'fill' ? btn('eye', 'Показать форму', start) : own() && btn('form', 'Открыть форму', start, true), (step === 'fill' || !own()) && btn('get', 'Взять значения', () => read(true), true)].filter(Boolean),
       el('button.tool', { title: 'Скрыть', 'aria-label': 'Скрыть', onclick: () => { if (step === 'opening') drop(); step = ''; draw(); } }, icon('close', 14)));
   }
   const fail = e => { step = 'fail'; why = 'Форма не открылась. ' + e.message.split('\n').slice(0, 2).join(' '); draw(); };

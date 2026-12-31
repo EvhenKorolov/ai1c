@@ -18,6 +18,8 @@ use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Модель и проверка кода уступают процессор окнам: 1С и другие программы не подтормаживают.
+pub const BELOW_NORMAL: u32 = 0x4000;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Role {
@@ -230,7 +232,7 @@ impl Engine {
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| e.to_string())?)
             .stderr(log)
-            .creation_flags(CREATE_NO_WINDOW);
+            .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL);
         if gpu { cmd.args(["-ngl", "99"]) } else { cmd.args(["-dev", "none"]) };
         let child = cmd.spawn().map_err(|e| format!("Движок не запустился: {e}"))?;
         if let Some(j) = &self.job {

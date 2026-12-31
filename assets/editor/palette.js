@@ -2,7 +2,7 @@
 'use strict';
 const Palette = (() => {
   let box, input, list, rows = [], at = 0, count = 0, timer, back, wanted = null;
-  const right = f => () => { if (S.view === 'chat') send({ type: 'view', v: 'split' }); f(); };
+  const right = f => () => { setHome(false); if (S.view === 'chat') send({ type: 'view', v: 'split' }); f(); };
   const actions = () => [
     ...S.actions.map(([n, about], i) => [ACT[i], n, about, () => act(i), S.running]),
     ['plus', 'Новый код', 'Чистый лист в редакторе', () => send({ type: 'draft' })],
@@ -11,9 +11,10 @@ const Palette = (() => {
     ['clock', 'Прошлые разговоры', 'Найти и продолжить', Past.show],
     ['search', 'Найти в коде конфигурации', 'Текст во всех модулях выгрузки', right(() => showTab('find'))],
     ['search', 'Найти метод по смыслу', 'Опишите словами, что делает код', () => Finder.near('')],
+    ...Craft.list().map(([i, n, about, go]) => [i, n, about, right(() => setTimeout(go, 60))]),
     ['shield', 'Проверить всю выгрузку', 'Ошибки, опасные и медленные места, забытые методы', right(Audit.run)],
-    ...TABS.map(([id, n]) => ['code', `Вкладка «${n}»`, '', right(() => showTab(id))]),
-    ...[['chat', 'Показать чат'], ['split', 'Показать чат и код'], ['code', 'Показать код']].map(([v, n]) => ['split', n, '', () => send({ type: 'view', v }), S.view === v]),
+    ...TABS.map(([id, n, i]) => [i, `Вкладка «${n}»`, '', right(() => showTab(id))]),
+    ...[['home', 'Главная'], ['chat', 'Показать чат'], ['split', 'Показать чат и код'], ['code', 'Показать код']].map(([v, n]) => [v, n, '', () => turn(v), page() === v]),
     ['form', 'Создать обработку', 'По описанию', () => { send({ type: 'intent', v: 'processing' }); $('input').focus(); }, S.running],
     ['chart', 'Создать отчёт', 'По описанию', () => { send({ type: 'intent', v: 'report' }); $('input').focus(); }, S.running],
     ['folder', 'Разобрать готовую .epf или .erf', '', () => send({ type: 'samples' }), S.running],
@@ -122,7 +123,7 @@ const Palette = (() => {
 // Знакомство: несколько подсказок рядом с тем, о чём они говорят.
 const Tour = (() => {
   const STEPS = [
-    ['views', 'Чат, код или всё вместе', 'Слева разговор с моделью, справа редактор, запросы, метаданные и справка. Ширину меняет граница между ними.'],
+    ['views', 'Чат, код или всё вместе', 'Домик открывает главную с карточками. Рядом чат, код или всё вместе: слева разговор с моделью, справа редактор, запросы, метаданные и справка. Ширину меняет граница между ними.'],
     ['host', 'Код из конфигуратора', 'Откройте модуль в конфигураторе и нажмите «Получить код». Готовые правки вернутся в модуль одной кнопкой.'],
     ['input', 'Спросите обычными словами', 'Enter отправляет вопрос, «/» открывает список команд. Стрелка вверх возвращает прошлый, под каждым вопросом есть «Изменить» и «Спросить ещё раз».'],
     ['intent', 'Что сделать с просьбой', 'Помощник сам решает, ответить или поправить код. Здесь можно выбрать точно: ответ, правка, обработка или отчёт.'],
@@ -147,8 +148,8 @@ const Tour = (() => {
   }
   function draw() {
     const [, name, text] = steps[n], last = n === steps.length - 1;
-    const next = el('button.primary', { text: last ? 'Готово' : 'Дальше', onclick: () => { if (last) return end(); n++; draw(); } });
-    box.querySelector('.card1').replaceChildren(el('b', { text: name }), el('p', { text }), el('div.row', {}, el('small.grow', { text: `${n + 1} из ${steps.length}` }), !last && el('button', { text: 'Пропустить', onclick: end }), next));
+    const next = el('button.primary', { onclick: () => { if (last) return end(); n++; draw(); } }, icon(last ? 'check' : 'right', 15), last ? 'Готово' : 'Дальше');
+    box.querySelector('.card1').replaceChildren(el('b', { text: name }), el('p', { text }), el('div.row', {}, el('small.grow', { text: `${n + 1} из ${steps.length}` }), !last && el('button', { onclick: end }, icon('skip', 15), 'Пропустить'), next));
     place();
     next.focus();
   }
@@ -169,5 +170,5 @@ const Tour = (() => {
     draw();
   }
   // Сам показывается один раз, когда панель уже видна и ничем не занята.
-  return { show, offer() { if (asked || !S.tour || S.compact || S.view === 'code' || S.running || M.length || document.body.classList.contains('wait')) return; asked = true; setTimeout(() => { if (!S.compact && !M.length) show(); else asked = false; }, 900); } };
+  return { show, offer() { if (asked || !S.tour || S.compact || page() === 'code' || S.running || M.length || document.body.classList.contains('wait')) return; asked = true; setTimeout(() => { if (!S.compact && !M.length) show(); else asked = false; }, 900); } };
 })();

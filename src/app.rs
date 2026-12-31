@@ -622,6 +622,7 @@ impl App {
         look::set_accent(cfg.accent);
         let (backend, place) = (cfg.backend, crate::server::place(&cfg));
         let dock = Arc::new(Dock::default());
+        dock.seen.store(true, SeqCst);
         dock.width.store(if cfg.view == View::Chat { cfg.panel_width } else { cfg.wide_width }, SeqCst);
         *dock.names.lock().unwrap() = (cfg.host_screen.clone(), cfg.panel_screen.clone());
         dock.set_mode(cfg.dock);
@@ -1425,7 +1426,7 @@ impl App {
                     ui.label(look::glyph(icon::UPDATE, 14.0, p.muted));
                     ui.label(format!("Готова версия {version}")).on_hover_text("Поставится сама, когда вы закроете панель");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if look::primary(ui, "", "Обновить", idle).clicked() {
+                        if look::primary(ui, icon::UPDATE, "Обновить", idle).clicked() {
                             let ctx = ui.ctx().clone();
                             self.install_update(&ctx);
                         }
@@ -1454,7 +1455,7 @@ impl App {
                     self.sh.grab(Kind::Auto, Ev::Edit);
                 }
                 for a in &ACTIONS {
-                    if look::pill(ui, "", a.name, idle).on_hover_text(a.about).clicked() {
+                    if look::pill(ui, a.icon, a.name, idle).on_hover_text(a.about).clicked() {
                         self.sh.grab(Kind::Auto, move |r| Ev::Ask(r, a));
                     }
                 }
@@ -1775,7 +1776,7 @@ impl App {
                                     if look::pill(ui, icon::CHECK, "Принять", free).clicked() {
                                         act = Some(Act::Set(i, Verdict::Yes));
                                     }
-                                    if look::pill(ui, "", "Отклонить", free).clicked() {
+                                    if look::pill(ui, icon::CLOSE, "Отклонить", free).clicked() {
                                         act = Some(Act::Set(i, Verdict::No));
                                     }
                                 }
@@ -1786,7 +1787,7 @@ impl App {
                                     ui.label(RichText::new("Принято").size(12.5).color(p.ok));
                                 }
                                 Verdict::No => {
-                                    if look::pill(ui, "", "Вернуть", free).clicked() {
+                                    if look::pill(ui, icon::UNDO, "Вернуть", free).clicked() {
                                         act = Some(Act::Set(i, Verdict::Wait));
                                     }
                                     ui.label(small("Отклонено", &p));
@@ -2031,6 +2032,9 @@ impl eframe::App for App {
         }
         if changed && self.running.is_none() && !self.applying {
             self.keep_chat();
+        }
+        if let Some(p) = &mut self.page {
+            p.show(self.sh.dock.seen.load(SeqCst));
         }
         self.push(ctx, changed);
     }

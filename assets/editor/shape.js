@@ -121,7 +121,7 @@ const Shapes = (() => {
     if (!shown) return [el('p', { text: 'Здесь видно, что вернула функция: строки таблицы, поля структуры, ключи соответствия. Нажмите «▤ Показать данные» над строкой вызова.' })];
     const { key, name } = shown, k = kept.get(key), bad = failed.get(key), live = every.some(w => w.key === key);
     const out = [];
-    if (run?.key === key || wish === key) out.push(el('div.running', {}, el('i.pulse', {}), el('span', { text: Base.on() ? `База выполняет ${name}` : Base.opening() || 'Подключите базу, чтобы выполнить функцию' }), Base.on() && el('button.small', { onclick: () => { wish = ''; call('con.stop'); } }, 'Не ждать')));
+    if (run?.key === key || wish === key) out.push(el('div.running', {}, el('i.pulse', {}), el('span', { text: Base.on() ? `База выполняет ${name}` : Base.opening() || 'Подключите базу, чтобы выполнить функцию' }), Base.on() && el('button.small', { onclick: () => { wish = ''; call('con.stop'); } }, icon('stop', 14), 'Не ждать')));
     else if (bad) out.push(el('div.fail', {}, icon('error', 16), el('pre', { text: bad })));
     if (k) out.push(el('p.fact', { text: `${name}, ${k.at.toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' })}. ${k.have.length ? `С формы: ${k.have.join(', ')}. ` : ''}${k.lack.length ? `Не заполнены: ${k.lack.join(', ')}. ` : ''}Изменения в базе отменены.` }), valueView(k.data, true));
     else if (!out.length) out.push(el('p', { text: live ? `Чтобы увидеть, что возвращает ${name}, её нужно выполнить в базе. Изменения отменятся.` : `Функция ${name} изменилась, прежние данные к ней не относятся.` }));

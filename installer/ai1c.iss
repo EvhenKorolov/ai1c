@@ -39,6 +39,8 @@ OutputBaseFilename=ai1c-setup-{#Ver}
 Compression=lzma2/max
 SolidCompression=yes
 CloseApplications=force
+; Windows помнит старые значки. По этой просьбе проводник перечитает их сразу после установки.
+ChangesAssociations=yes
 
 [Languages]
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
@@ -59,6 +61,8 @@ Type: files; Name: "{autostartup}\AI-помощник 1С.lnk"; Tasks: startup
 
 [Files]
 Source: "..\dist\ai1c.exe"; DestDir: "{app}"; Flags: ignoreversion
+; Имя файла меняем вместе с рисунком: ярлык с новым именем значка не покажет старый из кэша.
+Source: "..\assets\icon.ico"; DestDir: "{app}"; DestName: "ai1c-pan.ico"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "..\dist\engine\*"; DestDir: "{app}\engine"; Flags: ignoreversion recursesubdirs
@@ -82,9 +86,9 @@ Source: "{src}\models\Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"; DestDir: "{app}
 Source: "https://huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF/resolve/b17cb02dd882d5b6ab62fc777ad2995f19668350/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"; DestDir: "{app}\models"; DestName: "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"; Hash: "fadc3e5f8d42bf7e894a785b05082e47daee4df26680389817e2093056f088ad"; ExternalSize: 18556689568; Flags: external download ignoreversion; Check: Need('Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf', '18556689568') and not Local('Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf')
 
 [Icons]
-Name: "{autoprograms}\{#Title}"; Filename: "{app}\ai1c.exe"
-Name: "{autodesktop}\{#Title}"; Filename: "{app}\ai1c.exe"; Tasks: desktopicon
-Name: "{autostartup}\{#Title}"; Filename: "{app}\ai1c.exe"; Tasks: startup
+Name: "{autoprograms}\{#Title}"; Filename: "{app}\ai1c.exe"; IconFilename: "{app}\ai1c-pan.ico"
+Name: "{autodesktop}\{#Title}"; Filename: "{app}\ai1c.exe"; IconFilename: "{app}\ai1c-pan.ico"; Tasks: desktopicon
+Name: "{autostartup}\{#Title}"; Filename: "{app}\ai1c.exe"; IconFilename: "{app}\ai1c-pan.ico"; Tasks: startup
 
 [Registry]
 ; Обновление из программы не возвращает автозапуск, если человек выключил его в настройках.

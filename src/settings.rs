@@ -136,7 +136,7 @@ fn edits_tab(ui: &mut Ui, c: &mut Config) {
             ui.add_enabled(c.mark, egui::TextEdit::multiline(&mut c.mark_template).code_editor().desired_rows(4).desired_width(f32::INFINITY).margin(Margin::symmetric(10, 8)).background_color(p.bg));
             ui.horizontal_wrapped(|ui| {
                 for (v, what) in [("{date}", "дата"), ("{datetime}", "дата и время"), ("{oldCode}", "прежний код в комментарии"), ("{newCode}", "новый код")] {
-                    if look::pill(ui, "", v, c.mark).on_hover_text(format!("{what}, добавить в конец шаблона")).clicked() {
+                    if look::pill(ui, icon::ADD, v, c.mark).on_hover_text(format!("{what}, добавить в конец шаблона")).clicked() {
                         c.mark_template.push_str(&format!("\n{v}"));
                     }
                 }
@@ -198,7 +198,7 @@ fn server_fields(ui: &mut Ui, c: &mut Config, slot: &mut Option<Link>, rt: &toki
     look::setting(ui, "Адрес сервера", "Протокол чата OpenAI, обычно заканчивается на /v1", |ui| look::field(ui, &mut l.url, "http://localhost:11434/v1"));
     look::setting(ui, "Готовые адреса", "Если сервер стоит на этом компьютере", |ui| {
         for (name, url) in server::PRESETS {
-            if look::pill(ui, "", name, idle).clicked() {
+            if look::pill(ui, icon::DEVICE, name, idle).clicked() {
                 l.url = url.into();
             }
         }
@@ -302,7 +302,7 @@ fn commands_tab(ui: &mut Ui, c: &mut Config) {
                 ui.add(egui::TextEdit::multiline(&mut m.text).desired_rows(4).desired_width(f32::INFINITY).margin(Margin::symmetric(10, 8)).background_color(p.bg).hint_text(RichText::new("Напиши тесты к методу из {code}. Особое внимание: {query}").color(p.muted)));
                 ui.horizontal_wrapped(|ui| {
                     for (v, what) in [("{code}", "приложить код из редактора или конфигуратора"), ("{query}", "слова, которые вы напишете после команды"), ("{diagnostics}", "замечания проверки открытого кода")] {
-                        if look::pill(ui, "", v, true).on_hover_text(what).clicked() {
+                        if look::pill(ui, icon::ADD, v, true).on_hover_text(what).clicked() {
                             m.text.push_str(&format!("{}{v}", if m.text.is_empty() || m.text.ends_with([' ', '\n']) { "" } else { " " }));
                         }
                     }
@@ -889,6 +889,14 @@ fn view_tab(ui: &mut Ui, c: &mut Config, dock: &win::Dock) {
                 }
             }
         });
+        let weak = crate::hw::weak();
+        let hint = match c.lite {
+            config::Lite::Auto if weak.is_empty() => "Сейчас выключен: компьютер справляется. Без анимаций и теней, с редкими проверками кода".to_owned(),
+            config::Lite::Auto => format!("Сейчас включён: {weak}"),
+            config::Lite::On => "Без анимаций, теней и карты кода, проверки и подсказки ждут дольше".into(),
+            config::Lite::Off => "Все анимации и проверки сразу, даже на слабом компьютере".into(),
+        };
+        look::setting(ui, "Облегчённый режим", &hint, |ui| look::segmented(ui, &mut c.lite, &[(config::Lite::Auto, "Сам"), (config::Lite::On, "Включён"), (config::Lite::Off, "Выключен")]));
         for (name, hint, v) in [("Буквы в чате", "Вопросы, ответы и поле ввода", &mut c.chat_font), ("Буквы в коде", "Редактор кода и запросов", &mut c.code_font)] {
             look::setting(ui, name, hint, |ui| {
                 if look::icon_button(ui, icon::ADD, "Крупнее", *v < config::FONTS.1).clicked() {

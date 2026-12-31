@@ -61,7 +61,7 @@ const Writing = (() => {
   }
 
   // ---------- карта кода ----------
-  const map = () => localStorage.getItem('minimap') !== 'no';
+  const map = () => (localStorage.getItem('minimap') || (S.lite ? 'no' : 'yes')) !== 'no';
   const MAP = { side: 'right', size: 'proportional', renderCharacters: false, maxColumn: 90, showSlider: 'always', showRegionSectionHeaders: true, showMarkSectionHeaders: false, sectionHeaderFontSize: 9, sectionHeaderLetterSpacing: 0, scale: 1 };
   let wide = null;
   // В узком окне карта отняла бы место у кода.
@@ -150,7 +150,7 @@ const Writing = (() => {
     const name = field('Подпись закладки', x.name, 60, 'Подпись, например «Проверить цены»'), about = field('Описание закладки', x.about, 300, 'Короткое описание, если нужно');
     const head = el('b', { title: 'Потяните, чтобы переместить' }, icon('bookmark', 15), el('span', { text: `Закладка, строка ${line}` }), el('span.grow'), el('i.grip', { 'aria-hidden': 'true' }));
     const box = el('form.markcard', { role: 'dialog', 'aria-label': 'Закладка', onsubmit: e => { e.preventDefault(); shut(false, true); } }, head, name, about,
-      el('div.row', {}, el('button.small.primary', { type: 'submit' }, 'Сохранить'), el('button.small', { type: 'button', onclick: () => shut(true, true) }, 'Без изменений'), el('span.grow'),
+      el('div.row', {}, el('button.small.primary', { type: 'submit' }, icon('check', 14), 'Сохранить'), el('button.small', { type: 'button', onclick: () => shut(true, true) }, icon('close', 14), 'Без изменений'), el('span.grow'),
         el('button.tool', { type: 'button', title: 'Убрать закладку', 'aria-label': 'Убрать закладку', onclick: () => { const l = m.getDecorationRange(card.id)?.startLineNumber; shut(true, true); if (l) drop(l); } }, icon('trash', 16))));
     box.addEventListener('keydown', e => { e.stopPropagation(); if (e.key === 'Escape') { e.preventDefault(); shut(true, true); } });
     document.body.append(box);
@@ -204,7 +204,7 @@ const Writing = (() => {
     map, list, rows, shut, toggle, step, restore: () => restore(editor.getModel()),
     // Только методы: области остаются открытыми, иначе от модуля видна одна строка.
     folded() { editor.focus(); editor.getAction('editor.fold').run({ levels: 1, direction: 'down', selectionLines: methodsOf(editor.getModel()).map(x => x.from - 1) }); },
-    keep: () => store(editor.getModel()),
+    keep: () => store(editor.getModel()), fit: () => { wide = null; fit(); },
     show(m, name) { show(m, name); rule(); },
     flip() { localStorage.setItem('minimap', map() ? 'no' : 'yes'); wide = null; fit(); },
     folding(m) {

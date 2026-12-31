@@ -145,6 +145,20 @@ impl Shared {
                     reply(r.map(|a| json!(crate::sense::chosen(&a, list.len()))));
                 });
             }
+            // Регулярное выражение по описанию.
+            "regex" => {
+                let cfg = self.cfg.lock().unwrap().clone();
+                let q = crate::regexp::query(&text("text"), &text("pattern"), &text("sample"), arg["com"] == true, &text("fault"), cfg.backend != crate::config::Backend::Claude);
+                self.rt.spawn(async move {
+                    let client = if cfg.backend == crate::config::Backend::Claude { Some(crate::ai::client()) } else { None };
+                    let client = match client.transpose() {
+                        Ok(c) => c,
+                        Err(e) => return reply(Err(e)),
+                    };
+                    let asker = Asker { sh: me, cfg, client, id: u64::MAX, status: Default::default(), code: Default::default(), near: None };
+                    reply(asker.ask(q).await.and_then(|a| crate::regexp::parse(&a)));
+                });
+            }
             "bases" => drop(self.rt.spawn_blocking(move || reply(Ok(crate::start::list())))),
             "con.open" => {
                 let base = text("name");

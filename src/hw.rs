@@ -221,7 +221,8 @@ fn card() -> (String, f64) {
 
 /// Скорость памяти: от неё зависит, как быстро отвечает модель на процессоре и встроенном видеоядре.
 fn bandwidth(cores: usize) -> f64 {
-    const N: usize = 8 << 20;
+    // Больше кэша процессора, но немного: на слабом компьютере замер не должен занять всю память.
+    const N: usize = 4 << 20;
     let threads = cores.clamp(1, 8);
     let data: Vec<Vec<u64>> = (0..threads).map(|i| vec![i as u64 + 1; N]).collect();
     let mut best = 0f64;
@@ -235,6 +236,27 @@ fn bandwidth(cores: usize) -> f64 {
         best = best.max((threads * N * 8) as f64 / GB / t.elapsed().as_secs_f64());
     }
     best
+}
+
+/// Почему этому компьютеру нужен облегчённый режим. Пусто: он справится и так.
+pub fn weak() -> &'static str {
+    use std::sync::OnceLock;
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+    // К компьютеру могут подключиться и отключиться, пока программа работает.
+    if unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0 {
+        return "вы работаете через удалённый рабочий стол";
+    }
+    static WHY: OnceLock<&str> = OnceLock::new();
+    WHY.get_or_init(|| why(physical_cores(), memory().0, !card().0.is_empty()))
+}
+
+fn why(cores: usize, ram: f64, gpu: bool) -> &'static str {
+    match () {
+        _ if ram < 8.5 => "мало оперативной памяти",
+        _ if cores <= 2 => "в процессоре мало ядер",
+        _ if !gpu => "нет видеокарты, окно рисует процессор",
+        _ => "",
+    }
 }
 
 pub fn disk_free(dir: &std::path::Path) -> f64 {
@@ -345,6 +367,15 @@ pub fn settle(c: &mut crate::config::Config) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn weak_computers_get_the_light_mode() {
+        assert_eq!(super::why(8, 16.0, true), "");
+        assert_eq!(super::why(4, 15.9, true), "");
+        assert!(super::why(8, 8.0, true).contains("памяти"));
+        assert!(super::why(2, 16.0, true).contains("ядер"));
+        assert!(super::why(8, 16.0, false).contains("видеокарты"));
+    }
+
     use super::*;
     fn pc(ram: f64, vram: f64, speed: f64) -> (&'static str, &'static str) {
         let (c, f) = Machine { ram, vram, speed, ..Default::default() }.best();

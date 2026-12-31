@@ -1,10 +1,12 @@
 """Рисует значок программы: assets/icon.png и assets/icon.ico. Нужен Pillow."""
-import math
 from pathlib import Path
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 # Точки края белка на поле 64x64, между ними плавная кривая. Те же точки в assets/editor/icons.js.
 EDGE = [(12, 14), (24, 8), (35, 11), (46, 7), (56, 15), (54, 26), (58, 38), (53, 52), (40, 53), (29, 57), (18, 52), (8, 45), (11, 33), (6, 24)]
+# Сковородка: центр, радиус края и дна, конец ручки, её толщина. Белок внутри: сдвиг и масштаб.
+PAN, RIM, BASE, GRIP, GRIPW, EGG = (28, 28), 24.5, 21, (55, 55), 9, (8.2, 8.2, .62)
+SIDE = 1024
 
 
 def curve(p, steps=24):
@@ -26,30 +28,62 @@ def path(p):
     return s + "z"
 
 
-def draw(size, small):
-    k = 1024 / 64
-    im = Image.new("RGBA", (1024, 1024))
+def draw(size):
+    """Чем мельче значок, тем меньше в нём деталей: до 24 точек только сковородка, белок и желток."""
+    k, small, middle = SIDE / 64, size < 32, size < 64
+    im = Image.new("RGBA", (SIDE, SIDE))
+    # Плитка с плавным переходом, как на баннере.
+    a, b = (255, 224, 115), (255, 190, 38)
+    ramp = Image.linear_gradient("L").resize((SIDE, SIDE))
+    ramp = Image.blend(ramp, ramp.rotate(90), .5)
+    tile = Image.composite(Image.new("RGB", (SIDE, SIDE), b), Image.new("RGB", (SIDE, SIDE), a), ramp)
+    mask = Image.new("L", (SIDE, SIDE))
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, SIDE - 1, SIDE - 1], 15 * k, fill=255)
+    im.paste(tile, (0, 0), mask)
+
+    def disc(d, x, y, r, c):
+        d.ellipse([(x - r) * k, (y - r) * k, (x + r) * k, (y + r) * k], fill=c)
+
+    def grip(d, c, w=GRIPW, shift=0):
+        (x, y), (u, v) = PAN, GRIP
+        d.line([x * k, (y + shift) * k, u * k, (v + shift) * k], fill=c, width=round(w * k))
+        disc(d, u, v + shift, w / 2, c)
+
+    if not small:
+        shade = Image.new("L", (SIDE, SIDE))
+        d = ImageDraw.Draw(shade)
+        disc(d, PAN[0] + 1, PAN[1] + 3, RIM, 120)
+        grip(d, 120, shift=3)
+        shade = ImageChops.multiply(shade.filter(ImageFilter.GaussianBlur(1.3 * k)), mask)
+        im.paste(Image.new("RGB", (SIDE, SIDE), "#8a5f00"), (0, 0), shade)
     d = ImageDraw.Draw(im)
-    box = lambda x, y, w, h, r, c: d.rounded_rectangle([x * k, y * k, (x + w) * k - 1, (y + h) * k - 1], r * k, fill=c)
-    dot = lambda x, y, r, c: d.ellipse([(x - r) * k, (y - r) * k, (x + r) * k, (y + r) * k], fill=c)
-    box(0, 0, 64, 64, 15, "#FFD43B")
-    d.polygon([(x * k, (y + 1.8) * k) for x, y in curve(EDGE)], fill="#D9A900")
-    d.polygon([(x * k, y * k) for x, y in curve(EDGE)], fill="#FFFDF6")
+    grip(d, "#34312c", GRIPW + 2 * small)
+    disc(d, *PAN, RIM, "#34312c")
+    if not small:
+        disc(d, *PAN, BASE, "#211f1c")
+        disc(d, *GRIP, 1.7, "#ffcf45")
+    x0, y0, z = EGG
     if small:
-        dot(41, 39, 13, "#FF9A1F")
-        box(15, 17, 20, 7, 2, "#2B2300")
-        box(15, 31, 8, 7, 2, "#2B2300")
-    else:
-        dot(41, 39, 11, "#FF9A1F")
-        dot(37.5, 35, 2.6, "#FFD9A0")
-        for x, y, w, h in ((15, 17, 20, 5), (15, 27, 11, 5), (15, 37, 9, 5), (41, 13, 4, 13)):
-            box(x, y, w, h, 1.6, "#2B2300")
+        x0, y0, z = 4.6, 4.6, .73
+    at = lambda x, y: ((x0 + x * z) * k, (y0 + y * z) * k)
+    if not middle:
+        d.polygon([at(x, y + 2) for x, y in curve(EDGE)], fill="#d9b25a")
+    d.polygon([at(x, y) for x, y in curve(EDGE)], fill="#fffdf6")
+    yolk = lambda x, y, r, c: disc(d, x0 + x * z, y0 + y * z, r * z, c)
+    if small:
+        yolk(35, 35, 15, "#ff961a")
+        return im.resize((size, size), Image.LANCZOS)
+    yolk(40, 39, 13, "#ff961a")
+    yolk(35.8, 34.4, 3.2, "#ffd9a0")
+    bars = ((14, 17, 21, 7), (14, 30, 10, 7)) if middle else ((15, 16, 20, 5.4), (15, 26, 10, 5.4), (15, 36, 8, 5.4), (42, 11, 4.4, 12))
+    for x, y, w, h in bars:
+        d.rounded_rectangle([*at(x, y), *at(x + w, y + h)], 1.7 * z * k, fill="#2b2300")
     return im.resize((size, size), Image.LANCZOS)
 
 
 if __name__ == "__main__":
     to = Path(__file__).parent.parent / "assets"
-    draw(256, False).save(to / "icon.png")
-    all = [draw(s, s < 32) for s in (16, 20, 24, 32, 40, 48, 64, 128, 256)]
+    draw(256).save(to / "icon.png")
+    all = [draw(s) for s in (16, 20, 24, 32, 40, 48, 64, 128, 256)]
     all[-1].save(to / "icon.ico", sizes=[(i.width, i.width) for i in all], append_images=all[:-1])
     print(path(EDGE))

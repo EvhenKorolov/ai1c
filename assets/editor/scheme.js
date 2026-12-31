@@ -298,8 +298,8 @@ const Scheme = (() => {
   // Кнопки над схемой кода.
   function head(redraw) {
     const set = (k, v) => { opt[k] = v; localStorage.setItem('scheme', JSON.stringify(opt)); redraw(); }, near = opt.near ?? last.nodes?.length > 25;
-    const chip = (on, t, title, f) => el('button.small', { 'aria-pressed': String(Boolean(on)), title, onclick: f }, t);
-    return [chip(near, 'Вокруг метода', 'Только метод с кареткой: кто его вызывает и что вызывает он', () => set('near', !near)), chip(opt.module, 'Другие модули', 'Вызовы общих модулей', () => set('module', !opt.module)), chip(opt.table, 'Данные', 'Таблицы из запросов, менеджеры и движения', () => set('table', !opt.table))];
+    const chip = (i, on, t, title, f) => el('button.small', { 'aria-pressed': String(Boolean(on)), title, onclick: f }, icon(i, 14), t);
+    return [chip('code', near, 'Вокруг метода', 'Только метод с кареткой: кто его вызывает и что вызывает он', () => set('near', !near)), chip('folder', opt.module, 'Другие модули', 'Вызовы общих модулей', () => set('module', !opt.module)), chip('data', opt.table, 'Данные', 'Таблицы из запросов, менеджеры и движения', () => set('table', !opt.table))];
   }
 
   // ---------- запрос ----------

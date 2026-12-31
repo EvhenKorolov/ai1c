@@ -132,12 +132,13 @@ impl Proc {
             .arg("-c")
             .arg(&conf)
             .current_dir(&dir)
-            // Без этого Java берёт около 800 МБ.
-            .env("_JAVA_OPTIONS", "-Xmx384m -XX:+UseSerialGC -XX:TieredStopAtLevel=1")
+            // Без этого Java берёт около 800 МБ. Меньше 640 МБ нельзя: при запуске серверу нужно до 400 МБ сразу, и в тесной
+            // памяти он половину времени чистит её, а не работает. Лишнее после запуска Java отдаёт обратно.
+            .env("_JAVA_OPTIONS", "-Xmx640m -XX:+UseSerialGC -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=30 -XX:TieredStopAtLevel=1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(log)
-            .creation_flags(CREATE_NO_WINDOW)
+            .creation_flags(CREATE_NO_WINDOW | crate::engine::BELOW_NORMAL)
             .spawn()
             .map_err(|e| e.to_string())?;
         let job = Job::new();

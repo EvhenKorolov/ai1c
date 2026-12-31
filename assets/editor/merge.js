@@ -52,7 +52,7 @@ const Merge = (() => {
       found && !going && el('div.seg', { role: 'radiogroup', 'aria-label': 'Что показать' }, ...LEVELS.map(([id, t]) => el('button', { role: 'radio', 'aria-checked': String(id === level), onclick: () => { level = id; draw(); } }, t, el('small', { text: nf(found.count[id]) })))),
       found && !going && el('small', { text: LEVELS.find(l => l[0] === level)[2] })].filter(Boolean));
     if (going) return;
-    if (!found) return list.replaceChildren(failed ? '' : el('div.blank', {}, icon('swap', 30), el('p', { text: 'Добавьте выгрузку расширения в файлы. Помощник сверит её с конфигурацией: какие перехваты больше не сработают, где типовой код изменился, какие расширения мешают друг другу. Затем покажет общий код и запишет его в новую папку' })));
+    if (!found) return list.replaceChildren(failed ? '' : el('div.blank', {}, icon('puzzle', 30), el('p', { text: 'Добавьте выгрузку расширения в файлы. Помощник сверит её с конфигурацией: какие перехваты больше не сработают, где типовой код изменился, какие расширения мешают друг другу. Затем покажет общий код и запишет его в новую папку' })));
     const out = [], rows = found.list.filter(r => String(r[0]) === level);
     let last = null, box;
     for (const [lv, ext, title, rel, line, kind, target, text] of rows) {
@@ -60,7 +60,7 @@ const Merge = (() => {
       if (rel !== last) {
         last = rel;
         out.push(box = el('details', { open: out.length < 12 }, el('summary', { title: rel }, el('b', { text: code ? title : target.split('.').slice(0, 2).join('.') }), el('span.grow'),
-          code && el('button.small', { title: 'Каким станет модуль конфигурации вместе с кодом расширений', onclick: e => { e.preventDefault(); open(rel, 0, 'plain'); } }, icon('swap', 13), 'Общий код'))));
+          code && el('button.small', { title: 'Каким станет модуль конфигурации вместе с кодом расширений', onclick: e => { e.preventDefault(); open(rel, 0, 'plain'); } }, icon('puzzle', 13), 'Общий код'))));
       }
       box.append(el('button.note', { role: 'listitem', disabled: !code, onclick: () => open(rel, line, '', path) }, el('i.dot', { 'data-level': String(lv) }), el('span', {}, el('b', { text: `${kind}: ${target}` }), el('br'), text), el('small', { text: found.exts.length > 1 ? ext : code ? `строка ${line + 1}` : '' })));
       if (code && kind === 'Изменение и контроль' && lv !== 0) box.append(el('button.small.fixup', { onclick: () => open(rel, 0, 'ext', path) }, icon('wand', 13), 'Показать обновлённый модуль расширения'));

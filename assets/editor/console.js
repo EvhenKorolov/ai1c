@@ -15,7 +15,7 @@ const Base = (() => {
     // Пока ждём, меняем только надпись: перерисовка мешала бы работать дальше.
     if (now.state + now.working !== was) tell(); else if (now.state === 'wait') document.querySelectorAll('.basewait > span').forEach(s => { s.textContent = waits(); });
     if (now.state === 'on' && then) { const f = then; then = null; f(); }
-    if (now.state !== 'none') timer = setTimeout(poll, now.state === 'wait' ? 700 : 2500);
+    if (now.state !== 'none') timer = setTimeout(poll, now.state === 'wait' ? 700 : document.hidden ? 10000 : S.lite ? 5000 : 2500);
   }
   async function open(name, after) {
     keep = asking = false;
@@ -34,7 +34,7 @@ const Base = (() => {
     await call('con.close').catch(() => {});
   }
   const waits = () => `Открываю «${short(now.base)}», ${now.seconds || 0} с. ` + ((now.seconds || 0) < 40 ? 'Войдите в базу в окне 1С. Помощником можно пользоваться и дальше' : 'Если 1С показала ошибку, закройте её окно и нажмите «Отменить»');
-  const waiting = () => now.state === 'wait' && el('div.running.basewait', {}, el('i.pulse', {}), el('span', { text: waits() }), el('button.small', { onclick: drop }, 'Отменить'));
+  const waiting = () => now.state === 'wait' && el('div.running.basewait', {}, el('i.pulse', {}), el('span', { text: waits() }), el('button.small', { onclick: drop }, icon('stop', 14), 'Отменить'));
   const choose = (btn, after) => pickBase(btn, 'Подключить базу. Входите в неё сами, пароль помощник не видит', name => open(name, after));
   const short = n => String(n || '').split('\\').filter(Boolean).at(-1) || '';
   function chip() {
@@ -42,7 +42,7 @@ const Base = (() => {
     const b = el('button.chip.base', { title: on ? `${now.working ? '1С ещё выполняет прошлый код. Прервать его можно в окне 1С\n' : ''}${now.about.config} ${now.about.release}\nПользователь: ${now.about.user || 'без имени'}\nПлатформа ${now.about.platform}\n${now.about.base}` : wait ? 'Нажмите, чтобы отменить. В первый раз это занимает до минуты. Войдите в базу, когда откроется окно 1С. Если 1С спросит про внешнюю обработку помощника, разрешите её' : 'Код и запросы выполняются в открытой базе 1С' }, icon('plug', 14), el('span', { text: on ? short(now.base) + (now.working ? ': занята' : '') : wait ? `Открываю ${short(now.base)}` : 'Подключить базу' }));
     b.dataset.state = on && now.working ? 'busy' : now.state;
     if (wait) b.append(icon('close', 13));
-    b.onclick = () => wait ? drop() : now.state === 'none' ? choose(b) : openMenu(b, [`${now.about.config}, ${now.about.user || 'без имени'}`, ['swap', 'Другая база', 'Эта отключится', () => setTimeout(() => choose(b), 150)], ['close', 'Отключить', 'Сама 1С останется открытой', drop]]);
+    b.onclick = () => wait ? drop() : now.state === 'none' ? choose(b) : openMenu(b, [`${now.about.config}, ${now.about.user || 'без имени'}`, ['arrows', 'Другая база', 'Эта отключится', () => setTimeout(() => choose(b), 150)], ['close', 'Отключить', 'Сама 1С останется открытой', drop]]);
     return b;
   }
   // Откат включён всегда, пока его не выключили для этой базы.
@@ -50,7 +50,7 @@ const Base = (() => {
     return el('button.chip.guard' + (keep ? '.off' : ''), { 'aria-pressed': String(!keep), title: keep ? 'Всё, что код запишет, останется в базе. Нажмите, чтобы снова откатывать' : 'После запуска изменения в базе отменяются. Файлы, письма и фоновые задания откатить нельзя', onclick: () => { if (keep) keep = false; else asking = true; tell(); } }, icon(keep ? 'unlock' : 'lock', 14), el('span', { text: keep ? 'Изменения сохраняются' : 'Изменения откатываются' }));
   }
   const question = () => asking && el('div.warnbox', {}, icon('warn', 17), el('span', { text: `Код сможет менять данные базы «${short(now.base) || 'не выбрана'}» насовсем. Для рабочей базы сначала сделайте копию.` }), el('button.small', { onclick: () => { asking = false; tell(); } }, 'Оставить откат'), el('button.small.danger', { onclick: () => { asking = false; keep = true; tell(); } }, 'Сохранять изменения'));
-  const lim = f => el('button.chip', { title: 'Сколько строк результата показывать', onclick: e => openMenu(e.currentTarget, ['Строк в результате', ...[100, 1000, 5000, 20000].map(n => ['table', n.toLocaleString('ru'), '', () => { limit = n; localStorage.setItem('limit', n); f(); }, n === limit])]) }, `До ${limit.toLocaleString('ru')} строк`);
+  const lim = f => el('button.chip', { title: 'Сколько строк результата показывать', onclick: e => openMenu(e.currentTarget, ['Строк в результате', ...[100, 1000, 5000, 20000].map(n => ['table', n.toLocaleString('ru'), '', () => { limit = n; localStorage.setItem('limit', n); f(); }, n === limit])]) }, icon('list', 14), `До ${limit.toLocaleString('ru')} строк`);
   const history = kind => JSON.parse(localStorage.getItem('runs-' + kind) || '[]');
   function remember(kind, text) {
     const list = [{ text, when: Date.now() }, ...history(kind).filter(r => r.text !== text)].slice(0, 40);
@@ -99,7 +99,7 @@ function grid(t, name = 'Результат') {
       number.some(Boolean) && l.length > 1 ? el('tfoot', {}, el('tr', {}, el('td.n', { text: 'Σ' }), ...t.columns.map((_, i) => el('td.num', { text: number[i] ? Math.round(l.reduce((s, [r, lv]) => s + (lv > 0 ? 0 : key(r[i]) || 0), 0) * 1e6) / 1e6 : '' })))) : '');
     table.querySelectorAll('tfoot .num').forEach(c => { if (c.textContent) c.textContent = Number(c.textContent).toLocaleString('ru', { maximumFractionDigits: 6 }); });
     const all = t.total ?? t.rows.length;
-    foot.replaceChildren(el('span', { text: `${rowsOf(find ? l.length : all)}${all > t.rows.length ? `, показаны первые ${t.rows.length.toLocaleString('ru')}` : ''}` }), l.length > shown && el('button.small', { onclick: () => { shown += 1000; draw(); } }, 'Показать ещё') || '');
+    foot.replaceChildren(el('span', { text: `${rowsOf(find ? l.length : all)}${all > t.rows.length ? `, показаны первые ${t.rows.length.toLocaleString('ru')}` : ''}` }), l.length > shown && el('button.small', { onclick: () => { shown += 1000; draw(); } }, icon('down', 14), 'Показать ещё') || '');
   }
   // Текст, похожий на формулу, Excel не должен выполнить.
   const safe = v => typeof v === 'string' && /^[=+\-@\t\r]/.test(v) ? "'" + v : typeof v === 'number' ? String(v).replace('.', ',') : plain(v);

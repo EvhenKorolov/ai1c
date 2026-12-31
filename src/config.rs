@@ -54,6 +54,16 @@ pub enum Accent {
     Coral,
 }
 
+/// Облегчённый режим для слабых компьютеров.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Lite {
+    /// Решает помощник по памяти, процессору и видеокарте.
+    Auto,
+    On,
+    Off,
+}
+
 /// Своя команда для поля ввода: /имя.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -125,6 +135,7 @@ pub struct Config {
     pub chat_font: u8,
     pub code_font: u8,
     pub accent: Accent,
+    pub lite: Lite,
     /// Знакомство с панелью уже показано.
     pub toured: bool,
     /// Сервер модели: адрес, модель и сколько токенов она помещает. Ключ лежит отдельно.
@@ -174,6 +185,7 @@ impl Default for Config {
             chat_font: 14,
             code_font: 14,
             accent: Accent::Yellow,
+            lite: Lite::Auto,
             toured: false,
             server_url: String::new(),
             server_model: String::new(),
@@ -204,6 +216,14 @@ impl Config {
         self.chat_font = self.chat_font.clamp(FONTS.0, FONTS.1);
         self.code_font = self.code_font.clamp(FONTS.0, FONTS.1);
         self.server_ctx = self.server_ctx.clamp(4096, 1_000_000);
+    }
+
+    /// Нужен ли облегчённый режим сейчас.
+    pub fn lite(&self) -> bool {
+        match self.lite {
+            Lite::Auto => !crate::hw::weak().is_empty(),
+            l => l == Lite::On,
+        }
     }
 
     /// Модель, которая отвечает в чате.

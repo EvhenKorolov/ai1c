@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use wry::raw_window_handle::HasWindowHandle;
-use wry::{Rect, WebContext, WebView, WebViewBuilder, dpi, http};
+use wry::{MemoryUsageLevel, Rect, WebContext, WebView, WebViewBuilder, WebViewExtWindows, dpi, http};
 
 const ORIGIN: &str = "http://ai1c.localhost/";
 
@@ -145,6 +145,8 @@ pub fn file(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/slash.js" => f!("text/javascript; charset=utf-8", "editor/slash.js"),
         "/near.js" => f!("text/javascript; charset=utf-8", "editor/near.js"),
         "/shape.js" => f!("text/javascript; charset=utf-8", "editor/shape.js"),
+        "/craft.js" => f!("text/javascript; charset=utf-8", "editor/craft.js"),
+        "/regex.js" => f!("text/javascript; charset=utf-8", "editor/regex.js"),
         "/fill.js" => f!("text/javascript; charset=utf-8", "editor/fill.js"),
         "/palette.js" => f!("text/javascript; charset=utf-8", "editor/palette.js"),
         "/style.css" => f!("text/css; charset=utf-8", "editor/style.css"),
@@ -176,6 +178,7 @@ pub struct Page {
     pub handle: Handle,
     rx: Receiver<Value>,
     bounds: Option<[i32; 4]>,
+    seen: bool,
     // Порядок важен: сначала закрывается вид, потом его данные.
     view: WebView,
     _context: WebContext,
@@ -205,7 +208,7 @@ impl Page {
             .build_as_child(parent)
             .map_err(|e| e.to_string())?;
         let (tx, rx) = channel();
-        Ok(Self { ready: false, born: std::time::Instant::now(), handle: Handle { tx, wake }, rx, bounds: None, view, _context: context })
+        Ok(Self { ready: false, born: std::time::Instant::now(), handle: Handle { tx, wake }, rx, bounds: None, seen: true, view, _context: context })
     }
 
     /// Передать странице накопленные сообщения.
@@ -223,6 +226,14 @@ impl Page {
     pub fn place(&mut self, b: [i32; 4]) {
         if self.bounds != Some(b) && self.view.set_bounds(rect(b)).is_ok() {
             self.bounds = Some(b);
+        }
+    }
+
+    /// Свёрнутую или спрятанную панель браузер не рисует и отдаёт часть её памяти.
+    pub fn show(&mut self, on: bool) {
+        if self.seen != on && self.view.set_visible(on).is_ok() {
+            self.seen = on;
+            let _ = self.view.set_memory_usage_level(if on { MemoryUsageLevel::Normal } else { MemoryUsageLevel::Low });
         }
     }
 
@@ -254,7 +265,7 @@ mod tests {
     #[test]
     fn page_sends_known_types() {
         let known = include_str!("window.rs").to_lowercase();
-        for js in ["/chat.js", "/code.js", "/bsl.js", "/query.js", "/console.js", "/scheme.js", "/tools.js", "/past.js", "/audit.js", "/merge.js", "/journal.js", "/themes.js", "/palette.js", "/find.js", "/slash.js", "/writing.js", "/near.js", "/shape.js", "/fill.js"] {
+        for js in ["/chat.js", "/code.js", "/bsl.js", "/query.js", "/console.js", "/scheme.js", "/tools.js", "/past.js", "/audit.js", "/merge.js", "/journal.js", "/themes.js", "/palette.js", "/find.js", "/slash.js", "/writing.js", "/near.js", "/shape.js", "/fill.js", "/craft.js", "/regex.js"] {
             let text = String::from_utf8_lossy(file(js).unwrap().1).into_owned();
             for m in regex::Regex::new(r"send\(\{ type: '([a-z]+)'").unwrap().captures_iter(&text) {
                 assert!(regex::Regex::new(&format!(r"(?m)^    {}(,| \{{)", &m[1])).unwrap().is_match(&known), "{js}: {}", &m[1]);

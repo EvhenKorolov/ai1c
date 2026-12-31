@@ -10,6 +10,7 @@ use std::time::Duration;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PWSTR};
 
@@ -391,6 +392,8 @@ pub struct Dock {
     /// Конфигуратор, выбранный в списке панели.
     pub wanted: AtomicIsize,
     pub stop: AtomicBool,
+    /// Панель на экране: не свёрнута и не спрятана.
+    pub seen: AtomicBool,
     /// Конфигуратор, чьи размеры изменены нами, и его исходное положение.
     saved: std::sync::Mutex<Option<(Win, WINDOWPLACEMENT)>>,
     /// Окна сейчас стоят на разных экранах.
@@ -615,14 +618,28 @@ impl Dock {
         let mut on_taskbar = None;
         let mut stand = Stand::default();
         let mut tick = 0u32;
+        let mut busy = std::time::Instant::now();
         while !self.stop.load(SeqCst) {
-            std::thread::sleep(Duration::from_millis(15));
-            tick = tick.wrapping_add(1);
+            // Окна двигают мышью или сразу после переключения. В остальное время смотрим реже и не будим процессор.
+            let held = [VK_LBUTTON, VK_RBUTTON].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0);
+            if held || foreground() != last_fg {
+                busy = std::time::Instant::now();
+            }
+            let rounds = if busy.elapsed() < Duration::from_secs(2) { 1 } else { 4 };
+            std::thread::sleep(Duration::from_millis(15 * rounds));
+            // Счёт ведёт время, поэтому после долгого сна он догоняет.
+            let past = tick;
+            tick = if rounds == 1 { tick.wrapping_add(1) } else { (tick / 4).wrapping_add(1).wrapping_mul(4) };
+            let every = |n: u32| past / n != tick / n;
             let panel = self.panel();
             if !panel.alive() {
                 continue;
             }
             let fg = foreground();
+            let seen = unsafe { IsWindowVisible(panel.h()).as_bool() && !IsIconic(panel.h()).as_bool() };
+            if self.seen.swap(seen, SeqCst) != seen {
+                changed(self.host());
+            }
             let mut host = self.host();
             // Прикрепляемся к тому конфигуратору, с которым работает человек.
             let wanted = Win(self.wanted.swap(0, SeqCst)).some().filter(|w| w.alive() && is_configurator(*w));
@@ -630,7 +647,7 @@ impl Dock {
                 wanted
             } else if fg != last_fg && is_configurator(fg) {
                 Some(fg)
-            } else if host.is_none() && tick % 20 == 1 {
+            } else if host.is_none() && every(20) {
                 find_configurators().first().copied()
             } else {
                 None

@@ -59,12 +59,12 @@ const Finder = (() => {
   }
   function set(m) { if (m === mode) return; mode = m; count++; going = thinking = false; failed = ''; tune(); $('ffind').value.trim() ? run() : draw(); $('ffind').focus(); }
   function tune() { $('ffind').placeholder = mode === 'near' ? 'Что делает код: «сумма прописью», «отправка письма клиенту»' : 'Текст в коде всей конфигурации'; }
-  const modes = () => el('div.seg', { role: 'radiogroup', 'aria-label': 'Как искать' }, ...[['text', 'По тексту'], ['near', 'По смыслу']].map(([m, t]) => el('button', { role: 'radio', 'aria-checked': String(mode === m), text: t, onclick: () => set(m) })));
+  const modes = () => el('div.seg', { role: 'radiogroup', 'aria-label': 'Как искать' }, ...[['text', 'По тексту', 'search'], ['near', 'По смыслу', 'bulb']].map(([m, t, i]) => el('button', { role: 'radio', 'aria-checked': String(mode === m), onclick: () => set(m) }, icon(i, 14), t)));
   const setup = () => el('button', { onclick: () => send({ type: 'settings' }) }, icon('folder', 16), 'Открыть настройки');
   function drawNear(nf, list) {
     $('fhead').replaceChildren(...[el('div.kinds', {}, modes(), near && !going && el('button.chip', { title: 'Если модули менялись, а выгрузка целиком не обновлялась', onclick: () => run(true) }, icon('again', 14), 'Перечитать модули')),
       failed && el('p.bad', { text: failed }), failed && /папку с выгрузкой/.test(failed) && setup(),
-      going ? el('div.kinds', {}, el('small', { id: 'fnow', role: 'status', text: 'Ищу подходящие методы' }), el('button.small', { text: 'Остановить', onclick: () => call('sense.stop') }))
+      going ? el('div.kinds', {}, el('small', { id: 'fnow', role: 'status', text: 'Ищу подходящие методы' }), el('button.small', { onclick: () => call('sense.stop') }, icon('stop', 14), 'Остановить'))
         : near && el('div.kinds', {}, el('small', { role: 'status', text: near.list.length ? `Похожих методов: ${nf(near.list.length)}, просмотрено ${nf(near.methods)}` : 'Ничего похожего. Попробуйте другие слова' }),
           near.list.length > 2 && el('button.small', { disabled: thinking || S.running, title: S.local ? 'Модель на этом компьютере выберет из найденного самое подходящее' : 'Имена методов и их описания уйдут выбранной модели', onclick: choose }, icon('spark', 14), thinking ? 'Модель выбирает' : 'Отобрать с AI'))].filter(Boolean));
     if (going) return;
@@ -78,7 +78,7 @@ const Finder = (() => {
     const nf = n => n.toLocaleString('ru'), list = $('flist');
     if (mode === 'near') return drawNear(nf, list);
     $('fhead').replaceChildren(...[
-      el('div.kinds', {}, modes(), ...KINDS.map(([k, name, about]) => el('button.chip' + (how.has(k) ? '.on' : ''), { title: about, 'aria-pressed': String(how.has(k)), text: name, onclick: () => { how.has(k) ? how.delete(k) : how.add(k); found && $('ffind').value.trim() ? run() : draw(); } }))),
+      el('div.kinds', {}, modes(), ...KINDS.map(([k, name, about]) => el('button.chip' + (how.has(k) ? '.on' : ''), { title: about, 'aria-pressed': String(how.has(k)), onclick: () => { how.has(k) ? how.delete(k) : how.add(k); found && $('ffind').value.trim() ? run() : draw(); } }, icon({ word: 'rename', code: 'code', case: 'format', regex: 'regex' }[k], 14), name))),
       failed && el('p.bad', { text: failed }), failed && /папку с выгрузкой/.test(failed) && el('button', { onclick: () => send({ type: 'settings' }) }, icon('folder', 16), 'Открыть настройки'),
       going ? el('small', { role: 'status', text: 'Ищу в модулях' }) : found && el('small', { role: 'status', text: found.total ? `Строк: ${nf(found.total)}, модулей: ${nf(found.modules)}${found.partial ? '. За минуту просмотрены не все модули' : ''}` : found.partial ? 'За минуту ничего не нашлось, просмотрены не все модули' : 'Ничего не найдено' }),
     ].filter(Boolean));
@@ -98,7 +98,7 @@ const Finder = (() => {
   return {
     shown() { if (!built) { build(); draw(); } $('ffind').focus(); },
     // Открыть вкладку и сразу искать. kinds: включённые условия.
-    go(text, kinds = '') { if (S.view === 'chat') send({ type: 'view', v: 'split' }); showTab('find'); mode = 'text'; tune(); how = new Set(kinds.split(' ').filter(Boolean)); $('ffind').value = text; $('fonly').value = ''; run(); },
-    near(text) { if (S.view === 'chat') send({ type: 'view', v: 'split' }); showTab('find'); mode = 'near'; near = null; tune(); draw(); $('ffind').value = text || ''; $('fonly').value = ''; if (text) run(); },
+    go(text, kinds = '') { setHome(false); if (S.view === 'chat') send({ type: 'view', v: 'split' }); showTab('find'); mode = 'text'; tune(); how = new Set(kinds.split(' ').filter(Boolean)); $('ffind').value = text; $('fonly').value = ''; run(); },
+    near(text) { setHome(false); if (S.view === 'chat') send({ type: 'view', v: 'split' }); showTab('find'); mode = 'near'; near = null; tune(); draw(); $('ffind').value = text || ''; $('fonly').value = ''; if (text) run(); },
   };
 })();

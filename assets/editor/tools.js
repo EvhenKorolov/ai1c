@@ -17,8 +17,8 @@ const Meta = (() => {
   }
   async function find() {
     const n = ++count;
-    $('mkind').replaceChildren(el('span', { text: kind || 'Все виды' }), icon('down', 13));
-    $('msub').replaceChildren(el('span', { text: sub || 'Все подсистемы' }), icon('down', 13));
+    $('mkind').replaceChildren(icon('filter', 13), el('span', { text: kind || 'Все виды' }), icon('down', 13));
+    $('msub').replaceChildren(icon('group', 13), el('span', { text: sub || 'Все подсистемы' }), icon('down', 13));
     try {
       const v = await call('objects', { text: $('mfind').value, kind, name: sub });
       if (n !== count) return;

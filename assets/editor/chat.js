@@ -2,7 +2,8 @@
 'use strict';
 let S = { view: 'chat', intent: { v: 'auto' }, attached: [], actions: [], models: [], hosts: [] }, M = [], useCode = true, started = 0;
 const nf = new Intl.NumberFormat('ru');
-const calm = matchMedia('(prefers-reduced-motion: reduce)');
+// Без движения: так настроена Windows или включён облегчённый режим.
+const still = matchMedia('(prefers-reduced-motion: reduce)'), calm = { get matches() { return still.matches || Boolean(S.lite); } };
 
 // ---------- меню ----------
 const menu = $('menu');
@@ -34,8 +35,8 @@ menu.addEventListener('keydown', e => {
 
 // ---------- заголовок ----------
 const tool = (name, label, f, on) => el('button.tool' + (on ? '.on' : ''), { title: label, 'aria-label': label, onclick: f, ...(on === undefined ? {} : { 'aria-pressed': String(on) }) }, icon(name));
-const VIEWS = [['chat', 'Только чат'], ['split', 'Чат и код'], ['code', 'Только код']];
-$('views').append(...VIEWS.map(([v, t]) => el('button', { role: 'radio', title: t, 'aria-label': t, onclick: () => send({ type: 'view', v }) }, icon(v))));
+const VIEWS = [['home', 'Главная'], ['chat', 'Только чат'], ['split', 'Чат и код'], ['code', 'Только код']];
+$('views').append(...VIEWS.map(([v, t]) => el('button', { role: 'radio', title: t, 'aria-label': t, onclick: () => turn(v) }, icon(v))));
 const SERVER = {
   ready: ['BSL готов', 'Сервер проверки кода работает'], busy: ['BSL проверяет', 'Идёт проверка кода'], starting: ['BSL запускается', 'Первый запуск занимает несколько секунд'],
   off: ['BSL спит', 'Сервер запустится при первой проверке. Нажмите, чтобы запустить сейчас'], disabled: ['Проверка выключена', 'Включается в настройках, раздел «Модель»'], none: ['Нет BSL LS', 'Рядом с программой нет папки bsl-language-server'],
@@ -44,18 +45,40 @@ $('bsl').onclick = () => S.bsl === 'disabled' ? send({ type: 'settings' }) : sen
 $('top').addEventListener('mousedown', e => { if (e.button === 0 && !e.target.closest('button')) send({ type: 'drag' }); });
 $('top').addEventListener('dblclick', e => { if (!e.target.closest('button') && !S.screens) send({ type: 'full', on: !S.full }); });
 
+// Главная с карточками отдельно от чата: переписка под ней остаётся как была.
+// null: ещё не решили. Помощник открывается с неё, если разговора нет, а код рядом не показан.
+let home = null;
+const page = () => home ? 'home' : S.view;
+function setHome(on) {
+  if (home === on) return;
+  home = on;
+  if (on) Past.hide();
+  drawTop();
+  drawPage();
+  grow();
+  stick = true;
+  if (on) { $('bottom').hidden = true; scroller.scrollTop = 0; } else toBottom();
+}
+function turn(v) { setHome(v === 'home'); if (v !== 'home' && v !== S.view) send({ type: 'view', v }); }
+// Перейти к разговору, не закрывая открытый код.
+function toChat() { if (home && S.view === 'code') send({ type: 'view', v: 'split' }); setHome(false); }
+function drawPage() {
+  $('hero').hidden = !home;
+  $('hello').hidden = home || M.length > 0;
+  $('list').hidden = Boolean(home);
+}
 let own = null; // сообщение самой страницы, живёт до кнопки «Скрыть»
 function drawTop() {
-  document.body.className = [S.view, S.dark ? 'dark' : '', S.compact ? 'compact' : '', S.loose ? 'free' : '', S.running ? 'running' : ''].join(' ');
+  document.body.className = [home ? 'chat home' : S.view, S.dark ? 'dark' : '', S.compact ? 'compact' : '', S.loose ? 'free' : '', S.running ? 'running' : '', S.lite ? 'lite' : ''].join(' ');
   $('bsl').dataset.state = S.bsl;
   $('bsl').querySelector('span').textContent = SERVER[S.bsl][0];
   $('bsl').title = SERVER[S.bsl][1];
-  $('views').dataset.at = S.view;
-  [...$('views').querySelectorAll('button')].forEach((b, i) => b.setAttribute('aria-checked', String(VIEWS[i][0] === S.view)));
+  $('views').dataset.at = page();
+  [...$('views').querySelectorAll('button')].forEach((b, i) => b.setAttribute('aria-checked', String(VIEWS[i][0] === page())));
   if (document.body.dataset.accent !== S.accent) { document.body.dataset.accent = S.accent; Code.theme(S.dark); }
   document.body.style.setProperty('--chatf', S.fonts[0] + 'px');
   // С историей прежний разговор не пропадает, без неё это очистка.
-  const clear = S.history ? tool('plus', 'Новый чат. Этот останется в истории', Past.fresh) : tool('trash', 'Очистить чат', () => send({ type: 'clear' }));
+  const clear = S.history ? tool('plus', 'Новый чат. Этот останется в истории', Past.fresh) : tool('trash', 'Очистить чат', Past.fresh);
   clear.disabled = S.running || !M.length;
   swap($('tools'),
     S.screens && tool('swap', 'Поменять экраны конфигуратора и помощника местами', () => send({ type: 'swap' })) || '',
@@ -72,11 +95,11 @@ function drawTop() {
   if (!n.hidden) swap(n, icon('warn', 17), el('span', { text: own || S.notice }), tool('close', 'Скрыть', () => { if (own) { own = null; drawTop(); } else send({ type: 'hide' }); }));
   const u = $('update');
   u.hidden = !S.update;
-  if (S.update) swap(u, icon('get', 17), el('span', { text: `Готова версия ${S.update}` }), el('button.primary', { text: 'Обновить', title: 'Панель перезапустится. Без нажатия версия поставится, когда вы закроете помощника', disabled: S.running, onclick: () => send({ type: 'update' }) }));
+  if (S.update) swap(u, icon('get', 17), el('span', { text: `Готова версия ${S.update}` }), el('button.primary', { title: 'Панель перезапустится. Без нажатия версия поставится, когда вы закроете помощника', disabled: S.running, onclick: () => send({ type: 'update' }) }, icon('get', 15), 'Обновить'));
   const f = $('offer1');
   f.hidden = !S.offer && !S.load;
-  if (S.load) swap(f, icon('get', 17), el('span', { text: `Модель ${S.load.name}: ${S.load.text}` }), el('button', { text: 'Подробнее', onclick: () => send({ type: 'settings' }) }));
-  else if (S.offer) swap(f, icon(S.offer.id === 'auto' ? 'play' : 'spark', 17), el('span', { text: S.offer.text }), el('button', { text: 'Не нужно', title: 'Включить можно потом в настройках', onclick: () => send({ type: 'offer', id: S.offer.id, yes: false }) }), el('button.primary', { text: S.offer.yes, onclick: () => send({ type: 'offer', id: S.offer.id, yes: true }) }));
+  if (S.load) swap(f, icon('get', 17), el('span', { text: `Модель ${S.load.name}: ${S.load.text}` }), el('button', { onclick: () => send({ type: 'settings' }) }, icon('info', 15), 'Подробнее'));
+  else if (S.offer) swap(f, icon(S.offer.id === 'auto' ? 'play' : 'spark', 17), el('span', { text: S.offer.text }), el('button', { title: 'Включить можно потом в настройках', onclick: () => send({ type: 'offer', id: S.offer.id, yes: false }) }, icon('close', 15), 'Не нужно'), el('button.primary', { onclick: () => send({ type: 'offer', id: S.offer.id, yes: true }) }, icon('check', 15), S.offer.yes));
   swap($('rail'), el('button.big', { title: 'Развернуть помощника', 'aria-label': 'Развернуть помощника', onclick: () => send({ type: 'compact', on: false }) }, logo(34)),
     ...S.actions.map(([name, about], i) => tool(ACT[i], `${name}: ${about}`, () => { send({ type: 'compact', on: false }); act(i); })),
     el('span.grow'), el('i.dot', { 'data-state': S.bsl, title: SERVER[S.bsl][0] }), tool('expand', 'Развернуть', () => send({ type: 'compact', on: false })));
@@ -86,7 +109,7 @@ function drawTop() {
 const ACT = ['bulb', 'search', 'wand', 'doc', 'data'];
 const EXAMPLES = ['Добавь описание процедур и функций', 'Исправь все ошибки и предупреждения', 'Напиши функцию, которая возвращает остаток товара на складе'];
 const TYPED = ['Процедура ОбработкаПроведения(Отказ, Режим)', '\tДвижения.Продажи.Записывать = Истина;', '\tДля Каждого Строка Из Товары Цикл', '\t\tДвижение = Движения.Продажи.Добавить();', '\t\tДвижение.Сумма = Строка.Цена * Строка.Количество;', '\tКонецЦикла;', 'КонецПроцедуры'];
-function fill(t) { $('input').value = t; grow(); $('input').focus(); }
+function fill(t) { toChat(); $('input').value = t; grow(); $('input').focus(); }
 function hero() {
   const card = (tint, i, t, about, f) => el('button.card', { 'data-tint': tint, onclick: f }, el('span.badge', {}, icon(i, 22)), el('b', { text: t }), el('small', { text: about }));
   $('hero').append(
@@ -96,20 +119,28 @@ function hero() {
     el('p', { text: 'AI-помощник: пишет, проверяет и правит код рядом с конфигуратором' }),
     el('button.primary.launch', { id: 'launch', hidden: true, onclick: () => start1c($('launch')) }, icon('play', 17), 'Запустить конфигуратор 1С'),
     el('div.cards', {},
-      card('blue', 'search', 'Анализ кода', 'Ошибки, блокировки, запросы в цикле', () => act(1)),
+      card('blue', 'search', 'Анализ кода', 'Ошибки, блокировки, запросы в цикле', () => { toChat(); act(1); }),
       card('amber', 'code', 'Генерация кода', 'Процедуры и запросы по описанию', () => { send({ type: 'intent', v: 'auto' }); fill('Напиши '); }),
-      card('blue', 'plus', 'Новый код', 'Редактор с подсказками, дополнением AI и оценкой скорости', () => send({ type: 'draft' })),
-      card('green', 'data', 'Запросы', '1С, MS SQL, MySQL, PostgreSQL: разбор, ускорение, перевод', () => { showTab('query'); send({ type: 'view', v: 'split' }); }),
+      card('blue', 'plus', 'Новый код', 'Редактор с подсказками, дополнением AI и оценкой скорости', () => { setHome(false); send({ type: 'draft' }); }),
+      card('green', 'data', 'Запросы', '1С, MS SQL, MySQL, PostgreSQL: разбор, ускорение, перевод', () => { showTab('query'); turn('split'); }),
       card('green', 'shield', 'Проверка BSL LS', 'Весь модуль со списком замечаний', () => take('module')),
-      card('coral', 'form', 'Обработки и отчёты', 'Форма, реквизиты, СКД и модули', () => send({ type: 'intent', v: 'processing' }))),
-    el('div.recent', { id: 'recent', hidden: true }),
-    el('div.examples', {}, ...EXAMPLES.map(t => el('button', { text: t, onclick: () => fill(t) })), el('button', { text: 'Разобрать готовую .epf или .erf', onclick: () => send({ type: 'samples' }) })));
+      card('coral', 'form', 'Обработки и отчёты', 'Форма, реквизиты, СКД и модули', () => { toChat(); send({ type: 'intent', v: 'processing' }); $('input').focus(); })),
+    el('button.enter', { onclick: () => { toChat(); $('input').focus(); } }, icon('chat', 16), 'Перейти в чат'));
+  // Пустой чат: только подсказки, без карточек.
+  $('hello').append(
+    el('p', { text: 'Спросите о коде или опишите, что нужно написать' }),
+    el('div.examples', {}, ...EXAMPLES.map(t => el('button', { onclick: () => fill(t) }, icon(['doc', 'wand', 'code'][EXAMPLES.indexOf(t)], 14), t)), el('button', { onclick: () => send({ type: 'samples' }) }, icon('folder', 14), 'Разобрать готовую .epf или .erf')),
+    el('div.recent', { id: 'recent', hidden: true }));
   const box = $('hero').querySelector('.typed'), full = TYPED.join('\n');
-  if (calm.matches) return box.append(...hl(full));
-  let n = 0;
+  // Код печатается два раза и остаётся на месте: страница в покое не тратит процессор.
+  let n = 0, left = 2;
   setInterval(() => {
-    if (document.hidden || $('hero').hidden || S.view === 'code' || S.compact) return;
-    n = n > full.length + 60 ? 0 : n + 1;
+    if (document.hidden || S.compact) return;
+    if (!home) { left = 2; return; }
+    if (!left) return;
+    if (calm.matches) { if (n !== -1) box.replaceChildren(...hl(full)); n = -1; return; }
+    if (n > full.length + 60) { n = 0; if (!--left) return box.replaceChildren(...hl(full)); }
+    n++;
     if (n <= full.length) box.replaceChildren(...hl(full.slice(0, n)), el('i.type'));
   }, 45);
 }
@@ -227,7 +258,7 @@ function rephrase(i) {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!S.running) go.click(); }
   };
   art.classList.add('editing');
-  art.replaceChildren(el('div.bubble', {}, t, el('div.row', {}, el('small.grow', { text: M.slice(i + 1).some(x => x.kind === 'user') ? 'Разговор продолжится отсюда' : '' }), el('button.small', { text: 'Отмена', onclick: back }), go)));
+  art.replaceChildren(el('div.bubble', {}, t, el('div.row', {}, el('small.grow', { text: M.slice(i + 1).some(x => x.kind === 'user') ? 'Разговор продолжится отсюда' : '' }), el('button.small', { onclick: back }, icon('close', 14), 'Отмена'), go)));
   fit();
   t.focus();
 }
@@ -260,8 +291,8 @@ const DRAW = {
 };
 const scroller = $('scroll');
 let stick = true;
-scroller.addEventListener('scroll', () => { stick = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40; $('bottom').hidden = stick || !M.length; });
-const toBottom = () => { if (stick && M.length) scroller.scrollTop = scroller.scrollHeight; };
+scroller.addEventListener('scroll', () => { if (home) return; stick = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40; $('bottom').hidden = stick || !M.length; });
+const toBottom = () => { if (!home && stick && M.length) scroller.scrollTop = scroller.scrollHeight; };
 new ResizeObserver(toBottom).observe($('list'));
 $('bottom').append(icon('down'));
 $('bottom').onclick = () => { stick = true; scroller.scrollTo({ top: scroller.scrollHeight, behavior: calm.matches ? 'auto' : 'smooth' }); };
@@ -286,7 +317,7 @@ function drawMessages(m) {
   for (const [i, v] of m.set) {
     const fresh = !list.children[i], open = fresh ? undefined : list.children[i].querySelector('details')?.open;
     // Новый вопрос показываем, даже если чат был прокручен вверх.
-    if (fresh && v.kind === 'user') stick = true;
+    if (fresh && v.kind === 'user') { stick = true; home = false; }
     M[i] = v;
     if (v.kind === 'user' && !v.prompt && asked.at(-1) !== v.text) asked.push(v.text);
     const n = el('article.' + v.kind + (fresh ? '.new' : ''), {}, ...DRAW[v.kind](v, i));
@@ -295,7 +326,7 @@ function drawMessages(m) {
     if (open !== undefined) n.querySelector('details')?.toggleAttribute('open', open);
     if (fresh) list.append(n); else list.children[i].replaceWith(n);
   }
-  $('hero').hidden = m.len > 0;
+  drawPage();
   Past.recent();
   toBottom();
 }
@@ -409,7 +440,9 @@ function submit() {
   send({ type: 'send', text, code: codeNow() });
 }
 $('composer').addEventListener('submit', e => { e.preventDefault(); submit(); });
-$('input').addEventListener('input', () => { grow(); Slash.typed(); });
+// Щелчок по полю или набор: разговор начался, карточки больше не нужны. Сам фокус при запуске ничего не значит.
+$('input').addEventListener('pointerdown', toChat);
+$('input').addEventListener('input', () => { toChat(); grow(); Slash.typed(); });
 $('input').addEventListener('keydown', e => {
   if (Slash.key(e)) return;
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!S.running) submit(); }
@@ -457,10 +490,14 @@ $('splitter').addEventListener('keydown', e => { const d = { ArrowLeft: -0.03, A
 // ---------- сообщения программы ----------
 const on = {
   state(m) {
-    const theme = S.dark !== m.dark, busy = S.running !== m.running, font = S.fonts?.[1] !== m.fonts[1];
+    const theme = S.dark !== m.dark, busy = S.running !== m.running, font = S.fonts?.[1] !== m.fonts[1], lite = Boolean(S.lite) !== Boolean(m.lite);
+    // Программа сама показала код, например открыла модуль, или сменила занятие: главная уступает место.
+    if (home === null) home = m.view === 'chat' && !M.length; else if (m.view !== S.view || m.intent.v !== S.intent.v) home = false;
     S = m;
     drawTop();
+    drawPage();
     drawComposer();
+    if (lite) Code.lite();
     if (theme) Code.theme(m.dark);
     if (font) Code.fonts();
     Tour.offer();
@@ -469,10 +506,11 @@ const on = {
   },
   msgs(m) { drawMessages(m); drawTop(); },
   sent() { recalled = -1; $('input').value = ''; $('ask').value = ''; grow(); },
-  focus() { (S.view === 'code' ? $('ask') : $('input')).focus(); },
-  reply: m => replied(m), draft() { useCode = true; Code.draft(); drawContext(); },
+  // Alt+Q и всё, после чего программа ждёт вопроса.
+  focus() { toChat(); (S.view === 'code' ? $('ask') : $('input')).focus(); },
+  reply: m => replied(m), draft() { setHome(false); useCode = true; Code.draft(); drawContext(); },
   help(m) { Syntax.state(m); Code.repaint(); },
-  open(m) { useCode = true; Code.open(m); drawContext(); },
+  open(m) { setHome(false); useCode = true; Code.open(m); drawContext(); },
   names(m) { Code.names(m); Meta.reset(); }, markers: m => Code.markers(m), lock: () => Code.lock(), place: m => Code.place(m), answer: m => Code.answer(m), saved: m => Code.saved(m),
 };
 $('themes').append(icon('palette', 17));

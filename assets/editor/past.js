@@ -23,17 +23,17 @@ const Past = (() => {
     });
     $('chat').append(box);
   }
-  const fresh = () => { if (!S.running) send({ type: 'clear' }); };
-  const pick = id => { if (S.running) return alarm('Дождитесь ответа модели или остановите её'); hide(); if (id !== S.chat) send({ type: 'chat', id }); };
+  const fresh = () => { if (S.running) return; toChat(); send({ type: 'clear' }); };
+  const pick = id => { if (S.running) return alarm('Дождитесь ответа модели или остановите её'); hide(); toChat(); if (id !== S.chat) send({ type: 'chat', id }); };
   function row(c) {
     const about = [when(c.at), `вопросов: ${c.asked}`, c.local ? c.place.replace(/^\w+:\/\//, '') : 'Claude'].filter(Boolean).join(' · ');
     const main = el('button.talk', { title: c.title, onclick: () => pick(c.id) }, el('b', { text: c.title || 'Без названия' }), el('small', { text: about }), c.found && el('small.found', { text: c.found }));
     const line = el('div.past' + (c.id === S.chat ? '.on' : ''), { role: 'listitem' }, main,
       tool('save', 'Сохранить в файл', () => call('chat.save', { name: c.id }).catch(e => alarm(e.message))),
       tool('trash', 'Удалить', () => {
-        const no = el('button.small', { text: 'Оставить', onclick: () => line.replaceWith(row(c)) });
+        const no = el('button.small', { onclick: () => line.replaceWith(row(c)) }, icon('undo', 14), 'Оставить');
         line.replaceChildren(el('span.sure', { text: `Удалить «${c.title}»? Вернуть его будет нельзя` }), no,
-          el('button.small.danger', { text: 'Удалить', onclick: async () => { try { await wait(n => send({ type: 'forget', n, id: c.id })); load(); } catch (e) { alarm(e.message); line.replaceWith(row(c)); } } }));
+          el('button.small.danger', { onclick: async () => { try { await wait(n => send({ type: 'forget', n, id: c.id })); load(); } catch (e) { alarm(e.message); line.replaceWith(row(c)); } } }, icon('trash', 14), 'Удалить'));
         no.focus();
       }));
     return line;
@@ -56,7 +56,7 @@ const Past = (() => {
   }
   function hide() { if (!open) return; open = false; box.hidden = true; $('chat').classList.remove('covered'); drawTop(); }
   function show() {
-    if (S.view === 'code') send({ type: 'view', v: 'split' });
+    if (S.view === 'code' && !home) send({ type: 'view', v: 'split' });
     if (!box) build();
     open = true;
     box.hidden = false;
@@ -78,7 +78,7 @@ const Past = (() => {
       const v = S.history ? await call('chats', { limit: 3 }).catch(() => null) : null, at = $('recent');
       at.hidden = !v?.total;
       if (v?.total) at.replaceChildren(el('small', { text: 'Продолжить разговор' }), ...v.list.map(c => el('button', { title: c.title, onclick: () => pick(c.id) }, icon('clock', 15), el('span', { text: c.title }), el('small', { text: ago(c.at) > 0 ? (ago(c.at) === 1 ? 'вчера' : when(c.at)) : when(c.at) }))),
-        v.total > 3 && el('button.all', { text: `Все разговоры: ${v.total}`, onclick: show }) || '');
+        v.total > 3 && el('button.all', { onclick: show }, icon('clock', 14), `Все разговоры: ${v.total}`) || '');
     },
   };
 })();

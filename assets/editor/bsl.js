@@ -121,7 +121,12 @@ function hints(monaco, names) {
       const list = suggest(monaco, r?.items || [], range);
       // В кавычках нужны только имена полей и ключей.
       if (r?.inside || line.replace(/""/g, '').split('"').length % 2 === 0) return { suggestions: list };
-      if (dot && !list.length) {
+      // Шаблоны после точки: «Товары.длякаждого» станет циклом. Они ниже настоящих полей и методов.
+      if (dot) {
+        const a = Craft.after(line, pos.column - 1), whole = a && new monaco.Range(pos.lineNumber, a.from + 1, pos.lineNumber, pos.column), typed = a && line.slice(a.from).replace(/[\wа-яё]*$/i, '');
+        if (a) list.push(...a.items.map((x, i) => ({ label: { label: x.label, description: x.about }, kind: K.Snippet, insertText: x.body, insertTextRules: L.CompletionItemInsertTextRule.InsertAsSnippet, filterText: typed + x.label, range: whole, sortText: '9' + String(i).padStart(2, '0') })));
+      }
+      if (dot && !list.some(i => i.kind !== K.Snippet)) {
         const owner = line.match(/([\wа-яё]+)\s*\.\s*[\wа-яё]*$/i);
         list.push(...(owner && names()[owner[1].toLowerCase()] || []).map(n => ({ label: n, kind: K.Class, insertText: n, range })));
       }
@@ -190,7 +195,7 @@ function hints(monaco, names) {
     async provideInlineCompletions(model, pos, ctx, token) {
       const none = { items: [] }, asked = ctx.triggerKind === L.InlineCompletionTriggerKind.Explicit;
       if (!mine(model) || S.running || !asked && (!Code.ghost() || !S.local || model.getLineContent(pos.lineNumber).slice(pos.column - 1).trim())) return none;
-      if (!asked) await new Promise(r => setTimeout(r, 600));
+      if (!asked) await new Promise(r => setTimeout(r, S.lite ? 1300 : 600));
       if (token.isCancellationRequested) return none;
       const at = model.getOffsetAt(pos), t = model.getValue(1);
       const stop = new Promise(r => token.onCancellationRequested(() => r('')));
