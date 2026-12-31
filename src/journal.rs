@@ -363,6 +363,18 @@ fn stamp(ticks: i64) -> u64 {
     (y * 10000 + m * 100 + d) as u64 * 1_000_000 + s / 3600 * 10000 + s / 60 % 60 * 100 + s % 60
 }
 
+/// День по местному времени: 31.12.2026.
+pub fn day(t: std::time::SystemTime) -> Option<String> {
+    use windows::Win32::{Foundation::FILETIME, Storage::FileSystem::FileTimeToLocalFileTime};
+    let utc = (t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() + 11_644_473_600) * 10_000_000;
+    let mut own = FILETIME::default();
+    unsafe { FileTimeToLocalFileTime(&FILETIME { dwLowDateTime: utc as u32, dwHighDateTime: (utc >> 32) as u32 }, &mut own) }.ok()?;
+    let secs = (u64::from(own.dwHighDateTime) << 32 | u64::from(own.dwLowDateTime)) / 10_000_000;
+    // Windows считает время с 1601 года.
+    let d = stamp(ticks(16010101000000) + secs as i64 * 10000) / 1_000_000;
+    Some(format!("{:02}.{:02}.{}", d % 100, d / 100 % 100, d / 10000))
+}
+
 fn base_log(file: &Path, ask: &Ask, each: &mut impl FnMut(Note)) -> Result<(), String> {
     let db = lite::Db::open(file, false)?;
     let mut names = Names::default();

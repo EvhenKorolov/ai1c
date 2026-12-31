@@ -1024,7 +1024,11 @@ impl<'a> Scope<'a> {
 
     /// Где описан метод или общий модуль под курсором. Свои методы модуля страница находит сама.
     pub fn definition(&self, at: usize) -> Result<Value, String> {
-        let i = self.toks.partition_point(|t| t.end <= at);
+        let mut i = self.toks.partition_point(|t| t.end <= at);
+        // Курсор сразу за именем, перед скобкой: так бывает, когда имя выделили целиком.
+        if i > 0 && self.toks[i - 1].end == at && self.toks[i - 1].k == K::Word {
+            i -= 1;
+        }
         let Some(t) = self.toks.get(i).filter(|t| t.at <= at && t.k == K::Word) else { return Ok(Value::Null) };
         let (word, call, dot) = (self.raw(i), self.sign(i + 1, "("), i > 0 && self.sign(i - 1, "."));
         if !call && (dot || self.sign(i + 1, "=") || self.variable(&t.low, i, 0) != Ty::default()) {
@@ -1036,6 +1040,9 @@ impl<'a> Scope<'a> {
         let Some(root) = self.root else { return Err("Чтобы переходить в другие модули, укажите папку с выгрузкой: Настройки, Конфигурация".into()) };
         // Указатель мог ещё не построиться, а без него общие модули не узнать.
         let index = crate::project::index(root);
+        // Дальше тот же указатель: спрошенный заново мог бы оказаться занят.
+        let _ = self.known.index.set(Some(index.clone()));
+        let when = index.when().map_or(String::new(), |d| format!(" от {d}"));
         if !call {
             let Some((title, p)) = self.common_module(&t.low).and_then(|m| self.module_of(&format!("ОбщийМодуль.{m}"))) else { return Ok(Value::Null) };
             return place(&title, &p, None)?.ok_or_else(|| format!("В выгрузке нет текста модуля {word}"));
@@ -1055,8 +1062,9 @@ impl<'a> Scope<'a> {
         }
         Err(match places.first() {
             _ if dot && self.called(i).is_some() => format!("{word} встроено в платформу. Описание: Ctrl+F1"),
-            Some((_, p)) if dot && !p.is_file() => format!("В выгрузке нет модуля с методом {word}. Возможно, она устарела или модуль закрыт паролем"),
-            Some((title, _)) if dot => format!("{title}: метода {word} в выгрузке нет. Возможно, она устарела"),
+            Some((_, p)) if dot && !p.is_file() => format!("В выгрузке{when} нет текста модуля с методом {word}. Выгрузите конфигурацию в файлы заново. Если модуль закрыт паролем, его текст недоступен"),
+            Some((title, _)) if dot => format!("{title}: в выгрузке{when} метода {word} ещё нет. Выгрузите конфигурацию в файлы заново"),
+            _ if dot && i > 1 && self.toks[i - 2].k == K::Word && !self.sign(i.wrapping_sub(3), ".") && self.variable(&self.toks[i - 2].low, i, 0) == Ty::default() => format!("Не удалось понять, чей метод {word}: общего модуля {} в выгрузке{when} нет", self.raw(i - 2)),
             _ if dot => format!("Не удалось понять, чей метод {word}"),
             _ => format!("Метода {word} нет ни в этом модуле, ни в глобальных общих модулях выгрузки"),
         })
@@ -1919,8 +1927,12 @@ mod tests {
         assert_eq!(found("М = ОбщегоНазначения.ОбщийМодуль(\"Курсы\");\nМ.Полу¦чить(1);"), is("Общий модуль Курсы", 8, 8));
         assert_eq!(found("Справочники.Номенклатура.Подо¦брать();"), is("Справочник Номенклатура: Модуль менеджера", 0, 8));
         assert_eq!(found("О = Справочники.Номенклатура.СоздатьЭлемент();\nО.Пересч¦итать();"), is("Справочник Номенклатура: Модуль объекта", 0, 10));
+        // Имя выделено целиком: курсор за последней буквой.
+        assert_eq!(found("Курсы.Получить¦(А, Б);").1, 8);
+        assert_eq!(found("Курсы¦.Получить(А);").1, 0);
         let no = |c: &str, r| at(c, r).unwrap_err();
-        assert!(no("Курсы.Не¦т();", Some(&root)).contains("Курсы: метода Нет"));
+        assert!(no("Курсы.Не¦т();", Some(&root)).contains("метода Нет ещё нет. Выгрузите"));
+        assert!(no("Новый1.Не¦т();", Some(&root)).contains("общего модуля Новый1 в выгрузке"));
         assert!(no("Курсы.Получ¦ить();", None).contains("Настройки, Конфигурация"));
         assert!(no("Сообщ¦ить(1);", Some(&root)).contains("Ctrl+F1"));
         assert!(no("Х = Непоня¦тно();", Some(&root)).contains("ни в этом модуле"));
@@ -1940,6 +1952,24 @@ mod tests {
             let r = Scope::new(&c, &h, Some(&root), "").definition(c.find('(').unwrap() - 1);
             println!("{:?} {:?}", r.map(|v| (v["title"].clone(), v["line"].clone(), v["col"].clone())), now.elapsed());
         }
+        // Как в окне: выбран контекст внешней обработки, а рядом идут другие проверки.
+        let at = std::env::temp_dir().join(format!("ai1c-near-{}", std::process::id()));
+        let id = crate::around::tests::sample(&at, &root);
+        let outer = crate::around::get(&at, &id, Some(&root));
+        let code = format!("Функция Дать(А)\n\tВозврат Новый Соответствие;\nКонецФункции\nПроцедура П()\n\tТЗ = Дать(1);\n\tТЗ_= {}(ТЗ);\nКонецПроцедуры\n", c.trim_end_matches("();"));
+        let place = code.find("(ТЗ)").unwrap() - 1;
+        let bad = std::sync::Mutex::new(std::collections::HashMap::<String, usize>::new());
+        std::thread::scope(|t| {
+            for _ in 0..8 {
+                t.spawn(|| for _ in 0..40 {
+                    if let Err(e) = Scope::new(&code, &h, Some(&root), "Внешняя обработка Проба: Модуль объекта").within(outer.clone()).definition(place) {
+                        *bad.lock().unwrap().entry(e).or_default() += 1;
+                    }
+                });
+            }
+        });
+        println!("в 8 потоков из 320 не найдено: {:?} {:?}", bad.lock().unwrap(), now.elapsed());
+        std::fs::remove_dir_all(at).ok();
     }
 
     #[test]

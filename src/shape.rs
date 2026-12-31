@@ -234,11 +234,27 @@ pub fn all(s: &Scope) -> Vec<Want> {
         let mut calls: Vec<usize> = same.iter().filter(|(k, x)| used(s, *k, x.open) || kept(s, *k)).map(|(k, _)| s.toks[*k].line).collect();
         calls.dedup();
         let used = same.iter().any(|(k, x)| used(s, *k, x.open));
-        let args = same.iter().map(|x| &x.1).map(|x| s.args(x.open).iter().map(|a| given(s, a.0, a.1)).collect::<Vec<_>>()).min_by_key(|l| l.iter().filter(|a| *a == "Неопределено").count()).unwrap_or_default().join(", ");
+        let (args, before) = same.iter().map(|x| { let mut before = vec![]; (passed(s, x.1.open, &mut before, 0), before) }).min_by_key(|x| x.0.iter().filter(|a| *a == "Неопределено").count()).unwrap_or_default();
+        let args = args.join(", ");
         let mut risk = vec![];
         let mut needs = vec![];
         for x in &same {
             crate::held::needs(s, x.1.open, s.close(x.1.open), &mut needs);
+        }
+        // Функции, чей результат передаётся в эту: они выполнятся вместе с ней, и опасность у них общая.
+        let mut first: Vec<&Method> = vec![];
+        for b in &before {
+            match &b.module {
+                Some(m) => common_risks(s, m, s.raw(b.name), &mut HashSet::new(), &mut risk),
+                None => first.extend(s.method_named(&s.toks[b.name].low).map(|m| &s.methods[m])),
+            }
+            crate::held::needs(s, b.open, s.close(b.open), &mut needs);
+        }
+        if !first.is_empty() {
+            risks(s, &trimmed(s, &first), &mut HashSet::new(), &mut risk);
+            for (from, to) in first.iter().flat_map(|m| reach(s, m)) {
+                crate::held::needs(s, from, to, &mut needs);
+            }
         }
         let mut known;
         let boxed = |t: &Ty| t.names.iter().any(|n| BOXES.contains(&n.as_str()));
@@ -252,8 +268,8 @@ pub fn all(s: &Scope) -> Vec<Want> {
                 if known && !boxed(&ty) {
                     continue;
                 }
-                let code = trimmed(s, m);
-                risks(s, &code, &mut HashSet::new(), &mut risk);
+                let code = trimmed(s, &first.iter().copied().chain([m]).collect::<Vec<_>>());
+                risks(s, &trimmed(s, &[m]), &mut HashSet::new(), &mut risk);
                 for (from, to) in reach(s, m) {
                     crate::held::needs(s, from, to, &mut needs);
                 }
@@ -266,7 +282,7 @@ pub fn all(s: &Scope) -> Vec<Want> {
                     continue;
                 }
                 common_risks(s, m, s.raw(c.name), &mut HashSet::new(), &mut risk);
-                (String::new(), common(m, s.raw(c.name)))
+                (if first.is_empty() { String::new() } else { trimmed(s, &first) }, common(m, s.raw(c.name)))
             }
             _ => continue,
         };
@@ -392,7 +408,7 @@ fn common_risks(s: &Scope, module: &str, name: &str, seen: &mut HashSet<String>,
     let Some(text) = text else { return add(out, &full) };
     let inner = Scope::new(&text, s.help, s.root, "");
     match inner.method_named(&name.to_lowercase()) {
-        Some(m) => risks(s, &trimmed(&inner, &inner.methods[m]), seen, out),
+        Some(m) => risks(s, &trimmed(&inner, &[&inner.methods[m]]), seen, out),
         None => add(out, &full),
     }
 }
@@ -421,13 +437,48 @@ fn reach(s: &Scope, m: &Method) -> Vec<(usize, usize)> {
 
 /// Только нужная функция и те свои методы, до которых она доходит. Номера строк прежние.
 /// Остальной модуль могут как раз дописывать, и он не собрался бы.
-fn trimmed(s: &Scope, m: &Method) -> String {
-    let keep: Vec<(usize, usize)> = reach(s, m).iter().filter_map(|r| s.methods.iter().find(|m| m.body == r.0)).map(|m| (m.line, m.end_line)).collect();
+fn trimmed(s: &Scope, list: &[&Method]) -> String {
+    let keep: Vec<(usize, usize)> = list.iter().flat_map(|m| reach(s, m)).collect::<Vec<_>>().iter().filter_map(|r| s.methods.iter().find(|m| m.body == r.0)).map(|m| (m.line, m.end_line)).collect();
     let first = s.methods.first().map_or(usize::MAX, |m| m.line);
     let var = |l: &str| ["перем ", "var "].iter().any(|w| l.trim_start().to_lowercase().starts_with(w));
     let last = keep.iter().map(|k| k.1).max().unwrap_or(0);
     let lines = s.text.lines().take(last + 1).enumerate().map(|(i, l)| if keep.iter().any(|k| k.0 <= i && i <= k.1) || i < first && var(l) { l.trim_end_matches('\r') } else { "" });
     lines.collect::<Vec<_>>().join("\n")
+}
+
+/// Аргументы вызова. `before`: функции, которые придётся выполнить, чтобы их получить.
+fn passed(s: &Scope, open: usize, before: &mut Vec<Call>, depth: u8) -> Vec<String> {
+    s.args(open).iter().map(|a| real(s, a.0, a.1, before, depth).unwrap_or_else(|| given(s, a.0, a.1))).collect()
+}
+
+/// Настоящее значение: вызов своей функции или переменная, куда её результат положили. `ТЗ = Получить(); Разобрать(ТЗ)`.
+fn real(s: &Scope, a: usize, b: usize, before: &mut Vec<Call>, depth: u8) -> Option<String> {
+    if depth > 4 || a >= b || s.toks[a].k != K::Word {
+        return None;
+    }
+    // Дальше допустимо только обращение к содержимому: вызов метода мог бы его изменить.
+    let rest = |from: usize| {
+        let ok = (from..b).all(|i| s.toks[i].k != K::Sign || matches!(s.toks[i].low.as_str(), "." | "[" | "]")) && (from == b || s.sign(from, ".") || s.sign(from, "["));
+        let plain = (from..b).all(|i| s.toks[i].k != K::Word || s.sign(i - 1, "."));
+        (ok && plain).then(|| (from..b).map(|i| s.raw(i)).collect::<String>())
+    };
+    if let Some(c) = called(s, a) {
+        let tail = rest(s.close(c.open) + 1)?;
+        let client = c.module.is_none() && s.method_named(&s.toks[c.name].low).is_none_or(|m| !s.methods[m].function || matches!(s.methods[m].directive.as_str(), "&наклиенте" | "&atclient"));
+        if client {
+            return None;
+        }
+        let name = c.module.as_ref().map_or(String::new(), |m| format!("{m}.")) + s.raw(c.name);
+        let args = passed(s, c.open, before, depth + 1).join(", ");
+        before.push(c);
+        return Some(format!("{name}({args}){tail}"));
+    }
+    let tail = rest(a + 1)?;
+    let from = s.method_of(a).map_or(0, |m| m.body);
+    // Последнее присваивание, которое закончилось раньше этого места.
+    let set = (from..a).rev().find(|k| s.toks[*k].low == s.toks[a].low && kept(s, k + 2) && s.statement_end(k + 2) <= a)?;
+    let end = s.statement_end(set + 2);
+    real(s, set + 2, end, before, depth + 1).map(|v| v + &tail)
 }
 
 /// Чем заменить аргумент вызова: константа остаётся собой, остальное по типу и имени.
@@ -742,6 +793,19 @@ pub mod tests {
         assert!(w[0].module.contains("ИИ_Рез = Х(7);"), "{}", w[0].module);
     }
 
+    /// Результат одной функции передают в другую: выполняются обе, и риск первой не теряется.
+    #[test]
+    fn passes_result_on() {
+        let text = "Функция Дать(А)\n\tВозврат Собрать(А);\nКонецФункции\nФункция Собрать(А)\n\tВозврат А;\nКонецФункции\nФункция Разобрать(М, Н)\n\tВозврат М;\nКонецФункции\nФункция Лишняя()\nКонецФункции\nПроцедура Ж()\n\tТЗ = Дать(7);\n\tТЗ = Разобрать(ТЗ.Счета[\"а\"], Дать(8));\n\tБ = ТЗ.Поле;\nКонецПроцедуры";
+        let get = |t: &str| wants(&Scope::new(t, crate::help::none(), None, "проба цепочки")).into_iter().find(|w| w.name == "Разобрать").unwrap();
+        let w = get(text);
+        assert!(w.module.contains("ИИ_Рез = Разобрать(Дать(7).Счета[\"а\"], Дать(8));") && w.module.contains("Функция Собрать") && !w.module.contains("Лишняя"), "{}", w.module);
+        assert!(w.risk.is_empty(), "{:?}", w.risk);
+        assert_eq!(get(&text.replace("Возврат Собрать(А)", "А.Записать();\n\tВозврат Собрать(А)")).risk, ["Записать"]);
+        // Метод у переменной мог бы её изменить: такое не подставляем.
+        assert!(!get(&text.replace("ТЗ.Счета[\"а\"]", "ТЗ.Удалить(0)")).module.contains("Дать(7)"));
+    }
+
     /// Кнопка нужна у вызова, даже если к результату ещё не обращались.
     #[test]
     fn shows_calls() {
@@ -965,5 +1029,32 @@ pub mod tests {
         let near = scope().complete(code.find("Стр.").unwrap() + "Стр.".len())["items"].as_array().unwrap().iter().filter(|i| i["near"] == true).map(|i| i["label"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
         assert_eq!(near, ["Дата202705", "Сумма202705", "СчетА1"]);
         std::fs::remove_dir_all(at).ok();
+    }
+
+    /// Живая база: AI1C_BASE. Массив из первой функции доходит до второй, и её колонки узнаются.
+    #[tokio::test]
+    #[ignore]
+    async fn real_chain() {
+        let exe = crate::onec::platform(None).unwrap();
+        crate::help::load(&exe, &std::env::temp_dir()).unwrap();
+        let help = crate::help::ready().unwrap();
+        let code = "Функция Дать(А)\n\tМ = Новый Массив;\n\tДля Н = 1 По А Цикл\n\t\tС = Новый Соответствие;\n\t\tС.Вставить(\"code\", Н);\n\t\tС.Вставить(\"sum\", Н * 10);\n\t\tМ.Добавить(С);\n\tКонецЦикла;\n\tВозврат М;\nКонецФункции\nФункция Разобрать(Массив)\n\tТ = Новый ТаблицаЗначений;\n\tДля Каждого Стр Из Массив Цикл\n\t\tЕсли Т.Колонки.Количество() = 0 Тогда\n\t\t\tДля Каждого Э Из Стр Цикл\n\t\t\t\tТ.Колонки.Добавить(Э.Ключ);\n\t\t\tКонецЦикла;\n\t\tКонецЕсли;\n\t\tН = Т.Добавить();\n\t\tДля Каждого Э Из Стр Цикл\n\t\t\tН[Э.Ключ] = Э.Значение;\n\t\tКонецЦикла;\n\tКонецЦикла;\n\tВозврат Т;\nКонецФункции\nПроцедура П()\n\tТЗ = Дать(3);\n\tТЗ_= Разобрать(ТЗ);\n\tДля Каждого Х Из ТЗ_ Цикл\n\t\tХ.\n\tКонецЦикла;\nКонецПроцедуры\n";
+        let scope = || Scope::new(code, &help, None, "проба цепочки в базе");
+        let w = wants(&scope()).into_iter().find(|w| w.name == "Разобрать").unwrap();
+        assert!(w.risk.is_empty(), "{:?}", w.risk);
+        let c = crate::console::Console::default();
+        c.open(&exe, &std::env::var("AI1C_BASE").unwrap()).unwrap();
+        let t = std::time::Instant::now();
+        while c.state()["state"] != "on" {
+            assert!(t.elapsed().as_secs() < 60, "{}", c.state());
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        let (m, n, v) = w.job();
+        let said = c.shape(m, n, v).await;
+        c.close();
+        let (said, data) = said.unwrap();
+        println!("{} данные: {data}", w.learn(&said));
+        let near = scope().complete(code.find("Х.\n").unwrap() + "Х.".len())["items"].as_array().unwrap().iter().filter(|i| i["near"] == true).map(|i| i["label"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(near, ["code", "sum"]);
     }
 }

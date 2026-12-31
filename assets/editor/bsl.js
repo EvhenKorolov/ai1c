@@ -161,6 +161,18 @@ function hints(monaco, names) {
   // Monaco ищет определение и просто при наведении с Ctrl. Вслух говорим, только если о переходе просили.
   let asked = 0;
   const mark = () => { asked = Date.now(); };
+  // Monaco говорит только «не найдено». Причину, которую назвал помощник, показываем в той же подсказке.
+  let why = '', since = 0;
+  function explain(text) {
+    why = text; since = Date.now();
+    for (const e of monaco.editor.getEditors()) {
+      const c = e.getContribution('editor.contrib.messageController');
+      if (!c || c.explains) continue;
+      const show = c.showMessage.bind(c);
+      c.explains = true;
+      c.showMessage = (m, pos) => { const mine = why && Date.now() - since < 3000; show(mine ? why : m, pos); why = ''; };
+    }
+  }
   addEventListener('keydown', e => { if (e.key === 'F12') mark(); }, true);
   addEventListener('mousedown', e => { if (e.ctrlKey) mark(); }, true);
   L.registerDefinitionProvider('bsl', {
@@ -170,7 +182,7 @@ function hints(monaco, names) {
       try {
         const v = await call('definition', arg(model, pos));
         return v && { uri: Outer.keep(v), range: new monaco.Range(v.line + 1, v.col + 1, v.line + 1, v.col + 1 + v.len) };
-      } catch (e) { if (!S.running) Code.say(e.message); if (Date.now() - asked < 15000) { asked = 0; trouble(e.message, 'find'); } return null; }
+      } catch (e) { explain(e.message); if (!S.running) Code.say(e.message); if (Date.now() - asked < 15000) { asked = 0; trouble(e.message, 'find'); } return null; }
     },
   });
   // Дополнение серым текстом. Само появляется только с локальной моделью: код никуда не уходит.

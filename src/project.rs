@@ -300,6 +300,11 @@ pub fn forget() {
 }
 
 impl Index {
+    /// День, когда конфигурацию выгрузили.
+    pub fn when(&self) -> Option<String> {
+        crate::journal::day(self.stamp.iter().flatten().max().copied()?)
+    }
+
     fn build(root: &Path) -> Self {
         let stamp = stamp(root);
         let mut found: Vec<(&'static str, &'static str, PathBuf)> = vec![];
