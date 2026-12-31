@@ -157,6 +157,7 @@ pub mod tests {
 
     #[test]
     fn finds() {
+        let _one = crate::meta::tests::alone();
         let root = crate::meta::tests::sample("held");
         let at = std::env::temp_dir().join(format!("ai1c-held-{}", std::process::id()));
         let id = crate::around::tests::sample(&at, &root);

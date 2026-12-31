@@ -829,6 +829,7 @@ pub mod tests {
     /// Введённое на форме доходит до функции, до вложенных вызовов и до аргументов.
     #[test]
     fn takes_values_from_form() {
+        let _one = crate::meta::tests::alone();
         let root = meta::tests::sample("fill");
         let at = std::env::temp_dir().join(format!("ai1c-fill-{}", std::process::id()));
         let id = crate::around::tests::sample(&at, &root);

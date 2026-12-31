@@ -774,6 +774,7 @@ mod tests {
 
     #[test]
     fn finds_objects_by_words() {
+        let _one = crate::meta::tests::alone();
         let root = std::env::temp_dir().join(format!("ai1c-index-{}", std::process::id()));
         for (d, n, t) in [("AccumulationRegisters", "ТоварыНаСкладах", "Товары на складах"), ("Catalogs", "Склады", "Склады"), ("Catalogs", "ВидыЦен", "Виды цен"), ("Roles", "ЧтениеСкладов", "Чтение складов"), ("Documents", "РеализацияТоваровУслуг", "Реализация товаров и услуг")] {
             std::fs::create_dir_all(root.join(d)).unwrap();
@@ -789,6 +790,7 @@ mod tests {
     }
     #[test]
     fn query_fields_against_metadata() {
+        let _one = crate::meta::tests::alone();
         let root = std::env::temp_dir().join(format!("ai1c-meta-{}", std::process::id()));
         let put = |p: &str, t: &str| {
             let p = root.join(p);
@@ -811,6 +813,7 @@ mod tests {
     }
     #[test]
     fn related_facts() {
+        let _one = crate::meta::tests::alone();
         let root = std::env::temp_dir().join(format!("ai1c_rel_{}", std::process::id()));
         let module = root.join("CommonModules/Курсы/Ext");
         std::fs::create_dir_all(&module).unwrap();
