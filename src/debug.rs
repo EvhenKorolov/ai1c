@@ -14,6 +14,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 
+mod deep;
+
 const NS: &str = "http://v8.1c.ru/8.3/debugger/";
 const COMMON: &str = "d5963243-262e-4398-b4d7-fb16d06484f6";
 const FORM: &str = "32e087ab-1491-49b6-aba7-43571b41ac2b";
@@ -130,7 +132,7 @@ fn unbase(s: &str) -> String {
 
 // ---------- модули ----------
 /// Как 1С называет модуль в отладке.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct Id {
     url: String,
     extension: String,
@@ -430,6 +432,8 @@ struct Target {
     id: String,
     kind: String,
     user: String,
+    /// Номер сеанса в базе: у клиента и его сервера он общий.
+    session: u32,
 }
 
 /// Код из редактора, который сейчас отлаживают.
@@ -464,10 +468,24 @@ struct State {
     outer: Option<PathBuf>,
     errors: (bool, String),
     ended: Option<String>,
+    /// За какими сеансами следить, если человек решил сам.
+    picked: HashMap<u32, bool>,
+    /// Сеанс, который открыл помощник.
+    mine: Option<u32>,
+    /// Идёт замер строк, сколько участников прислали итог и сам итог.
+    measuring: bool,
+    measured: usize,
+    cover: deep::Cover,
+    /// Последний код из редактора: номер, свойство, сколько в нём строк.
+    last: Option<(String, String, u32)>,
+    trace: Option<deep::Trace>,
 }
 
 pub struct Session {
-    server: Mutex<std::process::Child>,
+    /// Свой сервер отладки. У чужого, к которому подключились по адресу, его нет.
+    server: Option<Mutex<std::process::Child>>,
+    shared: bool,
+    alias: String,
     _job: Option<Job>,
     pub url: String,
     me: String,
@@ -482,7 +500,9 @@ pub struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.server.lock().unwrap().kill();
+        if let Some(s) = &self.server {
+            let _ = s.lock().unwrap().kill();
+        }
     }
 }
 
@@ -502,8 +522,20 @@ fn kind_of(t: &str) -> &'static str {
 const TARGETS: [&str; 11] = ["Client", "ManagedClient", "WEBClient", "COMConnector", "Server", "ServerEmulation", "WEBService", "HTTPService", "OData", "JOB", "JobFileMode"];
 
 impl Session {
+    /// Подключиться к серверу отладки, который уже работает. `alias`: имя базы на сервере 1С.
+    pub async fn join(url: &str, alias: &str) -> Result<Arc<Session>, String> {
+        let url = url.trim().trim_end_matches('/');
+        let url = if url.starts_with("http://") || url.starts_with("https://") { url.to_owned() } else { format!("http://{url}") };
+        if !reqwest::Url::parse(&url).is_ok_and(|u| u.host_str().is_some() && u.port_or_known_default().is_some()) {
+            return Err("Адрес сервера отладки выглядит так: http://сервер:1550".into());
+        }
+        let s = Self::attached(None, None, url, alias).await?;
+        s.look().await?;
+        Ok(s)
+    }
+
     /// Запустить сервер отладки и подключиться к нему. `exe`: чем откроют базу.
-    pub async fn start(exe: &Path) -> Result<Arc<Session>, String> {
+    pub async fn start(exe: &Path, alias: &str) -> Result<Arc<Session>, String> {
         let dbgs = exe.with_file_name("dbgs.exe");
         if !dbgs.is_file() {
             return Err(format!("Рядом с платформой нет сервера отладки {}. Установите его: в установщике 1С это часть «Сервер» или «Толстый клиент»", dbgs.display()));
@@ -535,11 +567,18 @@ impl Session {
             let _ = server.kill();
             return Err("Сервер отладки 1С запустился, но не ответил".into());
         }
+        let url = if url.starts_with("http") { url } else { format!("http://{url}") };
+        Self::attached(Some(server), job, url, alias).await
+    }
+
+    async fn attached(server: Option<std::process::Child>, job: Option<Job>, url: String, alias: &str) -> Result<Arc<Session>, String> {
         let http = reqwest::Client::builder().no_proxy().user_agent("1CV8").timeout(Duration::from_secs(60)).build().map_err(|e| e.to_string())?;
         let s = Arc::new(Session {
-            server: Mutex::new(server),
+            shared: server.is_none(),
+            server: server.map(Mutex::new),
+            alias: alias.to_owned(),
             _job: job,
-            url: if url.starts_with("http") { url } else { format!("http://{url}") },
+            url,
             me: onec::uuid(),
             http,
             st: Default::default(),
@@ -552,6 +591,7 @@ impl Session {
         let r = s.post("attachDebugUI", "<options><foregroundAbility>false</foregroundAbility></options>").await?;
         match r.deep("result").map(|n| n.text.trim()) {
             Some("registered") => {}
+            Some("fullUsed" | "credentialsRequired" | "notRegistered" | "ibInDebug") => return Err("Эту базу на сервере отладки уже отлаживает другая программа, например конфигуратор. Закончите отладку в ней".into()),
             Some(other) => return Err(format!("Сервер отладки не принял помощника: {other}")),
             None => return Err("Сервер отладки не принял помощника".into()),
         }
@@ -605,7 +645,7 @@ impl Session {
     }
 
     async fn post(&self, cmd: &str, body: &str) -> Result<Node, String> {
-        self.ask(cmd, "", format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><request xmlns=\"{NS}debugRDBGRequestResponse\"><infoBaseAlias>DefAlias</infoBaseAlias><idOfDebuggerUI>{}</idOfDebuggerUI>{body}</request>", self.me)).await
+        self.ask(cmd, "", format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><request xmlns=\"{NS}debugRDBGRequestResponse\"><infoBaseAlias>{}</infoBaseAlias><idOfDebuggerUI>{}</idOfDebuggerUI>{body}</request>", esc(&self.alias), self.me)).await
     }
 
     fn told(&self) {
@@ -632,7 +672,9 @@ impl Session {
         }
         let _ = self.post("detachDebugUI", "").await;
         self.end("Отладка закончена");
-        let _ = self.server.lock().unwrap().kill();
+        if let Some(s) = &self.server {
+            let _ = s.lock().unwrap().kill();
+        }
     }
 
     // ---------- события ----------
@@ -645,13 +687,9 @@ impl Session {
             let target = of(e);
             match e.str("cmdID") {
                 "targetStarted" => {
-                    let _ = self.post("attachDetachDbgTargets", &format!("<attach>true</attach><id><id xmlns=\"{NS}debugBaseData\">{}</id></id>", esc(&target))).await;
-                    let t = e.get("targetID").unwrap();
-                    let mut s = self.st.lock().unwrap();
-                    s.targets.retain(|x| x.id != target);
-                    s.targets.push(Target { id: target, kind: kind_of(t.str("targetType")).into(), user: t.str("userName").into() });
-                    drop(s);
-                    self.told();
+                    if let Some(t) = e.get("targetID") {
+                        self.joined(t).await;
+                    }
                 }
                 "targetQuit" => {
                     let mut s = self.st.lock().unwrap();
@@ -678,6 +716,7 @@ impl Session {
                         let _ = w.send(result(r));
                     }
                 }
+                "measureResultProcessing" => self.measured(e),
                 _ => {}
             }
         }
@@ -690,6 +729,17 @@ impl Session {
             let s = self.st.lock().unwrap();
             (top.own && top.line > s.own.lines, s.muted, s.walk.as_ref().is_some_and(|w| w.target.is_empty()))
         };
+        let session = self.st.lock().unwrap().targets.iter().find(|t| t.id == target).map(|t| t.session);
+        // Этот сеанс отлаживать не просили: он не должен ждать ни мгновения.
+        if session.is_some_and(|n| !self.chosen(n)) {
+            let _ = self.step_raw(&target, "Continue").await;
+            return;
+        }
+        if !top.hidden && self.st.lock().unwrap().trace.is_some() {
+            self.note_down(&target, &frames, &error).await;
+            let _ = self.step_raw(&target, "Continue").await;
+            return;
+        }
         // В коде посредника и после последней строки человека смотреть нечего.
         if muted || top.hidden || tail && error.is_empty() {
             let _ = self.step_raw(&target, "Continue").await;
@@ -941,6 +991,8 @@ impl Session {
                 s.muted = false;
             }
             s.placed.insert(object.to_owned(), address.to_owned());
+            let part = if client { FORM } else { OBJECT };
+            s.last = Some((object.to_lowercase(), part.into(), lines));
             s.own = Own { lines, ids: vec![Id { url: address.to_owned(), object: object.to_lowercase(), property: if client { FORM } else { OBJECT }.into(), ..Default::default() }], points };
             s.passes.retain(|k, _| !k.0.is_empty());
         }
@@ -980,7 +1032,12 @@ impl Session {
                 }
             };
             let live = !s.muted;
-            for p in s.points.iter().filter(|_| live) {
+            // Во время записи хода точки человека молчат.
+            let (theirs, mine): (Vec<Point>, Vec<Point>) = match &s.trace {
+                Some(t) => t.points().partition(|p| !p.title.is_empty()),
+                None => (s.points.clone(), s.own.points.clone()),
+            };
+            for p in theirs.iter().filter(|_| live) {
                 let Some(Ok(id)) = s.known.get(&p.title) else { continue };
                 if !p.title.starts_with("Внешн") {
                     add(id, p);
@@ -990,7 +1047,7 @@ impl Session {
                 }
             }
             for id in &s.own.ids {
-                for p in s.own.points.iter().filter(|_| live) {
+                for p in mine.iter().filter(|_| live) {
                     add(id, p);
                 }
             }
@@ -1110,7 +1167,9 @@ impl Session {
                 "frames": x.frames.iter().filter(|f| !f.hidden).map(|f| json!({"title": f.title, "own": f.own, "method": f.method, "args": f.args, "line": f.line - 1, "level": f.level})).collect::<Vec<_>>()})
         });
         json!({"rev": rev, "ended": s.ended, "stop": stop, "walking": s.walk.is_some(), "muted": s.muted, "errors": s.errors.0, "filter": s.errors.1, "log": s.log, "passes": s.passes.iter().map(|((t, l), n)| json!([t, l, n])).collect::<Vec<_>>(),
-            "targets": s.targets.iter().map(|t| json!([t.kind, t.user])).collect::<Vec<_>>()})
+            "targets": s.targets.iter().map(|t| json!([t.kind, t.user, t.session, s.picked.get(&t.session).copied().unwrap_or(!self.shared || s.mine == Some(t.session))])).collect::<Vec<_>>(),
+            "stands": s.stops.iter().map(|x| json!({"n": x.n, "kind": x.kind, "title": x.frames[0].title, "own": x.frames[0].own, "method": x.frames[0].method, "line": x.frames[0].line - 1, "session": s.targets.iter().find(|t| t.id == x.target).map(|t| t.session)})).collect::<Vec<_>>(),
+            "mine": s.mine, "measuring": s.measuring, "shared": self.shared, "url": self.url, "recording": s.trace.as_ref().is_some()})
     }
 
     pub fn clear(&self) {
@@ -1176,6 +1235,7 @@ fn stack(e: &Node) -> Vec<Frame> {
 
 #[cfg(test)]
 mod tests {
+    use super::deep::Plan;
     use super::*;
 
     #[test]
@@ -1259,7 +1319,7 @@ mod tests {
     async fn live() {
         let var = |n: &str| std::env::var(n).unwrap();
         let (exe, root) = (PathBuf::from(var("AI1C_1C")), PathBuf::from(var("AI1C_DUMP")));
-        let d = Session::start(&exe).await.unwrap();
+        let d = Session::start(&exe, "DefAlias").await.unwrap();
         println!("сервер {}", d.url);
         let con = Arc::new(crate::console::Console::default());
         con.open(&exe, &var("AI1C_BASE"), Some(d.clone())).unwrap();
@@ -1337,7 +1397,7 @@ mod tests {
     async fn live_file() {
         let var = |n: &str| std::env::var(n).unwrap();
         let (exe, root) = (PathBuf::from(var("AI1C_1C")), PathBuf::from(var("AI1C_DUMP")));
-        let d = Session::start(&exe).await.unwrap();
+        let d = Session::start(&exe, "DefAlias").await.unwrap();
         let con = Arc::new(crate::console::Console::default());
         con.open(&exe, &var("AI1C_BASE"), Some(d.clone())).unwrap();
         for _ in 0..90 {
@@ -1360,6 +1420,120 @@ mod tests {
             if work.is_finished() { break; }
         }
         println!("итог {:?}", work.is_finished());
+        con.close();
+        d.close().await;
+    }
+
+    /// Сеансы, выполненные строки, запись хода, запросы и значения кодом в настоящей 1С.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn live_deep() {
+        let var = |n: &str| std::env::var(n).unwrap();
+        let (exe, root) = (PathBuf::from(var("AI1C_1C")), PathBuf::from(var("AI1C_DUMP")));
+        // Чужой сервер отладки: его держит первый сеанс, второй подключается по адресу.
+        let host = Session::start(&exe, "DefAlias").await.unwrap();
+        let shared = std::env::var("AI1C_SHARED").is_ok();
+        let d = if shared {
+            host.post("detachDebugUI", "").await.unwrap();
+            host.over.store(true, SeqCst);
+            Session::join(&host.url, "DefAlias").await.unwrap()
+        } else {
+            host.clone()
+        };
+        let con = Arc::new(crate::console::Console::default());
+        con.open(&exe, &var("AI1C_BASE"), Some(d.clone())).unwrap();
+        for _ in 0..60 {
+            if con.state()["state"] == "on" { break; }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert_eq!(con.state()["state"], "on");
+        d.mine(con.state()["about"]["session"].as_u64().unwrap() as u32);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        println!("сеансы {}", d.state(0).await["targets"]);
+        let calc = "Общий модуль РасчетЦен";
+        let lines = source(calc, Some(&root), None).unwrap();
+        let row = |t: &str| lines.lines().position(|l| l.contains(t)).unwrap() as u32;
+        d.points(vec![], Some(root.clone()), None, None).await.unwrap();
+        let run = |text: &str, points: Vec<Point>| {
+            let (c, run) = (con.clone(), crate::console::Run { text: text.into(), at: 0, args: vec![], rollback: true, limit: 100, timed: false, client: Some(false), debug: Some(points) });
+            tokio::spawn(async move { c.code(None, run).await })
+        };
+        let stop = async || {
+            for _ in 0..60 {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let v = d.state(0).await;
+                if !v["stop"].is_null() { return v; }
+            }
+            panic!("не остановилось")
+        };
+        let at = |line| vec![Point { line, on: true, ..Default::default() }];
+        // Запись хода вместе с замером.
+        let w = |line, now: &[&str], set: &[&str]| deep::Watch { line, now: now.iter().map(|s| s.to_string()).collect(), set: set.iter().map(|s| s.to_string()).collect() };
+        let code = "Сумма = 0;\nДля К = 1 По 3 Цикл\n\tЦена = РасчетЦен.ЦенаСоСкидкой(К * 100, 10);\n\tСумма = Сумма + Цена;\nКонецЦикла;\nТ = Новый Массив;\nТ.Добавить(Сумма);\nА = 1;";
+        let plan = vec![
+            Plan { title: String::new(), lines: vec![w(0, &[], &["Сумма"]), w(1, &[], &["К"]), w(2, &[], &["Цена"]), w(3, &[], &["Сумма"]), w(4, &[], &[]), w(5, &[], &["Т"]), w(6, &[], &["Т"]), w(7, &[], &["А"]), w(8, &[], &[])] },
+            Plan { title: calc.into(), lines: vec![w(row("Если Процент"), &["Цена", "Процент"], &[]), w(row("Возврат Окр"), &["Окр(Цена * (1 - Процент / 100), 2)"], &[])] },
+        ];
+        d.trace(plan, Some(root.clone()), None).await.unwrap();
+        d.measure(true).await.unwrap();
+        let t = Instant::now();
+        let r = run(code, vec![]).await.unwrap().unwrap();
+        println!("запуск {:?} {}", t.elapsed(), r["error"]);
+        let rec = d.traced().await;
+        println!("запись {rec}");
+        let t = Instant::now();
+        d.measure(false).await.unwrap();
+        let c = d.covered().await.unwrap();
+        println!("строки {:?} {c}", t.elapsed());
+        let list = rec["list"].as_array().unwrap();
+        let last = |n: &str| list.iter().rev().find_map(|r| r["v"].as_array()?.iter().find(|v| v[0] == n).map(|v| v[2].clone())).unwrap();
+        assert_eq!(last("Сумма"), "540");
+        assert!(list.iter().any(|r| r["t"] == calc && r["now"] == true && r["v"][0][2] == "270"));
+        assert!(c.as_array().unwrap().iter().any(|m| m["title"] == calc) && c[0]["title"] == "" && c[0]["lines"].as_array().unwrap().iter().any(|l| l[0] == 2 && l[1] == 3), "{c}");
+        // Фоновое задание. В общем сервере отладки его сеанс сначала не выбран.
+        d.points(vec![Point { title: calc.into(), line: row("Возврат Окр"), on: true, ..Default::default() }], Some(root.clone()), None, None).await.unwrap();
+        let bg = "П = Новый Массив;\nП.Добавить(200);\nП.Добавить(10);\nЗ = ФоновыеЗадания.Выполнить(\"РасчетЦен.ЦенаСоСкидкой\", П);\nЗ.ОжидатьЗавершения(4);";
+        let w = run(bg, vec![]);
+        if shared {
+            assert!(w.await.unwrap().unwrap()["error"].is_null());
+            assert!(d.state(0).await["stop"].is_null());
+        } else {
+            let v = stop().await;
+            println!("фоновое {} {}", v["stop"]["kind"], v["stands"]);
+            assert_eq!(v["stop"]["kind"], "Фоновое задание");
+            println!("параметр {:?} {:?}", d.code(0, "Цена").await, d.code(0, "Процент").await);
+            let n = v["stands"][0]["session"].as_u64().unwrap() as u32;
+            d.choose(n, false).await.unwrap();
+            assert!(d.state(0).await["stop"].is_null());
+            w.await.unwrap().unwrap();
+        }
+        d.points(vec![], Some(root.clone()), None, None).await.unwrap();
+        // Запросы, временные таблицы и значения кодом.
+        let code = "М = Новый МенеджерВременныхТаблиц;\nД = Новый Запрос(\"ВЫБРАТЬ 1 КАК А ПОМЕСТИТЬ Т1\");\nД.МенеджерВременныхТаблиц = М;\nД.Выполнить();\nЗ = Новый Запрос(\"ВЫБРАТЬ &П КАК А ПОМЕСТИТЬ ВТ; ВЫБРАТЬ А, \"\"х\"\" КАК Б ИЗ ВТ; УНИЧТОЖИТЬ ВТ\");\nЗ.УстановитьПараметр(\"П\", 5);\nБ = Новый Запрос(\"ВЫБРАТЬ Т1.А ИЗ Т1; ВЫБРАТЬ 3 КАК А ПОМЕСТИТЬ Т2\");\nБ.МенеджерВременныхТаблиц = М;\nТ = Новый ТаблицаЗначений;\nТ.Колонки.Добавить(\"Ц\");\nТ.Добавить().Ц = 3.25;\nС = Новый Структура(\"Дата, Ссылка, Список, Имя\", '20260102', Справочники.Номенклатура.ПустаяСсылка(), Новый Массив, \"а\"\"б\");\nС.Список.Добавить(1);\nВ1 = Новый Соответствие;\nВ1.Вставить(1, 2);\nР = 1;\nФ = Р;";
+        let w = run(code, at(16));
+        stop().await;
+        for n in ["З", "Б", "Д"] {
+            let t = Instant::now();
+            let q = d.query(0, &[n.into()]).await.unwrap();
+            println!("запрос {n} {:?} {q}", t.elapsed());
+            assert_eq!(q["left"], "");
+            assert!(q["parts"].as_array().unwrap().iter().all(|p| p["error"].is_null()), "{q}");
+        }
+        println!("таблицы {}", d.tables(0, &["М".into()]).await.unwrap());
+        assert_eq!(d.eval(0, &["М.Таблицы.Количество()".into()], "context").await.unwrap()["raw"], 1.0);
+        assert_eq!(d.eval(0, &["З.МенеджерВременныхТаблиц".into()], "context").await.unwrap()["type"], "Неопределено");
+        let mut made = String::new();
+        for n in ["Т", "С", "В1", "Р"] {
+            made += &d.code(0, n).await.unwrap().join("\n");
+            made += "\n";
+        }
+        println!("код\n{made}\nменеджер {:?}", d.code(0, "М").await);
+        d.go("go", "").await.unwrap();
+        w.await.unwrap().unwrap();
+        // Записанный код создаёт те же значения.
+        let r = run(&(made + "Итог = Строка(Т[0].Ц) + С.Имя + В1[1] + С.Список[0] + С.Дата;"), vec![]).await.unwrap().unwrap();
+        println!("обратно {}", r["vars"]);
+        assert!(r["error"].is_null() && r["vars"].to_string().contains("3,25а"), "{r}");
         con.close();
         d.close().await;
     }

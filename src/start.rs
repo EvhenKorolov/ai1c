@@ -68,6 +68,19 @@ fn target(base: &str) -> String {
     format!("/IBName {}{}", quoted(base), connect.unwrap_or_default())
 }
 
+/// Имя, под которым базу знает сервер отладки: у файловой оно общее, у серверной своё.
+pub fn alias(base: &str) -> String {
+    let connect = bases().into_iter().find(|b| b.name == base).map(|b| b.connect).unwrap_or_default();
+    reference(&connect).unwrap_or_else(|| "DefAlias".into())
+}
+
+fn reference(connect: &str) -> Option<String> {
+    connect.split(';').find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        (k.trim().eq_ignore_ascii_case("ref")).then(|| v.trim().trim_matches('"').to_owned())
+    })
+}
+
 /// Открыть базу. `exe`: чем, `mode`: DESIGNER или ENTERPRISE, `extra`: остальные ключи.
 pub fn launch(exe: &Path, mode: &str, base: &str, extra: &str) -> Result<(), String> {
     let exe = platform::starter(exe).unwrap_or_else(|| exe.to_owned());
@@ -211,6 +224,13 @@ pub fn keep(auto: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_base_for_debug_server() {
+        assert_eq!(reference("Srvr=\"srv:1541\";Ref=\"trade\";").as_deref(), Some("trade"));
+        assert_eq!(reference("File=\"C:\\bases\\ref=1\";"), None);
+    }
+
     #[test]
     fn reads_base_list() {
         let t = "\u{feff}[Торговля]\r\nConnect=File=\"C:\\Базы\\УТ\";\r\nID=1\r\nVersion=8.3.19\r\n[Папка]\r\nFolder=/\r\n[ЕРП]\r\nConnect=Srvr=\"app1\";Ref=\"erp\";\r\n";

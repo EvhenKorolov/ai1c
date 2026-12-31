@@ -342,6 +342,7 @@ const Craft = (() => {
   ];
   return {
     core: { mask, methods, extract, rename, align, turn: TURN, after, around, AROUND }, after, surround, convert,
+    askName,
     menu: btn => openMenu(btn, ['Изменить код', ...deeds(), 'Создать', ...items()]),
     // Для палитры: правки доступны, только когда код открыт.
     list: () => [...items(), ...(Code.shown() ? deeds() : [])],

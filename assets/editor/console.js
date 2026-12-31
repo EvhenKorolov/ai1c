@@ -17,14 +17,15 @@ const Base = (() => {
     if (now.state === 'on' && then) { const f = then; then = null; f(); }
     if (now.state !== 'none') timer = setTimeout(poll, now.state === 'wait' ? 700 : document.hidden ? 10000 : S.lite ? 5000 : 2500);
   }
-  async function open(name, after, dbg) {
+  // url: чужой сервер отладки, если подключаются к нему.
+  async function open(name, after, dbg, url = '') {
     keep = asking = false;
     debug = Boolean(dbg);
     then = after || null;
     const my = ++turn;
     now = { state: 'wait', base: name, seconds: 0 };
     tell();
-    try { await call('con.open', { name, debug }); if (my === turn) poll(); } catch (e) { if (my !== turn) return; now = { state: 'none', error: e.message }; then = null; tell(); alarm(`Не удалось открыть базу «${short(name)}». ${e.message}`); }
+    try { await call('con.open', { name, debug, server: url }); if (my === turn) poll(); } catch (e) { if (my !== turn) return; now = { state: 'none', error: e.message }; then = null; tell(); alarm(`Не удалось открыть базу «${short(name)}». ${e.message}`); }
   }
   async function drop() {
     clearTimeout(timer);
@@ -36,7 +37,7 @@ const Base = (() => {
   }
   const waits = () => `Открываю «${short(now.base)}», ${now.seconds || 0} с. ` + ((now.seconds || 0) < 40 ? 'Войдите в базу в окне 1С. Помощником можно пользоваться и дальше' : 'Если 1С показала ошибку, закройте её окно и нажмите «Отменить»');
   const waiting = () => now.state === 'wait' && el('div.running.basewait', {}, el('i.pulse', {}), el('span', { text: waits() }), el('button.small', { onclick: drop }, icon('stop', 14), 'Отменить'));
-  const choose = (btn, after, dbg) => pickBase(btn, dbg ? 'Открыть базу для отладки. Входите в неё сами, пароль помощник не видит' : 'Подключить базу. Входите в неё сами, пароль помощник не видит', name => open(name, after, dbg));
+  const choose = (btn, after, dbg, url) => pickBase(btn, dbg ? 'Открыть базу для отладки. Входите в неё сами, пароль помощник не видит' : 'Подключить базу. Входите в неё сами, пароль помощник не видит', name => open(name, after, dbg, url));
   const short = n => String(n || '').split('\\').filter(Boolean).at(-1) || '';
   function chip() {
     const on = now.state === 'on', wait = now.state === 'wait';
@@ -134,7 +135,7 @@ const Runner = (() => {
   let reveal = '';
   let state = 'idle', began = 0, result = null, form = null, risk = null, ran = null, dbg = null, tick, side = null, timed = localStorage.getItem('timed') === 'yes', agreed = '', halted = false, hot = false, warming;
   const atClient = plan => side === null ? plan.client : side;
-  const show = () => Code.panel(dbg && state === 'run' ? 'dbg' : 'run');
+  const show = () => Code.panel(dbg && !form && !risk && (state === 'run' || dbg.task && !result?.error) ? 'dbg' : 'run');
   const cell = v => el('span', { text: v });
   // how: запуск с отладкой, extra в нём строки, на которых остановиться один раз.
   async function start(btn, how) {
@@ -171,15 +172,16 @@ const Runner = (() => {
     clearInterval(tick);
     tick = setInterval(() => Code.rerun(), 500);
     show();
-    const kept = Base.keep();
+    const kept = Base.keep(), task = dbg?.task;
     // База может как раз узнавать состав функции.
     await Shapes.quiet();
-    try { if (halted) throw new Error('Запуск отменён, код не выполнялся'); result = await call('con.code', { text: c.text, line: c.at, args, rollback: !kept, limit: Base.limit(), timed: timed && !dbg, client: side, points: dbg ? Debug.own(c, dbg.extra) : undefined }); result.model = ran.model; result.saved = kept; if (result.error) trouble('', 'run'); }
+    try { if (halted) throw new Error('Запуск отменён, код не выполнялся'); await task?.before(c); result = await call('con.code', { text: c.text, line: c.at, args, rollback: !kept, limit: Base.limit(), timed: timed && !dbg, client: side, points: dbg ? Debug.own(c, dbg.extra) : undefined }); result.model = ran.model; result.saved = kept; if (result.error) trouble('', 'run'); }
     catch (e) { trouble(e.message, 'run'); result = { error: { text: e.message, line: null } }; }
     clearInterval(tick);
     state = 'idle';
     hot = true;
     if (dbg) Debug.ended();
+    if (task) await task.after(result, c).catch(e => Code.say(e.message, true));
     if (result.lines) { result.lines = result.lines.map(l => ({ ...l, line: l.line + c.from })).sort((a, b) => b.ms - a.ms || b.count - a.count); Code.times(result.lines); }
     if (result.error && result.error.line !== null) Code.fault({ line: result.error.line + c.from, col: result.error.col, text: result.error.text });
     show();

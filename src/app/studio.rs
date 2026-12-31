@@ -161,7 +161,7 @@ impl Shared {
             }
             "bases" => drop(self.rt.spawn_blocking(move || reply(Ok(crate::start::list())))),
             "con.open" => {
-                let (base, debug) = (text("name"), arg["debug"] == true);
+                let (base, debug, server) = (text("name"), arg["debug"] == true, text("server"));
                 self.rt.spawn(async move {
                     let run = async {
                         let host = me.dock.host().and_then(win::exe);
@@ -169,7 +169,13 @@ impl Shared {
                         if let Some(d) = me.console.debug() {
                             d.close().await;
                         }
-                        let session = if debug { Some(crate::debug::Session::start(&exe).await?) } else { None };
+                        let alias = crate::start::alias(&base);
+                        let session = match server.as_str() {
+                            _ if !debug => None,
+                            "" => Some(crate::debug::Session::start(&exe, &alias).await?),
+                            // Сервер отладки 1С, который указал человек.
+                            url => Some(crate::debug::Session::join(url, &alias).await?),
+                        };
                         tokio::task::spawn_blocking(move || me.console.open(&exe, &base, session)).await.map_err(|e| e.to_string())??;
                         Ok(Value::Null)
                     };
@@ -178,6 +184,10 @@ impl Shared {
             }
             "con.state" => {
                 let v = self.console.state();
+                if let (Some(n), Some(d)) = (v["about"]["session"].as_u64(), self.console.debug()) {
+                    let _in = self.rt.enter();
+                    d.mine(n as u32);
+                }
                 // База открылась поверх панели и кода. Она нужна открытой, но не на виду.
                 if v["fresh"] == true {
                     let front = win::foreground();
@@ -285,6 +295,15 @@ impl Shared {
                     self.rt.spawn_blocking(move || reply(crate::debug::source(&title, root.as_deref(), outer.as_deref()).map(|t| json!({"title": title, "text": t}))));
                     return;
                 }
+                if w == "dbg.danger" {
+                    let code = text("text");
+                    drop(self.rt.spawn_blocking(move || {
+                        let help = help::ready().unwrap_or_default();
+                        let s = crate::types::Scope::new(&code, &help, root.as_deref(), "");
+                        reply(Ok(crate::shape::danger(&s, &code).into()))
+                    }));
+                    return;
+                }
                 let Some(d) = self.console.debug() else { return reply(Err("База не открыта для отладки".into())) };
                 self.rt.spawn(async move {
                     let t = arg["text"].as_str().unwrap_or("");
@@ -303,6 +322,19 @@ impl Shared {
                             "dbg.pause" => d.pause().await?.into(),
                             "dbg.mute" => d.mute(arg["on"] == true).await?.into(),
                             "dbg.errors" => d.errors(arg["on"] == true, t).await?.into(),
+                            "dbg.session" => d.choose(arg["n"].as_u64().unwrap_or(0) as u32, arg["on"] == true).await?.into(),
+                            "dbg.turn" => {
+                                d.turn(arg["n"].as_u64().unwrap_or(0));
+                                Value::Null
+                            }
+                            "dbg.another" => tokio::task::spawn_blocking(move || me.console.another()).await.map_err(|e| e.to_string())??.into(),
+                            "dbg.measure" => d.measure(arg["on"] == true).await?.into(),
+                            "dbg.covered" => d.covered().await?,
+                            "dbg.trace" => d.trace(serde_json::from_value(arg["plan"].clone()).map_err(|e| e.to_string())?, root, outer).await?.into(),
+                            "dbg.traced" => d.traced().await,
+                            "dbg.query" => d.query(level, &path).await?,
+                            "dbg.tables" => d.tables(level, &path).await?,
+                            "dbg.code" => d.code(level, t).await?.into(),
                             "dbg.clear" => {
                                 d.clear();
                                 Value::Null

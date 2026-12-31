@@ -323,6 +323,13 @@ fn add(risk: &mut Vec<String>, what: &str) {
     }
 }
 
+/// То же для готового кода целиком, вместе с методами общих модулей, которые он вызывает.
+pub fn danger(s: &Scope, code: &str) -> Vec<String> {
+    let (mut seen, mut out) = (HashSet::new(), vec![]);
+    risks(s, code, &mut seen, &mut out);
+    out
+}
+
 /// Чего в этом коде нельзя выполнять без спроса. Безопасным считается только знакомое чтение:
 /// запись, проведение, удаление, файлы, внешние системы и всё непонятное ждут решения человека.
 fn risks(s: &Scope, code: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {

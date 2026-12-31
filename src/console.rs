@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant, SystemTime};
 
 const MODULE: &str = include_str!("../assets/console/Module.bsl");
-const VERSION: &str = "10";
+const VERSION: &str = "11";
 /// Код человека стоит в попытке, чтобы после ошибки показать, до чего дошли переменные.
 const TRY: &str = "Попытка ";
 const CATCH: &str = ";Исключение ИИ_Итог.Вставить(\"ИИ_Ошибка\", ПодробноеПредставлениеОшибки(ИнформацияОбОшибке())); КонецПопытки;\n";
@@ -105,6 +105,16 @@ impl Console {
         start::launch(exe, "ENTERPRISE", base, &format!("/Execute \"{}\" /C \"ai1c={}\"{}", bridge.display(), dir.display(), debug.as_ref().map_or(String::new(), |d| format!(" {}", d.keys()))))?;
         *self.link.lock().unwrap() = Some(Link { dir, exe: exe.to_owned(), base: base.to_owned(), since: Instant::now(), seen: false, looked: Instant::now(), ran: false, gone: Some(Instant::now()), debug });
         Ok(())
+    }
+
+    /// Ещё одно окно той же базы под отладкой, например под другим пользователем.
+    pub fn another(&self) -> Result<(), String> {
+        let (exe, base, d) = {
+            let l = self.link.lock().unwrap();
+            let l = l.as_ref().ok_or("База не подключена")?;
+            (l.exe.clone(), l.base.clone(), l.debug.clone().ok_or("База открыта без отладки")?)
+        };
+        start::launch(&exe, "ENTERPRISE", &base, &d.keys())
     }
 
     /// Сеанс отладки, если база открыта для неё.

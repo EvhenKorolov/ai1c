@@ -144,6 +144,8 @@ pub fn file(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/find.js" => f!("text/javascript; charset=utf-8", "editor/find.js"),
         "/slash.js" => f!("text/javascript; charset=utf-8", "editor/slash.js"),
         "/debug.js" => f!("text/javascript; charset=utf-8", "editor/debug.js"),
+        "/trace.js" => f!("text/javascript; charset=utf-8", "editor/trace.js"),
+        "/probe.js" => f!("text/javascript; charset=utf-8", "editor/probe.js"),
         "/near.js" => f!("text/javascript; charset=utf-8", "editor/near.js"),
         "/shape.js" => f!("text/javascript; charset=utf-8", "editor/shape.js"),
         "/craft.js" => f!("text/javascript; charset=utf-8", "editor/craft.js"),
@@ -268,7 +270,7 @@ mod tests {
     #[test]
     fn page_sends_known_types() {
         let known = include_str!("window.rs").to_lowercase();
-        for js in ["/chat.js", "/code.js", "/bsl.js", "/query.js", "/console.js", "/scheme.js", "/tools.js", "/past.js", "/audit.js", "/merge.js", "/journal.js", "/themes.js", "/palette.js", "/find.js", "/slash.js", "/writing.js", "/near.js", "/shape.js", "/fill.js", "/debug.js", "/craft.js", "/regex.js"] {
+        for js in ["/chat.js", "/code.js", "/bsl.js", "/query.js", "/console.js", "/scheme.js", "/tools.js", "/past.js", "/audit.js", "/merge.js", "/journal.js", "/themes.js", "/palette.js", "/find.js", "/slash.js", "/writing.js", "/near.js", "/shape.js", "/fill.js", "/debug.js", "/trace.js", "/probe.js", "/craft.js", "/regex.js"] {
             let text = String::from_utf8_lossy(file(js).unwrap().1).into_owned();
             for m in regex::Regex::new(r"send\(\{ type: '([a-z]+)'").unwrap().captures_iter(&text) {
                 assert!(regex::Regex::new(&format!(r"(?m)^    {}(,| \{{)", &m[1])).unwrap().is_match(&known), "{js}: {}", &m[1]);
