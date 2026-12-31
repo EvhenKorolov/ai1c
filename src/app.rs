@@ -183,6 +183,17 @@ enum Msg {
     Error(String),
 }
 
+/// Какие сочетания оказались заняты и что работает вместо них.
+fn swapped(want: &[&str; 2], now: &[String; 2]) -> Option<String> {
+    let say = |i: usize, what: &str| match now[i].as_str() {
+        k if k == want[i] => None,
+        "" => Some(format!("{} занимает другая программа, свободного сочетания для «{what}» не нашлось.", want[i])),
+        k => Some(format!("{} занимает другая программа. Чтобы {what}, нажимайте {k}.", want[i])),
+    };
+    let all: Vec<String> = [say(1, "перейти в чат"), say(0, "дополнить код")].into_iter().flatten().collect();
+    (!all.is_empty()).then(|| format!("{} Сочетания меняются в настройках: Клавиши", all.join(" ")))
+}
+
 pub struct Shared {
     pub dock: Arc<Dock>,
     pub rt: Runtime,
@@ -192,6 +203,8 @@ pub struct Shared {
     pop: Sender<Cmd>,
     completion: Mutex<Option<AbortHandle>>,
     pub console: crate::console::Console,
+    /// Сочетания, которые сейчас работают в конфигураторе: дополнение и чат.
+    pub keys: Mutex<[String; 2]>,
     /// Дополнение в редакторе панели.
     ghost: Mutex<Option<AbortHandle>>,
     engine: Engine,
@@ -211,6 +224,7 @@ impl Shared {
             pop,
             completion: Mutex::new(None),
             console: Default::default(),
+            keys: Default::default(),
             ghost: Mutex::new(None),
             engine: Engine::new(),
             checker: Checker::default(),
@@ -300,6 +314,19 @@ impl Shared {
             Key::Focus => {
                 let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(self.dock.panel().h()) };
                 self.send(Ev::FocusInput);
+            }
+            Key::Keys(now) => {
+                let mut c = self.cfg.lock().unwrap();
+                let news = swapped(&[&c.key_complete, &c.key_chat], &now);
+                let mark = now.join(" ");
+                *self.keys.lock().unwrap() = now;
+                // О замене говорим один раз, а не при каждом переходе в конфигуратор.
+                if let Some(t) = news.filter(|_| c.keys_told != mark) {
+                    c.keys_told = mark;
+                    let _ = c.save();
+                    drop(c);
+                    self.send(Ev::Notice(t));
+                }
             }
         }
     }
@@ -667,8 +694,9 @@ impl App {
             }
             s.dock.run(|h| s.send(Ev::Host(h)));
         });
-        let (k, e) = (sh.clone(), sh.clone());
-        std::thread::spawn(move || popup::run(dock, prx, move |x| k.on_key(x), move |x| e.send(Ev::Notice(x))));
+        let (k, e, w) = (sh.clone(), sh.clone(), sh.clone());
+        let wanted = move || { let c = w.cfg.lock().unwrap(); [c.key_complete.clone(), c.key_chat.clone()] };
+        std::thread::spawn(move || popup::run(dock, prx, wanted, move |x| k.on_key(x), move |x| e.send(Ev::Notice(x))));
         let (m, d) = (sh.clone(), sh.dock.clone());
         std::thread::spawn(move || {
             let items: Vec<(&str, Pick)> = vec![
@@ -1643,7 +1671,9 @@ impl App {
         }
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            for (k, t) in [("Alt + \\", "дополнить код"), ("Alt + Q", "перейти сюда")] {
+            let keys = self.sh.keys.lock().unwrap().clone();
+            let or = |i: usize, k: &str| if keys[i].is_empty() { k.to_owned() } else { keys[i].replace('+', " + ") };
+            for (k, t) in [(or(0, "Alt + \\"), "дополнить код"), (or(1, "Alt + Q"), "перейти сюда")] {
                 Frame::new().fill(p.raised).corner_radius(5.0).inner_margin(Margin::symmetric(6, 2)).show(ui, |ui| ui.label(RichText::new(k).monospace().size(12.0)));
                 ui.label(small(t, &p));
                 ui.add_space(8.0);

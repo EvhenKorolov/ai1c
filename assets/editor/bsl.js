@@ -141,6 +141,8 @@ function hints(monaco, names) {
   L.registerSignatureHelpProvider('bsl', { signatureHelpTriggerCharacters: ['(', ','], provideSignatureHelp: async (model, pos) => signatureOf(await ask('signature', model, pos)) });
   L.registerHoverProvider('bsl', {
     async provideHover(model, pos) {
+      const live = await Debug.hover(model, pos);
+      if (live) return live;
       const v = await ask('hover', model, pos), w = model.getWordAtPosition(pos), d = w && !Outer.title(model) && Shapes.held(w.word, pos.lineNumber - 1);
       const look = d && { value: `[${d.text.replace(/[[\]]/g, '')}](command:ai1c.data?${encodeURIComponent(JSON.stringify([d.key]))})`, isTrusted: { enabledCommands: ['ai1c.data'] } };
       // Тип переменной неясен, а данные уже есть.

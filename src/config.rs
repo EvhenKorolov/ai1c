@@ -113,6 +113,11 @@ pub struct Config {
     pub auto: bool,
     /// Предложение включить это уже показано.
     pub auto_asked: bool,
+    /// Сочетания клавиш в конфигураторе: дополнить код и перейти в чат.
+    pub key_complete: String,
+    pub key_chat: String,
+    /// О какой замене занятых сочетаний уже сказано.
+    pub keys_told: String,
     /// Говорить об ошибках голосом.
     pub voice: bool,
     /// Кнопка запуска 1С в панели.
@@ -173,6 +178,9 @@ impl Default for Config {
             menu: true,
             auto: true,
             auto_asked: false,
+            key_complete: crate::popup::COMPLETE[0].into(),
+            key_chat: crate::popup::CHAT[0].into(),
+            keys_told: String::new(),
             voice: true,
             launch: true,
             platform: Default::default(),
@@ -196,7 +204,7 @@ impl Default for Config {
 }
 
 /// Что переносят на другой компьютер. Пути, экраны, ключ и выбор, куда уходит код, остаются своими.
-const SHARED: [&str; 16] = ["chat_model", "completion_model", "theme", "accent", "check", "mark", "mark_template", "style", "menu", "voice", "launch", "rules", "chat_font", "code_font", "commands", "server_ctx"];
+const SHARED: [&str; 18] = ["key_complete", "key_chat", "chat_model", "completion_model", "theme", "accent", "check", "mark", "mark_template", "style", "menu", "voice", "launch", "rules", "chat_font", "code_font", "commands", "server_ctx"];
 const SERVER: [&str; 2] = ["server_url", "server_model"];
 
 #[derive(Serialize, Deserialize)]

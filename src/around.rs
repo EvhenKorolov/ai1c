@@ -137,6 +137,11 @@ impl Outer {
     }
 }
 
+/// Файл, из которого обработку прочитали.
+pub fn file(at: &Path, id: &str) -> Option<PathBuf> {
+    source(&place(at, id)?).map(|s| s.file)
+}
+
 /// Файл изменился после чтения: вернуть его путь.
 pub fn stale(at: &Path, id: &str) -> Option<PathBuf> {
     let s = source(&place(at, id)?)?;

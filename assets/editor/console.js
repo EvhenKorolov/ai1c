@@ -1,7 +1,7 @@
 // Консоль: подключение к базе, выполнение кода и запросов, таблица результата.
 'use strict';
 const Base = (() => {
-  let now = { state: 'none' }, timer = null, then = null, limit = Number(localStorage.getItem('limit')) || 1000, keep = false, asking = false, turn = 0;
+  let now = { state: 'none' }, timer = null, then = null, limit = Number(localStorage.getItem('limit')) || 1000, keep = false, asking = false, turn = 0, debug = false;
   const heard = [];
   const tell = () => heard.forEach(f => f());
   async function poll() {
@@ -17,13 +17,14 @@ const Base = (() => {
     if (now.state === 'on' && then) { const f = then; then = null; f(); }
     if (now.state !== 'none') timer = setTimeout(poll, now.state === 'wait' ? 700 : document.hidden ? 10000 : S.lite ? 5000 : 2500);
   }
-  async function open(name, after) {
+  async function open(name, after, dbg) {
     keep = asking = false;
+    debug = Boolean(dbg);
     then = after || null;
     const my = ++turn;
     now = { state: 'wait', base: name, seconds: 0 };
     tell();
-    try { await call('con.open', { name }); if (my === turn) poll(); } catch (e) { if (my !== turn) return; now = { state: 'none', error: e.message }; then = null; tell(); alarm(`Не удалось открыть базу «${short(name)}». ${e.message}`); }
+    try { await call('con.open', { name, debug }); if (my === turn) poll(); } catch (e) { if (my !== turn) return; now = { state: 'none', error: e.message }; then = null; tell(); alarm(`Не удалось открыть базу «${short(name)}». ${e.message}`); }
   }
   async function drop() {
     clearTimeout(timer);
@@ -35,7 +36,7 @@ const Base = (() => {
   }
   const waits = () => `Открываю «${short(now.base)}», ${now.seconds || 0} с. ` + ((now.seconds || 0) < 40 ? 'Войдите в базу в окне 1С. Помощником можно пользоваться и дальше' : 'Если 1С показала ошибку, закройте её окно и нажмите «Отменить»');
   const waiting = () => now.state === 'wait' && el('div.running.basewait', {}, el('i.pulse', {}), el('span', { text: waits() }), el('button.small', { onclick: drop }, icon('stop', 14), 'Отменить'));
-  const choose = (btn, after) => pickBase(btn, 'Подключить базу. Входите в неё сами, пароль помощник не видит', name => open(name, after));
+  const choose = (btn, after, dbg) => pickBase(btn, dbg ? 'Открыть базу для отладки. Входите в неё сами, пароль помощник не видит' : 'Подключить базу. Входите в неё сами, пароль помощник не видит', name => open(name, after, dbg));
   const short = n => String(n || '').split('\\').filter(Boolean).at(-1) || '';
   function chip() {
     const on = now.state === 'on', wait = now.state === 'wait';
@@ -66,9 +67,16 @@ const Base = (() => {
   return {
     server, chip, guard, question, waiting, lim, past, files, remember, choose, on: () => now.state === 'on', opening: () => now.state === 'wait' && waits(), drop, working: () => now.state === 'on' && now.working, name: () => short(now.base), error: () => now.error, keep: () => keep, limit: () => limit,
     heard: f => heard.push(f),
-    again: () => now.base && open(now.base),
+    again: () => now.base && open(now.base, null, debug), debug: () => now.state === 'on' && now.debug === true,
     // Выполнить, когда база подключена. Если нет, сначала предложить её выбрать.
-    need(btn, f) { if (now.state === 'on') f(); else if (now.state === 'wait') then = f; else choose(btn, f); },
+    // dbg: база должна быть открыта для отладки.
+    need(btn, f, dbg) {
+      if (now.state === 'on' && (!dbg || now.debug)) return f();
+      if (now.state === 'wait' && (!dbg || debug)) { then = f; return; }
+      if (now.state === 'none') return choose(btn, f, dbg);
+      const name = now.base;
+      openMenu(btn, [`База «${short(name)}» открыта без отладки`, ['bug', 'Открыть её ещё раз для отладки', 'Появится новое окно 1С. Прежнее можно закрыть', () => open(name, f, true)], ['arrows', 'Другая база', '', () => setTimeout(() => choose(btn, f, true), 150)]]);
+    },
   };
 })();
 
@@ -95,7 +103,7 @@ function grid(t, name = 'Результат') {
   function draw() {
     const l = list();
     table.replaceChildren(el('thead', {}, el('tr', {}, el('th.n', { text: '#' }), ...t.columns.map((c, i) => el('th', { 'aria-sort': sort === i ? (down ? 'descending' : 'ascending') : 'none' }, el('button', { title: c.type ? `Тип: ${c.type}` : '', onclick: () => { if (sort === i && down) { sort = -1; down = false; } else { down = sort === i; sort = i; } draw(); } }, c.name, sort === i ? (down ? ' ↓' : ' ↑') : ''))))),
-      el('tbody', {}, ...l.slice(0, shown).map(([r, level], k) => el('tr' + (level > 0 ? '.sum' : ''), {}, el('td.n', { text: k + 1 }), ...r.map((v, i) => el('td' + (typeof v === 'number' ? '.num' : v === null || v?.z ? '.nil' : ''), { text: plain(v), title: plain(v).length > 40 ? plain(v) : '', style: i === 0 && level ? `padding-left:${8 + (Math.abs(level) - 1) * 16}px` : '' }))))),
+      el('tbody', {}, ...l.slice(0, shown).map(([r, level], k) => el('tr' + (level > 0 ? '.sum' : ''), {}, t.pick ? el('td.n', {}, el('button', { title: 'Раскрыть строку', onclick: () => t.pick(t.rows.indexOf(r)) }, String(k + 1))) : el('td.n', { text: k + 1 }), ...r.map((v, i) => el('td' + (typeof v === 'number' ? '.num' : v === null || v?.z ? '.nil' : ''), { text: plain(v), title: plain(v).length > 40 ? plain(v) : '', style: i === 0 && level ? `padding-left:${8 + (Math.abs(level) - 1) * 16}px` : '' }))))),
       number.some(Boolean) && l.length > 1 ? el('tfoot', {}, el('tr', {}, el('td.n', { text: 'Σ' }), ...t.columns.map((_, i) => el('td.num', { text: number[i] ? Math.round(l.reduce((s, [r, lv]) => s + (lv > 0 ? 0 : key(r[i]) || 0), 0) * 1e6) / 1e6 : '' })))) : '');
     table.querySelectorAll('tfoot .num').forEach(c => { if (c.textContent) c.textContent = Number(c.textContent).toLocaleString('ru', { maximumFractionDigits: 6 }); });
     const all = t.total ?? t.rows.length;
@@ -123,15 +131,18 @@ function valueView(v, open) {
 
 // ---------- запуск кода ----------
 const Runner = (() => {
-  let state = 'idle', began = 0, result = null, form = null, risk = null, ran = null, tick, side = null, timed = localStorage.getItem('timed') === 'yes', agreed = '', halted = false, hot = false, warming;
+  let reveal = '';
+  let state = 'idle', began = 0, result = null, form = null, risk = null, ran = null, dbg = null, tick, side = null, timed = localStorage.getItem('timed') === 'yes', agreed = '', halted = false, hot = false, warming;
   const atClient = plan => side === null ? plan.client : side;
-  const show = () => Code.panel('run');
+  const show = () => Code.panel(dbg && state === 'run' ? 'dbg' : 'run');
   const cell = v => el('span', { text: v });
-  async function start(btn) {
+  // how: запуск с отладкой, extra в нём строки, на которых остановиться один раз.
+  async function start(btn, how) {
     if (state === 'run') { halted = true; return call('con.stop'); }
     const c = Code.piece1();
     if (!c.text.trim()) return Code.say('Выполнять нечего: напишите код', true);
-    Base.need(btn, () => prepare(c));
+    dbg = how || null;
+    Base.need(btn, () => prepare(c), Boolean(dbg));
     show();
   }
   async function prepare(c) {
@@ -152,7 +163,8 @@ const Runner = (() => {
     form = risk = null;
     if (atClient(plan)) agreed = Base.name();
     halted = false;
-    state = 'run'; began = Date.now(); result = null; ran = c;
+    state = 'run'; began = Date.now(); result = null; ran = { ...c, model: Code.editor().getModel() };
+    reveal = '';
     Code.fault(null);
     Code.times(null);
     Base.remember('code', c.text);
@@ -162,11 +174,12 @@ const Runner = (() => {
     const kept = Base.keep();
     // База может как раз узнавать состав функции.
     await Shapes.quiet();
-    try { if (halted) throw new Error('Запуск отменён, код не выполнялся'); result = await call('con.code', { text: c.text, line: c.at, args, rollback: !kept, limit: Base.limit(), timed, client: side }); result.saved = kept; if (result.error) trouble('', 'run'); }
+    try { if (halted) throw new Error('Запуск отменён, код не выполнялся'); result = await call('con.code', { text: c.text, line: c.at, args, rollback: !kept, limit: Base.limit(), timed: timed && !dbg, client: side, points: dbg ? Debug.own(c, dbg.extra) : undefined }); result.model = ran.model; result.saved = kept; if (result.error) trouble('', 'run'); }
     catch (e) { trouble(e.message, 'run'); result = { error: { text: e.message, line: null } }; }
     clearInterval(tick);
     state = 'idle';
     hot = true;
+    if (dbg) Debug.ended();
     if (result.lines) { result.lines = result.lines.map(l => ({ ...l, line: l.line + c.from })).sort((a, b) => b.ms - a.ms || b.count - a.count); Code.times(result.lines); }
     if (result.error && result.error.line !== null) Code.fault({ line: result.error.line + c.from, col: result.error.col, text: result.error.text });
     show();
@@ -209,10 +222,20 @@ const Runner = (() => {
       if (r.ms !== undefined) out.push(el('p.fact', { text: `${r.error ? 'Остановлено' : 'Выполнено'} за ${spent(r.ms)}${r.client ? ' на клиенте' : ''}. ${r.client ? 'Отката на клиенте нет.' : r.kept ? 'Код сам завершил транзакцию, поэтому его изменения остались в базе.' : r.saved ? (r.open ? 'Код не закрыл свою транзакцию, её изменения отменены.' : 'Изменения сохранены в базе.') : 'Изменения в базе отменены.'}` }));
       if (r.lines?.length) out.push(times(r.lines));
       if (r.messages?.length) out.push(el('h4', { text: 'Сообщения' }), el('pre.says', { text: r.messages.join('\n') }));
-      if (r.vars?.length) out.push(el('h4', { text: 'Переменные' }), ...r.vars.map((v, i) => valueView(v, i === 0 && Boolean(v.columns || v.items))));
+      if (r.vars?.length) out.push(el('h4', { text: 'Переменные' }), ...r.vars.map((v, i) => valueView(v, reveal ? v.name.toLowerCase() === reveal : i === 0 && Boolean(v.columns || v.items))));
     } else if (!form && !risk && !out.some(Boolean)) out.push(Base.error() ? el('div.fail', {}, icon('error', 16), el('pre', { text: Base.error() })) : el('p', { text: 'Ctrl+Enter выполняет выделенные строки, весь код или процедуру под курсором. Методы с &НаКлиенте работают на клиенте 1С, остальное на сервере. Здесь появятся сообщения, значения переменных и ошибки.' }));
     return out.filter(Boolean);
   }
   Base.heard(() => Code.rerun());
-  return { start, warm, body, busy: () => state === 'run', head: () => [Base.chip(), Base.guard(), sides(), meter(), Base.lim(() => Code.refresh()), Base.past('code', t => Code.put(t))] };
+  return { start, warm, body,
+    // Показать переменную прошлого запуска, если она в нём есть.
+    reveal(name, model) {
+      const low = name.toLowerCase();
+      if (state === 'run' || result?.model !== model || !result.vars?.some(v => v.name.toLowerCase() === low)) return false;
+      reveal = low;
+      show();
+      [...document.querySelectorAll('#problems .var b')].find(b => b.textContent.toLowerCase() === low)?.scrollIntoView({ block: 'center' });
+      return true;
+    },
+    busy: () => state === 'run', head: () => [Base.chip(), Base.guard(), sides(), meter(), Base.lim(() => Code.refresh()), Base.past('code', t => Code.put(t))] };
 })();

@@ -7,6 +7,7 @@ mod audit;
 mod bsl;
 mod config;
 mod console;
+mod debug;
 mod edit;
 mod editor;
 mod engine;

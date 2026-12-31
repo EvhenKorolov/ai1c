@@ -923,7 +923,7 @@ pub mod tests {
         let code = format!("Функция Данные(П, ДатаС)\n\t{part}.Добавить();\n\tП2 = Объект.{attr};\n\tЗапрос = Новый Запрос;\n\tЗапрос.Текст = \"ВЫБРАТЬ 1 КАК Код, \"\"а\"\" КАК Имя, ДАТАВРЕМЯ(2020,1,1) \" + \"КАК Срок\";\n\tВозврат Запрос.Выполнить().Выгрузить();\nКонецФункции\nФункция Вложенное()\n\tМ = Новый Массив;\n\tС = Новый Структура;\n\tС.Вставить(\"Ставка\" + 1, 5);\n\tС.Вставить(\"Таблица\", Данные(1, '20200101'));\n\tМ.Добавить(С);\n\tВозврат ОбщееЧто(М);\nКонецФункции\nФункция ОбщееЧто(М)\n\tВозврат М;\nКонецФункции\nФункция Плохая()\n\tА = 1 / 0;\n\tВозврат ОбщееЧто(А);\nКонецФункции\nПроцедура Главная()\n\tТЗ = Данные({attr}, ДатаНачала);\n\tДля Каждого Стр Из ТЗ Цикл\n\t\tСтр.\n\tКонецЦикла;\n\tДля Каждого Эл Из Вложенное() Цикл\n\t\tЭл.\n\tКонецЦикла;\n\tБ = Плохая().Поле;\nКонецПроцедуры\n");
         let scope = || Scope::new(&code, &help, Some(&root), "модуль").within(outer.clone());
         let c = crate::console::Console::default();
-        c.open(&exe, &std::env::var("AI1C_BASE").unwrap()).unwrap();
+        c.open(&exe, &std::env::var("AI1C_BASE").unwrap(), None).unwrap();
         let t = std::time::Instant::now();
         while c.state()["state"] != "on" {
             assert!(t.elapsed().as_secs() < 60, "{}", c.state());
@@ -981,7 +981,7 @@ pub mod tests {
         let scope = || Scope::new(code, &help, None, "Внешняя обработка ПробаФормы: Модуль объекта").within(outer.clone());
         let data = || wants(&scope()).into_iter().find(|w| w.name == "Данные").unwrap();
         let c = crate::console::Console::default();
-        c.open(&exe, &std::env::var("AI1C_BASE").unwrap()).unwrap();
+        c.open(&exe, &std::env::var("AI1C_BASE").unwrap(), None).unwrap();
         let t = std::time::Instant::now();
         while c.state()["state"] != "on" {
             assert!(t.elapsed().as_secs() < 60, "{}", c.state());
@@ -992,7 +992,7 @@ pub mod tests {
         assert!(c.form(false, &about, None).await.unwrap().is_none());
         let t = std::time::Instant::now();
         // Прошлый код ещё идёт: форма ждёт его, и ожидание можно отменить.
-        let run = crate::console::Run { text: "К = ТекущаяДата() + 9;\nПока ТекущаяДата() < К Цикл\nКонецЦикла;".into(), at: 0, args: vec![], rollback: true, limit: 1, timed: false, client: None };
+        let run = crate::console::Run { text: "К = ТекущаяДата() + 9;\nПока ТекущаяДата() < К Цикл\nКонецЦикла;".into(), at: 0, args: vec![], rollback: true, limit: 1, timed: false, client: None, debug: None };
         let stop = |ms: u64| { let c = &c; async move { tokio::time::sleep(std::time::Duration::from_millis(ms)).await; c.stop_waiting(); } };
         assert!(tokio::join!(c.code(None, run), stop(1500)).0.is_err());
         assert!(tokio::join!(c.form(true, &about, file.clone()), stop(1500)).0.is_err_and(|e| e.contains("остановлено")));
@@ -1044,7 +1044,7 @@ pub mod tests {
         let w = wants(&scope()).into_iter().find(|w| w.name == "Разобрать").unwrap();
         assert!(w.risk.is_empty(), "{:?}", w.risk);
         let c = crate::console::Console::default();
-        c.open(&exe, &std::env::var("AI1C_BASE").unwrap()).unwrap();
+        c.open(&exe, &std::env::var("AI1C_BASE").unwrap(), None).unwrap();
         let t = std::time::Instant::now();
         while c.state()["state"] != "on" {
             assert!(t.elapsed().as_secs() < 60, "{}", c.state());

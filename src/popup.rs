@@ -30,7 +30,13 @@ pub enum Key {
     Focus,
     Accept(String),
     Cancel,
+    /// Какие сочетания удалось занять на самом деле: дополнение и чат. Пусто, если свободных нет.
+    Keys([String; 2]),
 }
+
+/// Сочетания на выбор. Первое обычное, следующие берём, когда прошлое занято другой программой.
+pub const COMPLETE: [&str; 4] = ["Alt+\\", "Ctrl+Alt+\\", "Alt+Shift+\\", "Ctrl+Alt+Space"];
+pub const CHAT: [&str; 5] = ["Alt+Q", "Ctrl+Alt+Q", "Alt+Shift+Q", "Alt+F1", "Ctrl+Alt+F1"];
 
 const ID_COMPLETE: i32 = 1;
 const ID_FOCUS: i32 = 2;
@@ -121,6 +127,33 @@ fn place(popup: HWND, host: Win) {
     }
 }
 
+/// «Ctrl+Alt+Q» в то, что понимает Windows.
+fn parse(keys: &str) -> Option<(HOT_KEY_MODIFIERS, VIRTUAL_KEY)> {
+    let (mods, key) = keys.rsplit_once('+')?;
+    let mut m = HOT_KEY_MODIFIERS(0);
+    for w in mods.split('+') {
+        m |= match w {
+            "Alt" => MOD_ALT,
+            "Ctrl" => MOD_CONTROL,
+            "Shift" => MOD_SHIFT,
+            _ => return None,
+        };
+    }
+    let k = match key {
+        "\\" => VK_OEM_5,
+        "Space" => VK_SPACE,
+        "F1" => VK_F1,
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_uppercase() => VIRTUAL_KEY(k.as_bytes()[0] as u16),
+        _ => return None,
+    };
+    Some((m, k))
+}
+
+/// Занять выбранное сочетание, а если оно чужое, первое свободное из списка.
+fn take(want: &str, list: &[&str], mut free: impl FnMut(&str) -> bool) -> String {
+    std::iter::once(want).chain(list.iter().copied().filter(|k| *k != want)).find(|k| free(k)).unwrap_or("").to_owned()
+}
+
 fn hotkey(id: i32, mods: HOT_KEY_MODIFIERS, vk: VIRTUAL_KEY, on: bool) -> bool {
     unsafe {
         if on { RegisterHotKey(None, id, mods | MOD_NOREPEAT, vk.0 as u32).is_ok() } else { UnregisterHotKey(None, id).is_ok() }
@@ -128,7 +161,7 @@ fn hotkey(id: i32, mods: HOT_KEY_MODIFIERS, vk: VIRTUAL_KEY, on: bool) -> bool {
 }
 
 /// Поток подсказки. `on_key` вызывается в этом же потоке и не должен блокировать.
-pub fn run(dock: Arc<Dock>, rx: Receiver<Cmd>, on_key: impl Fn(Key), on_error: impl Fn(String)) {
+pub fn run(dock: Arc<Dock>, rx: Receiver<Cmd>, wanted: impl Fn() -> [String; 2], on_key: impl Fn(Key), on_error: impl Fn(String)) {
     let popup = unsafe {
         let inst = GetModuleHandleW(None).unwrap_or_default();
         let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst.into(), lpszClassName: w!("Ai1cPopup"), ..Default::default() };
@@ -138,7 +171,8 @@ pub fn run(dock: Arc<Dock>, rx: Receiver<Cmd>, on_key: impl Fn(Key), on_error: i
             Err(e) => return on_error(format!("Не удалось создать окно подсказки: {e}")),
         }
     };
-    let (mut main_on, mut tab_on, mut esc_on, mut warned) = (false, false, false, false);
+    let (mut main_on, mut tab_on, mut esc_on) = (false, false, false);
+    let mut asked: [String; 2] = Default::default();
     let mut shown = false;
     let mut anchor = None;
     let mut expires: Option<Instant> = None;
@@ -203,12 +237,16 @@ pub fn run(dock: Arc<Dock>, rx: Receiver<Cmd>, on_key: impl Fn(Key), on_error: i
             let _ = unsafe { ShowWindow(popup, SW_HIDE) };
         }
         let want_tab = shown && VIEW.with_borrow(|v| v.suggestion);
-        if active != main_on {
-            let a = hotkey(ID_COMPLETE, MOD_ALT, VK_OEM_5, active);
-            let b = hotkey(ID_FOCUS, MOD_ALT, VK_Q, active);
-            if active && !(a && b) && !warned {
-                warned = true;
-                on_error(format!("Сочетание {} занято другой программой", if a { "Alt+Q" } else if b { "Alt+\\" } else { "Alt+\\ и Alt+Q" }));
+        let want = if active { wanted() } else { Default::default() };
+        if active != main_on || active && want != asked {
+            if main_on {
+                hotkey(ID_COMPLETE, MOD_ALT, VK_OEM_5, false);
+                hotkey(ID_FOCUS, MOD_ALT, VK_Q, false);
+            }
+            if active {
+                let get = |id: i32, want: &str, list: &[&str]| take(want, list, |k| parse(k).is_some_and(|(m, v)| hotkey(id, m, v, true)));
+                on_key(Key::Keys([get(ID_COMPLETE, &want[0], &COMPLETE), get(ID_FOCUS, &want[1], &CHAT)]));
+                asked = want;
             }
             main_on = active;
         }
@@ -222,5 +260,22 @@ pub fn run(dock: Arc<Dock>, rx: Receiver<Cmd>, on_key: impl Fn(Key), on_error: i
         }
         // Сочетание клавиш будит поток сразу, а без подсказки на экране проверять остальное можно реже.
         unsafe { MsgWaitForMultipleObjectsEx(None, if shown { 15 } else if active { 40 } else { 120 }, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn finds_free_keys() {
+        for k in COMPLETE.iter().chain(&CHAT) {
+            assert!(parse(k).is_some(), "{k}");
+        }
+        assert_eq!(parse("Ctrl+Alt+Q"), Some((MOD_CONTROL | MOD_ALT, VK_Q)));
+        assert_eq!((parse("Q"), parse("Win+Q"), parse("Alt+Ы")), (None, None, None));
+        // Выбранное первым, занятое пропускаем, без свободных пусто.
+        assert_eq!(take("Alt+Shift+Q", &CHAT, |_| true), "Alt+Shift+Q");
+        assert_eq!(take("Alt+Q", &CHAT, |k| k != "Alt+Q"), "Ctrl+Alt+Q");
+        assert_eq!(take("Alt+Q", &CHAT, |_| false), "");
     }
 }

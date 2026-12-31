@@ -255,7 +255,7 @@ impl App {
             "offer": self.offer().map(|(id, text, yes)| json!({"id": id, "text": text, "yes": yes})),
             "load": self.load.as_ref().map(|(m, _, s)| json!({"name": m.name, "text": crate::settings::step(s)})),
             "chat": self.chat, "history": c.history,
-            "fonts": [c.chat_font, c.code_font], "accent": c.accent, "lite": c.lite(), "tour": !c.toured,
+            "fonts": [c.chat_font, c.code_font], "accent": c.accent, "lite": c.lite(), "tour": !c.toured, "keys": *self.sh.keys.lock().unwrap(),
             "commands": c.commands,
             "intent": intent, "version": env!("CARGO_PKG_VERSION"),
             "attached": self.attached.iter().map(|a| json!({"title": a.title, "lines": a.text.lines().count(), "chars": a.text.chars().count()})).collect::<Vec<_>>(),

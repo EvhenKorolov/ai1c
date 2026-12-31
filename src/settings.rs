@@ -501,7 +501,7 @@ impl App {
                         Tab::Commands => commands_tab(ui, &mut c),
                         Tab::Edits => edits_tab(ui, &mut c),
                         Tab::Update => self.update_tab(ui, &mut c),
-                        Tab::Keys => keys_tab(ui, &mut c),
+                        Tab::Keys => keys_tab(ui, &mut c, &self.sh.keys.lock().unwrap()),
                     }
                 });
             });
@@ -980,7 +980,7 @@ fn choose_screens(ui: &mut Ui, c: &mut Config, dock: &win::Dock) {
     dock.again.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-fn keys_tab(ui: &mut Ui, c: &mut Config) {
+fn keys_tab(ui: &mut Ui, c: &mut Config, now: &[String; 2]) {
     let p = look::pal(ui);
     let list = |ui: &mut Ui, keys: &[(&str, &str)]| {
         for (k, what) in keys {
@@ -994,9 +994,58 @@ fn keys_tab(ui: &mut Ui, c: &mut Config) {
     };
     look::group(ui, "В конфигураторе", |ui| {
         look::switch(ui, "Меню по Ctrl и правой кнопке мыши", "Меню помощника в редакторе модуля", &mut c.menu, true);
-        list(ui, &[("Alt + \\", "Дополнить код у каретки"), ("Tab", "Вставить подсказку"), ("Esc", "Закрыть подсказку"), ("Alt + Q", "Перейти в чат"), ("Ctrl + Z", "Отменить вставку в модуле")]);
+        for (i, (title, value, all)) in [("Дополнить код у каретки", &mut c.key_complete, &crate::popup::COMPLETE[..]), ("Перейти в чат", &mut c.key_chat, &crate::popup::CHAT[..])].into_iter().enumerate() {
+            let hint = match now[i].as_str() {
+                k if k.is_empty() || k == value => String::new(),
+                k => format!("{value} занимает другая программа, сейчас работает {k}"),
+            };
+            look::setting(ui, title, &hint, |ui| {
+                egui::ComboBox::from_id_salt(title).width(150.0).selected_text(value.replace('+', " + ")).show_ui(ui, |ui| {
+                    for k in all {
+                        ui.selectable_value(value, (*k).to_owned(), k.replace('+', " + "));
+                    }
+                });
+            });
+        }
+        list(ui, &[("Tab", "Вставить подсказку"), ("Esc", "Закрыть подсказку"), ("Ctrl + Z", "Отменить вставку в модуле")]);
     });
-    look::group(ui, "В панели", |ui| {
-        list(ui, &[("Enter", "Отправить вопрос"), ("Shift + Enter", "Новая строка"), ("↑", "Вернуть прошлый вопрос в пустое поле"), ("Ctrl + Shift + P", "Найти действие, метод или объект"), ("Ctrl + I", "Изменить код с помощником"), ("Ctrl + PgUp / PgDn", "Соседняя вкладка кода"), ("Ctrl + Enter", "Выполнить код или запрос в базе"), ("Ctrl + F1", "Справка по слову под курсором"), ("Ctrl + Alt + P", "Список методов")]);
+    look::group(ui, "В чате", |ui| {
+        list(ui, &[("Enter", "Отправить вопрос"), ("Shift + Enter", "Новая строка"), ("↑", "Вернуть прошлый вопрос в пустое поле"), ("Ctrl + Shift + P", "Найти действие, метод или объект")]);
+    });
+    look::group(ui, "В редакторе кода", |ui| {
+        list(
+            ui,
+            &[
+                ("Ctrl + Enter", "Выполнить код или запрос в базе"),
+                ("F12", "Перейти к определению"),
+                ("Alt + F12", "Показать определение на месте"),
+                ("Shift + F12", "Где используется"),
+                ("Alt + ←", "Вернуться назад"),
+                ("Ctrl + Alt + P", "Список методов"),
+                ("Ctrl + F1", "Справка по слову под курсором"),
+                ("Ctrl + I", "Изменить код с помощником"),
+                ("Alt + F9", "Посмотреть содержимое переменной"),
+                ("F2", "Следующая закладка"),
+                ("Alt + F2", "Поставить закладку"),
+                ("Shift + F6", "Переименовать"),
+                ("Ctrl + PgUp / PgDn", "Соседняя вкладка кода"),
+            ],
+        );
+    });
+    look::group(ui, "Отладка", |ui| {
+        list(
+            ui,
+            &[
+                ("F5", "Начать отладку или продолжить"),
+                ("F9", "Точка останова"),
+                ("Ctrl + F9", "Условие, счётчик и запись в журнал"),
+                ("F10", "Шагнуть через"),
+                ("F11", "Шагнуть в метод"),
+                ("Shift + F11", "Шагнуть из метода"),
+                ("Shift + F10", "Идти до курсора"),
+                ("Shift + F9", "Вычислить выражение"),
+                ("Shift + F5", "Закончить отладку"),
+            ],
+        );
     });
 }

@@ -161,10 +161,19 @@ impl Shared {
             }
             "bases" => drop(self.rt.spawn_blocking(move || reply(Ok(crate::start::list())))),
             "con.open" => {
-                let base = text("name");
-                self.rt.spawn_blocking(move || {
-                    let exe = crate::start::platform(&base, me.dock.host().and_then(win::exe)).ok_or(crate::platform::NONE.to_owned());
-                    reply(exe.and_then(|e| me.console.open(&e, &base)).map(|_| Value::Null));
+                let (base, debug) = (text("name"), arg["debug"] == true);
+                self.rt.spawn(async move {
+                    let run = async {
+                        let host = me.dock.host().and_then(win::exe);
+                        let exe = crate::start::platform(&base, host).ok_or(crate::platform::NONE)?;
+                        if let Some(d) = me.console.debug() {
+                            d.close().await;
+                        }
+                        let session = if debug { Some(crate::debug::Session::start(&exe).await?) } else { None };
+                        tokio::task::spawn_blocking(move || me.console.open(&exe, &base, session)).await.map_err(|e| e.to_string())??;
+                        Ok(Value::Null)
+                    };
+                    reply(run.await);
                 });
             }
             "con.state" => {
@@ -181,8 +190,11 @@ impl Shared {
                 reply(Ok(v));
             }
             "con.close" => {
-                self.rt.spawn_blocking(move || {
-                    me.console.close();
+                self.rt.spawn(async move {
+                    if let Some(d) = me.console.debug() {
+                        d.close().await;
+                    }
+                    let _ = tokio::task::spawn_blocking(move || me.console.close()).await;
                     reply(Ok(Value::Null));
                 });
             }
@@ -205,7 +217,7 @@ impl Shared {
                         "con.code" | "con.warm" => {
                             let args = arg["args"].as_array().into_iter().flatten().map(|a| a.as_str().unwrap_or("").to_owned()).collect();
                             // Без явного выключения изменения всегда откатываются.
-                            let run = crate::console::Run { text: t, at: arg["line"].as_u64().unwrap_or(0) as usize, args, rollback: arg["rollback"].as_bool().unwrap_or(true), limit, timed: arg["timed"] == true, client: arg["client"].as_bool() };
+                            let run = crate::console::Run { text: t, at: arg["line"].as_u64().unwrap_or(0) as usize, args, rollback: arg["rollback"].as_bool().unwrap_or(true), limit, timed: arg["timed"] == true, client: arg["client"].as_bool(), debug: arg["points"].is_array().then(|| serde_json::from_value(arg["points"].clone()).unwrap_or_default()) };
                             let exe = crate::onec::platform(me.dock.host().and_then(win::exe));
                             if what == "con.warm" { me.console.warm(exe, run).await } else { me.console.code(exe, run).await }
                         }
@@ -249,7 +261,7 @@ impl Shared {
                 self.rt.spawn(async move {
                     let run = async {
                         let list = tools::mentioned(arg["title"].as_str().unwrap_or(""), arg["text"].as_str().unwrap_or(""));
-                        let run = crate::console::Run { text: crate::meta::ask(&list), at: 0, args: vec![], rollback: true, limit: 1, timed: false, client: Some(false) };
+                        let run = crate::console::Run { text: crate::meta::ask(&list), at: 0, args: vec![], rollback: true, limit: 1, timed: false, client: Some(false), debug: None };
                         let v = me.console.code(None, run).await?;
                         let said = v["messages"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
                         tokio::task::spawn_blocking(move || crate::meta::learn(root.as_deref(), &said)).await.map_err(|e| e.to_string())?
@@ -259,6 +271,48 @@ impl Shared {
             }
             // Выполнить функцию ради состава её результата.
             // Значения для функций человек вводит на форме обработки в подключённой базе.
+            w if w.starts_with("dbg.") => {
+                let root = project_dir(&self.cfg.lock().unwrap()).and_then(|r| project::resolve(&r, "").ok());
+                let file = crate::around::file(&crate::around::folder(), &text("file"));
+                let outer = crate::around::get(&crate::around::folder(), &text("file"), root.as_deref()).map(|o| o.dir.clone());
+                if w == "dbg.front" {
+                    // Код встал: окно 1С при этом замерло, поэтому показываем своё.
+                    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(self.dock.panel().h()) };
+                    return reply(Ok(Value::Null));
+                }
+                if w == "dbg.source" {
+                    let title = text("title");
+                    self.rt.spawn_blocking(move || reply(crate::debug::source(&title, root.as_deref(), outer.as_deref()).map(|t| json!({"title": title, "text": t}))));
+                    return;
+                }
+                let Some(d) = self.console.debug() else { return reply(Err("База не открыта для отладки".into())) };
+                self.rt.spawn(async move {
+                    let t = arg["text"].as_str().unwrap_or("");
+                    let level = arg["level"].as_u64().unwrap_or(0) as usize;
+                    let path = arg["path"].as_array().cloned().unwrap_or_default();
+                    let point = |v: &Value| serde_json::from_value::<crate::debug::Point>(v.clone()).map_err(|e| e.to_string());
+                    let run = async {
+                        Ok(match what.as_str() {
+                            "dbg.wait" => d.state(arg["seen"].as_u64().unwrap_or(0)).await,
+                            "dbg.points" => d.points(arg["list"].as_array().into_iter().flatten().map(point).collect::<Result<_, _>>()?, root, outer, file).await?,
+                            "dbg.locals" => d.locals(level).await?,
+                            "dbg.eval" => d.eval(level, &path, match arg["view"].as_str() { Some("collection") => "collection", Some("enum") => "enum", _ => "context" }).await?,
+                            "dbg.set" => d.set(level, &path, t).await?,
+                            "dbg.go" => d.go(arg["how"].as_str().unwrap_or("go"), t).await?.into(),
+                            "dbg.to" => d.to(point(&arg["point"])?).await?.into(),
+                            "dbg.pause" => d.pause().await?.into(),
+                            "dbg.mute" => d.mute(arg["on"] == true).await?.into(),
+                            "dbg.errors" => d.errors(arg["on"] == true, t).await?.into(),
+                            "dbg.clear" => {
+                                d.clear();
+                                Value::Null
+                            }
+                            w => return Err(format!("Неизвестная просьба: {w}")),
+                        })
+                    };
+                    reply(run.await);
+                });
+            }
             "form.step" => reply(Ok(self.console.step().into())),
             // 1С после подключения свёрнута, а вопрос она задаёт в своём окне.
             "form.bring" => {

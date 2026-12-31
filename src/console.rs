@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant, SystemTime};
 
 const MODULE: &str = include_str!("../assets/console/Module.bsl");
-const VERSION: &str = "9";
+const VERSION: &str = "10";
 /// Код человека стоит в попытке, чтобы после ошибки показать, до чего дошли переменные.
 const TRY: &str = "Попытка ";
 const CATCH: &str = ";Исключение ИИ_Итог.Вставить(\"ИИ_Ошибка\", ПодробноеПредставлениеОшибки(ИнформацияОбОшибке())); КонецПопытки;\n";
@@ -28,6 +28,16 @@ struct Link {
     /// 1С запускалась и с какого времени её нет.
     ran: bool,
     gone: Option<Instant>,
+    /// База открыта для отладки.
+    debug: Option<std::sync::Arc<crate::debug::Session>>,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        if let Some(d) = &self.debug {
+            d.end("Базу закрыли, отладка закончена");
+        }
+    }
 }
 
 /// Почему ждать базу больше незачем. `gone`: сколько 1С нет на месте.
@@ -70,7 +80,7 @@ fn age(p: &Path) -> Option<Duration> {
 
 impl Console {
     /// Собрать посредника, если его ещё нет, и открыть базу в режиме предприятия.
-    pub fn open(&self, exe: &Path, base: &str) -> Result<(), String> {
+    pub fn open(&self, exe: &Path, base: &str, debug: Option<std::sync::Arc<crate::debug::Session>>) -> Result<(), String> {
         self.close();
         let turn = self.turn.load(SeqCst);
         let home = update::local().join("console");
@@ -92,9 +102,14 @@ impl Console {
             let _ = std::fs::remove_dir_all(&dir);
             return Err("Подключение отменено".into());
         }
-        start::launch(exe, "ENTERPRISE", base, &format!("/Execute \"{}\" /C \"ai1c={}\"", bridge.display(), dir.display()))?;
-        *self.link.lock().unwrap() = Some(Link { dir, exe: exe.to_owned(), base: base.to_owned(), since: Instant::now(), seen: false, looked: Instant::now(), ran: false, gone: Some(Instant::now()) });
+        start::launch(exe, "ENTERPRISE", base, &format!("/Execute \"{}\" /C \"ai1c={}\"{}", bridge.display(), dir.display(), debug.as_ref().map_or(String::new(), |d| format!(" {}", d.keys()))))?;
+        *self.link.lock().unwrap() = Some(Link { dir, exe: exe.to_owned(), base: base.to_owned(), since: Instant::now(), seen: false, looked: Instant::now(), ran: false, gone: Some(Instant::now()), debug });
         Ok(())
+    }
+
+    /// Сеанс отладки, если база открыта для неё.
+    pub fn debug(&self) -> Option<std::sync::Arc<crate::debug::Session>> {
+        self.link.lock().unwrap().as_ref()?.debug.clone()
     }
 
     fn dir(&self) -> Option<PathBuf> {
@@ -115,7 +130,7 @@ impl Console {
         }
         if dead || l.dir.join("closed.txt").exists() {
             let _ = std::fs::remove_dir_all(&l.dir);
-            let base = link.take().unwrap().base;
+            let base = link.take().unwrap().base.clone();
             self.planning.store(false, SeqCst);
             *self.late.lock().unwrap() = None;
             dbms::disable();
@@ -145,13 +160,13 @@ impl Console {
             }
             if let Some(why) = given_up(l.ran, l.gone.map(|g| g.elapsed())) {
                 let _ = std::fs::remove_dir_all(&l.dir);
-                let base = link.take().unwrap().base;
+                let base = link.take().unwrap().base.clone();
                 return json!({"state": "none", "failed": base, "why": why});
             }
         }
         match about {
-            Some(a) => json!({"state": "on", "base": l.base, "about": a, "working": working, "fresh": !std::mem::replace(&mut l.seen, true)}),
-            None => json!({"state": "wait", "base": l.base, "seconds": l.since.elapsed().as_secs()}),
+            Some(a) => json!({"state": "on", "debug": l.debug.is_some(), "base": l.base, "about": a, "working": working, "fresh": !std::mem::replace(&mut l.seen, true)}),
+            None => json!({"state": "wait", "debug": l.debug.is_some(), "base": l.base, "seconds": l.since.elapsed().as_secs()}),
         }
     }
 
@@ -167,7 +182,7 @@ impl Console {
             let _ = put(&l.dir, &format!("{}\r\nquit", self.n.fetch_add(1, SeqCst) + 1));
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(3));
-                let _ = std::fs::remove_dir_all(l.dir);
+                let _ = std::fs::remove_dir_all(&l.dir);
             });
         }
     }
@@ -234,6 +249,12 @@ impl Console {
             }
         }
     }
+}
+
+/// Номера обработки и её формы.
+fn numbers(files: &std::collections::BTreeMap<String, String>, name: &str) -> String {
+    let get = |p: String| files.get(&p).and_then(|x| Some(x.split_once("uuid=\"")?.1.split_once('"')?.0.to_owned())).unwrap_or_default();
+    format!("{} {}", get(format!("{name}.xml")), get(format!("{name}/Forms/Форма.xml")))
 }
 
 /// Записать задание целиком: посредник не должен увидеть половину файла.
@@ -536,6 +557,8 @@ pub struct Run {
     pub timed: bool,
     /// Выполнить в клиентском приложении. Без указания решает директива метода.
     pub client: Option<bool>,
+    /// Запуск для отладки и его точки останова.
+    pub debug: Option<Vec<crate::debug::Point>>,
 }
 
 impl Console {
@@ -549,8 +572,8 @@ impl Console {
     async fn prepare(&self, exe: Option<PathBuf>, r: &Run, turn: Option<u64>) -> Result<(Kind, Option<PathBuf>, bool), String> {
         let mut kind = plan(&r.text, r.at)?;
         let client = r.client.unwrap_or_else(|| client(&r.text, &kind));
-        if let (true, Kind::Text) = (client || r.timed, &kind) {
-            // Отметкам и клиенту нужен настоящий модуль.
+        if let (true, Kind::Text) = (client || r.timed || r.debug.is_some(), &kind) {
+            // Отметкам, клиенту и отладке нужен настоящий модуль.
             kind = Kind::Body(r.text.lines().position(plain).unwrap_or(0));
         }
         let mut file = None;
@@ -586,6 +609,8 @@ impl Console {
                 onec::assemble(&exe, &update::local().join("build"), &spec.name, &[], &to, |version| {
                     let mut f = onec::files(&spec, &Code::default(), version);
                     f.insert(if client { format!("{}/Forms/Форма/Ext/Form/Module.bsl", spec.name) } else { format!("{}/Ext/ObjectModule.bsl", spec.name) }, text.clone());
+                    // По номерам отладка узнаёт этот код в базе.
+                    let _ = std::fs::write(to.with_extension("id"), numbers(&f, &spec.name));
                     if client {
                         // Событиям формы в этом модуле отвечать нечем.
                         let events = regex::Regex::new(r"(?s)<Events>.*?</Events>").unwrap();
@@ -673,8 +698,28 @@ impl Console {
         if self.stop.load(SeqCst) != mark {
             return Err("Запуск отменён, код не выполнялся".into());
         }
+        let debug = self.debug();
+        let mut file = file;
+        if let (Some(d), Some(f)) = (&debug, &file) {
+            let object = std::fs::read_to_string(f.with_extension("id")).map_err(|e| format!("Обработка для отладки не готова: {e}"))?;
+            let (object, form) = object.split_once(' ').unwrap_or((&object, ""));
+            // 1С узнаёт обработку по адресу, с которого подключила её в первый раз.
+            let address = match d.address(object) {
+                Some(a) => a,
+                None => {
+                    let v = self.send(&Value::Null, Some(f), "place", mark, Some(QUIET)).await?;
+                    v["address"].as_str().ok_or("1С не сказала, куда положила код")?.to_owned()
+                }
+            };
+            d.own(&address, if client { form } else { object }, client, r.text.lines().count() as u32, r.debug.clone().unwrap_or_default()).await?;
+            file = Some(address.into());
+        }
         let job = json!({"what": "code", "text": if kind == Kind::Text { wrapped(&r.text) } else { String::new() }, "args": r.args, "rollback": r.rollback, "limit": r.limit});
-        let mut v = self.send(&job, file.as_deref(), if client { "client" } else { "run" }, mark, None).await?;
+        let v = self.send(&job, file.as_deref(), if client { "client" } else { "run" }, mark, None).await;
+        if let Some(d) = debug {
+            d.done().await;
+        }
+        let mut v = v?;
         if let Some(e) = v["error"].as_str() {
             v["error"] = error(e, r.text.lines().count(), if kind == Kind::Text { TRY.chars().count() } else { 0 });
             if r.timed || client {
@@ -876,13 +921,13 @@ mod tests {
         let exe = onec::platform(None).unwrap();
         let c = Console::default();
         let t = Instant::now();
-        c.open(&exe, &std::env::var("AI1C_BASE").unwrap()).unwrap();
+        c.open(&exe, &std::env::var("AI1C_BASE").unwrap(), None).unwrap();
         while c.state()["state"] != "on" {
             assert!(t.elapsed() < Duration::from_secs(60), "{}", c.state());
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         println!("{:.1?} {}", t.elapsed(), c.state());
-        let run = |text: &str, at: usize, args: &[&str], rollback: bool| c.code(Some(exe.clone()), Run { text: text.into(), at, args: args.iter().map(|a| a.to_string()).collect(), rollback, limit: 100, timed: false, client: None });
+        let run = |text: &str, at: usize, args: &[&str], rollback: bool| c.code(Some(exe.clone()), Run { text: text.into(), at, args: args.iter().map(|a| a.to_string()).collect(), rollback, limit: 100, timed: false, client: None, debug: None });
         for (name, r) in [
             ("text", run("А = 2;\nРезультат = А * 21;\nСообщить(\"Привет\");\nТ = Новый ТаблицаЗначений;\nТ.Колонки.Добавить(\"Имя\");\nТ.Добавить().Имя = \"я\";\nС = Новый Структура(\"К, М\", 1, Новый Массив);\nД = '20260131';", 0, &[], true).await),
             ("fail", run("А = 1;\nБ = 0;\nВ = А / Б;", 0, &[], true).await),
@@ -897,7 +942,7 @@ mod tests {
         ] {
             println!("--- {name} {:.1?}\n{}", t.elapsed(), r.map_or_else(|e| e, |v| v.to_string()));
         }
-        let timed = |text: &str, at: usize, args: &[&str], timed: bool, client: Option<bool>| c.code(Some(exe.clone()), Run { text: text.into(), at, args: args.iter().map(|a| a.to_string()).collect(), rollback: true, limit: 100, timed, client });
+        let timed = |text: &str, at: usize, args: &[&str], timed: bool, client: Option<bool>| c.code(Some(exe.clone()), Run { text: text.into(), at, args: args.iter().map(|a| a.to_string()).collect(), rollback: true, limit: 100, timed, client, debug: None });
         const LOOP: &str = "Функция Долго(Раз)\n\tИтог = 0;\n\tДля Сч = 1 По Раз Цикл\n\t\tИтог = Итог + Сч % 7;\n\tКонецЦикла;\n\tЕсли Итог > 5 Тогда Возврат Итог КонецЕсли;\nКонецФункции\n\nА = Долго(20000);\nБ = А + Долго(10);";
         const FORM: &str = "&НаКлиенте\nФункция Нажать(Х)\n\tСообщить(\"Клиент \" + Х);\n\tВозврат НаСервере(Х) + 1;\nКонецФункции\n\n&НаСервере\nФункция НаСервере(Х)\n\tВозврат Х * 2;\nКонецФункции";
         for (name, r) in [
@@ -927,7 +972,7 @@ mod tests {
         let object = std::env::var("AI1C_OBJECT").unwrap();
         let list = [object.split_once('.').map(|(k, n)| (k.to_owned(), n.to_owned())).unwrap()];
         for turn in 0..2 {
-            c.open(&exe, &std::env::var("AI1C_BASE").unwrap()).unwrap();
+            c.open(&exe, &std::env::var("AI1C_BASE").unwrap(), None).unwrap();
             let t = Instant::now();
             while c.state()["state"] != "on" {
                 assert!(t.elapsed() < Duration::from_secs(40), "{}", c.state());
@@ -936,7 +981,7 @@ mod tests {
             // Между двумя вопросами конфигурацию меняют снаружи.
             for n in 0..2 {
                 let t = Instant::now();
-                let v = c.code(None, Run { text: crate::meta::ask(&list), at: 0, args: vec![], rollback: true, limit: 1, timed: false, client: Some(false) }).await.unwrap();
+                let v = c.code(None, Run { text: crate::meta::ask(&list), at: 0, args: vec![], rollback: true, limit: 1, timed: false, client: Some(false), debug: None }).await.unwrap();
                 println!("--- {turn}.{n} {:?}\n{v}", t.elapsed());
                 let said = v["messages"].as_array().unwrap().iter().filter_map(|m| m.as_str()).collect::<Vec<_>>().join("\n");
                 println!("{:?}", crate::meta::learn(None, &said));
@@ -956,13 +1001,13 @@ mod tests {
     async fn real_stop() {
         let exe = onec::platform(None).unwrap();
         let c = std::sync::Arc::new(Console::default());
-        c.open(&exe, &std::env::var("AI1C_BASE").unwrap()).unwrap();
+        c.open(&exe, &std::env::var("AI1C_BASE").unwrap(), None).unwrap();
         let t = Instant::now();
         while c.state()["state"] != "on" {
             assert!(t.elapsed() < Duration::from_secs(60), "{}", c.state());
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        let run = |text: &str, timed: bool| Run { text: text.into(), at: 0, args: vec![], rollback: true, limit: 100, timed, client: None };
+        let run = |text: &str, timed: bool| Run { text: text.into(), at: 0, args: vec![], rollback: true, limit: 100, timed, client: None, debug: None };
         let long = tokio::spawn({
             let (c, r) = (c.clone(), run("К = ТекущаяДата() + 22;\nПока ТекущаяДата() < К Цикл\nКонецЦикла;", false));
             async move { c.code(None, r).await }
