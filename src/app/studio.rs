@@ -245,6 +245,12 @@ impl Shared {
             }
             // Выполнить функцию ради состава её результата.
             // Значения для функций человек вводит на форме обработки в подключённой базе.
+            "form.step" => reply(Ok(self.console.step().into())),
+            // 1С после подключения свёрнута, а вопрос она задаёт в своём окне.
+            "form.bring" => {
+                self.console.bring();
+                reply(Ok(Value::Null));
+            }
             "form.open" | "form.read" => {
                 let root = project_dir(&self.cfg.lock().unwrap()).and_then(|r| project::resolve(&r, "").ok());
                 let open = what == "form.open";
@@ -259,15 +265,7 @@ impl Shared {
                         })
                         .await
                         .map_err(|e| e.to_string())??;
-                        let form = me.console.form(open, &about, file);
-                        tokio::pin!(form);
-                        let got = tokio::select! {
-                            r = &mut form => r?,
-                            _ = tokio::time::sleep(std::time::Duration::from_secs(if open { 60 } else { 15 })) => {
-                                me.console.stop_waiting();
-                                form.await.map_err(|_| "1С не ответила. Возможно, в её окне открыт вопрос: ответьте на него и повторите".to_owned())?
-                            }
-                        };
+                        let got = me.console.form(open, &about, file).await?;
                         let Some(fields) = got else { return Ok(Value::Null) };
                         if open {
                             me.console.bring();
@@ -292,7 +290,7 @@ impl Shared {
                         let a: tools::Arg = serde_json::from_value(arg).map_err(|e| e.to_string())?;
                         let want = tokio::task::spawn_blocking(move || {
                             let help = help::ready().unwrap_or_default();
-                            crate::shape::wants(&a.scope(root.as_deref(), &help)).into_iter().find(|w| w.key == key)
+                            crate::shape::all(&a.scope(root.as_deref(), &help)).into_iter().find(|w| w.key == key)
                         });
                         // Пока ждали, код поменялся.
                         let Some(want) = want.await.map_err(|e| e.to_string())? else { return Ok(Value::Null) };
@@ -300,16 +298,8 @@ impl Shared {
                             return Err(format!("Без вашего согласия не выполняется: {}", want.risk.join(", ")));
                         }
                         let (module, lines, values) = want.job();
-                        let shape = me.console.shape(module, lines, values);
-                        tokio::pin!(shape);
-                        let said = tokio::select! {
-                            r = &mut shape => r?,
-                            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
-                                me.console.stop_waiting();
-                                shape.await.map_err(|_| "выполняется дольше минуты, ждать не стал".to_owned())?
-                            }
-                        };
-                        Ok(json!(want.learn(&said)))
+                        let (said, data) = me.console.shape(module, lines, values).await?;
+                        Ok(json!({"said": want.learn(&said), "data": data}))
                     };
                     reply(run.await);
                 });

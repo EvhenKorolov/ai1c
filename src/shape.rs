@@ -59,6 +59,10 @@ pub struct Want {
     /// Реквизиты формы, от которых зависит результат: прочитанные вместе со значением и незаполненные.
     have: Vec<String>,
     lack: Vec<String>,
+    /// Состав уже ясен: выполнять стоит, только чтобы посмотреть сами данные.
+    known: bool,
+    /// Поля уже читали с формы: пустые человек оставил сам.
+    seen: bool,
     values: Vec<(String, String)>,
     /// Форму может открыть сам помощник.
     opens: bool,
@@ -79,7 +83,7 @@ fn opens(kind: &str) -> bool {
 
 impl Want {
     pub fn about(&self) -> Value {
-        json!({"name": self.name, "key": self.key, "risk": self.risk, "line": self.line, "calls": self.calls, "used": self.used, "have": self.have, "lack": self.lack, "opens": self.opens})
+        json!({"name": self.name, "key": self.key, "risk": self.risk, "line": self.line, "calls": self.calls, "used": self.used, "have": self.have, "lack": self.lack, "seen": self.seen, "known": self.known, "opens": self.opens})
     }
     pub fn job(&self) -> (String, usize, Vec<(String, String)>) {
         (self.module.clone(), self.lines, self.values.clone())
@@ -126,7 +130,8 @@ pub fn told(code: &str) -> String {
 fn tell(ty: &Ty) -> String {
     let show = |keys: &[(String, Ty)]| keys.iter().take(60).map(|(n, t)| if t.names.is_empty() { n.clone() } else { format!("{n}: {}", t.names.join("|")) }).collect::<Vec<_>>().join(", ");
     let mut out = if ty.names.is_empty() { "Неопределено".to_owned() } else { ty.text() };
-    if !ty.keys.is_empty() {
+    // Ключи соответствия это уже данные базы: в рассказ, который увидит и модель, они не попадают.
+    if !ty.keys.is_empty() && !ty.is("Соответствие") {
         out += &format!(" ({})", show(&ty.keys));
     } else if let Some(i) = &ty.items {
         out += &format!(", внутри {}{}", i.text(), if i.keys.is_empty() { String::new() } else { format!(" ({})", show(&i.keys)) });
@@ -200,8 +205,15 @@ fn used(s: &Scope, i: usize, open: usize) -> bool {
     (next..end.min(s.toks.len())).any(|k| s.toks[k].k == K::Word && s.toks[k].low == *low && !s.sign(k - 1, ".") && (s.sign(k + 1, ".") || s.sign(k + 1, "[") || from(k)))
 }
 
-/// Функции этого модуля и общих модулей, которые нужно выполнить, чтобы узнать состав.
+/// Только те, которые нужно выполнить, чтобы узнать состав.
+#[cfg(test)]
 pub fn wants(s: &Scope) -> Vec<Want> {
+    all(s).into_iter().filter(|w| !w.known).take(12).collect()
+}
+
+/// Функции этого модуля и общих модулей, чей состав узнают в базе, и те, где он ясен (`known`):
+/// содержимое их результата тоже можно посмотреть.
+pub fn all(s: &Scope) -> Vec<Want> {
     let mut out: Vec<Want> = vec![];
     let mut seen = HashSet::new();
     for i in 0..s.toks.len() {
@@ -214,7 +226,7 @@ pub fn wants(s: &Scope) -> Vec<Want> {
             Some(m) => format!("{m}.{}", s.raw(c.name)),
             None => s.methods[own.unwrap()].name.clone(),
         };
-        if !seen.insert(name.to_lowercase()) || out.len() >= 12 {
+        if !seen.insert(name.to_lowercase()) || out.len() >= 40 {
             continue;
         }
         // Из всех вызовов берём тот, где известно больше значений.
@@ -228,12 +240,16 @@ pub fn wants(s: &Scope) -> Vec<Want> {
         for x in &same {
             crate::held::needs(s, x.1.open, s.close(x.1.open), &mut needs);
         }
+        let mut known;
+        let boxed = |t: &Ty| t.names.iter().any(|n| BOXES.contains(&n.as_str()));
         let (code, place) = match (&c.module, own) {
             (None, Some(m)) => {
                 let m = &s.methods[m];
                 let all = s.outcomes(m, 0);
                 let same = all.windows(2).all(|w| w[0].names == w[1].names);
-                if same && !pieced(s, m) && clear(s, &s.find_returns(m, 0), 0) {
+                let ty = s.find_returns(m, 0);
+                known = same && !pieced(s, m) && clear(s, &ty, 0);
+                if known && !boxed(&ty) {
                     continue;
                 }
                 let code = trimmed(s, m);
@@ -244,7 +260,9 @@ pub fn wants(s: &Scope) -> Vec<Want> {
                 (code, place(s, &m.name))
             }
             (Some(m), _) => {
-                if known_common(m, s.raw(c.name)).is_none() && clear(s, &s.chain(i, s.close(c.open) + 1, 0).0, 0) {
+                let ty = s.chain(i, s.close(c.open) + 1, 0).0;
+                known = known_common(m, s.raw(c.name)).is_none() && clear(s, &ty, 0);
+                if known && !boxed(&ty) {
                     continue;
                 }
                 common_risks(s, m, s.raw(c.name), &mut HashSet::new(), &mut risk);
@@ -270,11 +288,14 @@ pub fn wants(s: &Scope) -> Vec<Want> {
             }
         }
         // С пустыми полями состав мог не выясниться: тогда предложение заполнить форму остаётся.
-        if facts().get(&place).is_some_and(|f| f.key == key && (lack.is_empty() || clear(s, &f.ty, 0))) {
-            continue;
+        if let Some(f) = facts().get(&place).filter(|f| f.key == key && (lack.is_empty() || clear(s, &f.ty, 0))) {
+            if !boxed(&f.ty) {
+                continue;
+            }
+            known = true;
         }
         let module = module(s, &code, &format!("{name}({args})"));
-        out.push(Want { line: own.map_or(s.toks[i].line, |m| s.methods[m].line), calls, used, name, key, risk, place, module, lines: code.lines().count(), have, lack, values, opens: s.subject().is_some_and(|o| opens(&o.kind)) });
+        out.push(Want { line: own.map_or(s.toks[i].line, |m| s.methods[m].line), calls, used, name, key, risk, place, module, lines: code.lines().count(), have, lack, known, seen: needs.iter().all(|(_, p)| crate::held::get(s, p).is_some()), values, opens: s.subject().is_some_and(|o| opens(&o.kind)) });
     }
     out
 }
@@ -510,7 +531,7 @@ fn module(s: &Scope, code: &str, call: &str) -> String {
             set = vars.iter().flat_map(|v| &v.1).map(|x| format!("Попытка {x} Исключение КонецПопытки;\n")).collect();
         }
     }
-    format!("{}\n{HELP}\nФункция ИИ_Тело(ИИ_П) Экспорт\n{set}ИИ_Рез = {call};\nИИ_Описать(ИИ_Рез, \"\", 0);\nВозврат Новый Структура;\nКонецФункции\n", lines.join("\n"))
+    format!("{}\n{HELP}\nФункция ИИ_Тело(ИИ_П) Экспорт\n{set}ИИ_Рез = {call};\nИИ_Описать(ИИ_Рез, \"\", 0);\nВозврат Новый Структура(\"Результат\", ИИ_Рез);\nКонецФункции\n", lines.join("\n"))
 }
 
 const HELP: &str = r#"Функция ИИ_Новая(ИИ_Вид, ИИ_Имена)
@@ -593,6 +614,16 @@ const HELP: &str = r#"Функция ИИ_Новая(ИИ_Вид, ИИ_Имен�
 				ИИ_Описать(ИИ_П.Значение, ИИ_Путь + "/[]/Значение", ИИ_Г + 1);
 				Прервать;
 			КонецЦикла;
+			ИИ_Н = 0;
+			Для Каждого ИИ_П Из ИИ_З Цикл
+				Если ИИ_Н >= ?(ИИ_Г < 2, 60, 5) Тогда
+					Прервать;
+				КонецЕсли;
+				Если ТипЗнч(ИИ_П.Ключ) = Тип("Строка") И СтрДлина(ИИ_П.Ключ) < 100 И Не ПустаяСтрока(ИИ_П.Ключ) И ИИ_П.Ключ <> "[]" И Найти(ИИ_П.Ключ, "/") + Найти(ИИ_П.Ключ, Символы.Таб) + Найти(ИИ_П.Ключ, Символы.ПС) = 0 Тогда
+					ИИ_Н = ИИ_Н + 1;
+					ИИ_Описать(ИИ_П.Значение, ИИ_Путь + "/" + ИИ_П.Ключ, ИИ_Г + 1);
+				КонецЕсли;
+			КонецЦикла;
 		ИначеЕсли ИИ_Т = Тип("Массив") Или ИИ_Т = Тип("ФиксированныйМассив") Тогда
 			Для Каждого ИИ_П Из ИИ_З Цикл
 				ИИ_Описать(ИИ_П, ИИ_Путь + "/[]", ИИ_Г + 1);
@@ -645,6 +676,24 @@ pub mod tests {
     use super::*;
 
     pub const CODE: &str = "Перем Кэш;\nФункция ПолучитьДанные(Начало, Конец)\n\tОтвет = Новый Структура(\"Успех, Данные\");\n\tЕсли Начало > Конец Тогда\n\t\tВозврат Ответ;\n\tКонецЕсли;\n\tВозврат Собрать(\"Код,Товар,Цена\");\nКонецФункции\nФункция Собрать(Имена)\n\tТ = Новый ТаблицаЗначений;\n\tДля Каждого Имя Из СтрРазделить(Имена, \",\") Цикл\n\t\tТ.Колонки.Добавить(Имя);\n\tКонецЦикла;\n\tС = Т.Добавить();\n\tС.Цена = 10;\n\tС.Код = Комментарий + \"1\";\n\tВозврат Т;\nКонецФункции\nФункция Ясная()\n\tТ = Новый ТаблицаЗначений;\n\tТ.Колонки.Добавить(\"Код\");\n\tВозврат Т;\nКонецФункции\nПроцедура Выполнить1() Экспорт\n\tТЗ = ПолучитьДанные(ДатаНачала, ДатаОкончания);\n\tДля Каждого Строка Из ТЗ Цикл\n\t\tНС = Счета.Добавить();\n\t\tНС.Код = Строка.\n\tКонецЦикла;\n\tДля Каждого Х Из Ясная() Цикл\n\t\tХ.Код = 1;\n\tКонецЦикла;\nКонецПроцедуры\n";
+
+    /// Данные можно посмотреть и у функции, чей состав ясен. Имя в скобках подсказывается по виденным ключам.
+    #[test]
+    fn looks_inside() {
+        let help = crate::help::none();
+        let code = "Функция Ключи()\n\tО = Новый Соответствие;\n\tДля Каждого Х Из Кэш Цикл\n\t\tО.Вставить(Х.Имя, Х);\n\tКонецЦикла;\n\tВозврат О;\nКонецФункции\nФункция Ясная()\n\tТ = Новый ТаблицаЗначений;\n\tТ.Колонки.Добавить(\"Код\");\n\tВозврат Т;\nКонецФункции\nПроцедура П()\n\tО = Ключи();\n\tА = О[\"\"];\n\tБ = О.;\n\tТ = Ясная();\n\tДля Каждого С Из Т Цикл\n\t\tВ = С[\"\"];\n\tКонецЦикла;\nКонецПроцедуры\n";
+        let s = || Scope::new(code, help, None, "проба ключей");
+        let v = all(&s());
+        assert_eq!(v.iter().map(|w| (w.name.as_str(), w.known)).collect::<Vec<_>>(), [("Ключи", false), ("Ясная", true)]);
+        assert_eq!(v[1].calls, [16]);
+        let told = v[0].learn("ИИ_Состав:\tСоответствие\nИИ_Состав:/[]\tКлючИЗначение\nИИ_Состав:/[]/Ключ\tСтрока\nИИ_Состав:/[]/Значение\tЧисло\nИИ_Состав:/Клиент 7\tЧисло\n");
+        assert!(!told.contains("Клиент 7"), "{told}");
+        assert!(wants(&s()).is_empty() && all(&s())[0].known);
+        let near = |at: usize| s().complete(at)["items"].as_array().unwrap().iter().filter(|i| i["near"] == true).map(|i| i["label"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(near(code.find("О[\"").unwrap() + "О[\"".len()), ["Клиент 7"]);
+        assert_eq!(near(code.find("С[\"").unwrap() + "С[\"".len()), ["Код"]);
+        assert!(!near(code.find("О.;").unwrap() + "О.".len()).contains(&"Клиент 7".to_owned()));
+    }
 
     #[test]
     fn asks_only_unclear() {
@@ -821,7 +870,7 @@ pub mod tests {
             let t = std::time::Instant::now();
             let (m, n, v) = w.job();
             match c.shape(m, n, v).await {
-                Ok(s) => println!("{} {:?}: {} {:?}", w.name, w.risk, w.learn(&s), t.elapsed()),
+                Ok(s) => println!("{} {:?}: {} {:?}", w.name, w.risk, w.learn(&s.0), t.elapsed()),
                 Err(e) => println!("{} ошибка: {e}\n{}", w.name, w.module.lines().take(25).collect::<Vec<_>>().join("\n")),
             }
         }
@@ -877,7 +926,24 @@ pub mod tests {
         println!("{about} {file:?} нужны: {:?}, опасно: {:?}", data().lack, data().risk);
         assert!(c.form(false, &about, None).await.unwrap().is_none());
         let t = std::time::Instant::now();
-        let got = c.form(true, &about, file).await;
+        // Прошлый код ещё идёт: форма ждёт его, и ожидание можно отменить.
+        let run = crate::console::Run { text: "К = ТекущаяДата() + 9;\nПока ТекущаяДата() < К Цикл\nКонецЦикла;".into(), at: 0, args: vec![], rollback: true, limit: 1, timed: false, client: None };
+        let stop = |ms: u64| { let c = &c; async move { tokio::time::sleep(std::time::Duration::from_millis(ms)).await; c.stop_waiting(); } };
+        assert!(tokio::join!(c.code(None, run), stop(1500)).0.is_err());
+        assert!(tokio::join!(c.form(true, &about, file.clone()), stop(1500)).0.is_err_and(|e| e.contains("остановлено")));
+        let mut steps = vec![];
+        let got = {
+            let open = c.form(true, &about, file);
+            tokio::pin!(open);
+            loop {
+                tokio::select! {
+                    r = &mut open => break r,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(30)) => if steps.last() != Some(&c.step()) { steps.push(c.step()) },
+                }
+            }
+        };
+        println!("шаги: {steps:?}");
+        assert!(steps[0] == "queue" && steps.len() > 1, "{steps:?}");
         println!("форма: {:?}", t.elapsed());
         let got = got.unwrap_or_else(|e| { c.close(); panic!("{e}") }).unwrap();
         println!("полей: {}", got.len());
@@ -886,7 +952,7 @@ pub mod tests {
         let w = data();
         println!("есть: {:?}, нет: {:?}", w.have, w.lack);
         let (m, n, v) = w.job();
-        println!("{}", w.learn(&c.shape(m, n, v).await.unwrap()));
+        println!("{}", w.learn(&c.shape(m, n, v).await.unwrap().0));
         assert!(!wants(&scope()).iter().any(|w| w.name == "Данные"));
         tokio::time::sleep(std::time::Duration::from_secs(4)).await;
         let new = c.form(false, &about, None).await.unwrap().unwrap();
@@ -895,7 +961,7 @@ pub mod tests {
         let (m, n, v) = data().job();
         let said = c.shape(m, n, v).await;
         c.close();
-        println!("{}", data().learn(&said.unwrap()));
+        println!("{}", { let (said, d) = said.unwrap(); println!("данные: {d}"); data().learn(&said) });
         let near = scope().complete(code.find("Стр.").unwrap() + "Стр.".len())["items"].as_array().unwrap().iter().filter(|i| i["near"] == true).map(|i| i["label"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
         assert_eq!(near, ["Дата202705", "Сумма202705", "СчетА1"]);
         std::fs::remove_dir_all(at).ok();

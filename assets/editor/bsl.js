@@ -112,13 +112,15 @@ function hints(monaco, names) {
   const ask = (what, model, pos) => call(what, arg(model, pos)).catch(() => null);
   const mine = model => model.getLanguageId() === 'bsl';
   L.registerCompletionItemProvider('bsl', {
-    triggerCharacters: ['.', '&'],
+    triggerCharacters: ['.', '&', '"'],
     async provideCompletionItems(model, pos) {
       const line = model.getLineContent(pos.lineNumber).slice(0, pos.column - 1), part = line.match(/&?[\wа-яё]*$/i)[0];
       const range = new monaco.Range(pos.lineNumber, pos.column - part.length, pos.lineNumber, pos.column), K = L.CompletionItemKind;
       if (/^\s*&/.test(line)) return { suggestions: DIRECTIVES.map(label => ({ label, kind: K.Keyword, insertText: label, range })) };
       const r = await ask('complete', model, pos), dot = /\.\s*[\wа-яё]*$/i.test(line);
       const list = suggest(monaco, r?.items || [], range);
+      // В кавычках нужны только имена полей и ключей.
+      if (r?.inside || line.replace(/""/g, '').split('"').length % 2 === 0) return { suggestions: list };
       if (dot && !list.length) {
         const owner = line.match(/([\wа-яё]+)\s*\.\s*[\wа-яё]*$/i);
         list.push(...(owner && names()[owner[1].toLowerCase()] || []).map(n => ({ label: n, kind: K.Class, insertText: n, range })));
@@ -134,12 +136,15 @@ function hints(monaco, names) {
   L.registerSignatureHelpProvider('bsl', { signatureHelpTriggerCharacters: ['(', ','], provideSignatureHelp: async (model, pos) => signatureOf(await ask('signature', model, pos)) });
   L.registerHoverProvider('bsl', {
     async provideHover(model, pos) {
-      const v = await ask('hover', model, pos);
-      if (!v) return null;
+      const v = await ask('hover', model, pos), w = model.getWordAtPosition(pos), d = w && !Outer.title(model) && Shapes.held(w.word, pos.lineNumber - 1);
+      const look = d && { value: `[${d.text.replace(/[[\]]/g, '')}](command:ai1c.data?${encodeURIComponent(JSON.stringify([d.key]))})`, isTrusted: { enabledCommands: ['ai1c.data'] } };
+      // Тип переменной неясен, а данные уже есть.
+      if (!v) return d ? { range: new monaco.Range(pos.lineNumber, w.startColumn, pos.lineNumber, w.endColumn), contents: [look] } : null;
       const [l, c, n] = v.span, contents = [{ value: '```bsl\n' + v.code + '\n```' }];
       if (v.keys?.length) contents.push({ value: v.keys.map(k => '- `' + k + '`').join('\n') });
       if (typeof v.value === 'string') contents.push({ value: 'На форме: `' + v.value.replaceAll('`', "'") + '`' });
       else if (v.ask) contents.push({ value: '[Взять значение с формы](command:ai1c.fill)', isTrusted: { enabledCommands: ['ai1c.fill'] } });
+      if (look) contents.push(look);
       if (v.about) contents.push({ value: v.about });
       return { range: new monaco.Range(l + 1, c + 1, l + 1, c + 1 + n), contents };
     },
@@ -188,14 +193,16 @@ function hints(monaco, names) {
   Code.onspeed = () => changed.fire();
   Shapes.onlens(() => changed.fire());
   monaco.editor.registerCommand('ai1c.shape', (_, key) => Shapes.press(key));
+  // Подсказка со ссылкой своё дело сделала.
+  const hide = () => monaco.editor.getEditors().forEach(e => e.getContribution('editor.contrib.contentHover')?._hideWidgets?.());
+  monaco.editor.registerCommand('ai1c.data', (_, key) => { hide(); Shapes.see(key); });
   monaco.editor.registerCommand('ai1c.fill', () => {
-    // Подсказка со ссылкой своё дело сделала.
-    for (const e of monaco.editor.getEditors()) e.getContribution('editor.contrib.contentHover')?._hideWidgets?.();
+    hide();
     Fill.start();
   });
   L.registerCodeLensProvider('bsl', {
     onDidChange: changed.event,
-    provideCodeLenses: model => ({ lenses: (Outer.title(model) === null ? Shapes.lenses() : []).map(w => ({ range: new monaco.Range(w.line + 1, 1, w.line + 1, 1), command: { id: w.fill ? 'ai1c.fill' : 'ai1c.shape', title: w.title, arguments: [w.key] } })).concat((Outer.title(model) === null ? Code.costs() : []).map(c => ({ range: new monaco.Range(c.line + 1, 1, c.line + 1, 1), command: { id: 'ai1c.speed', title: `Обращений к базе: ${c.formula}, оценка ${c.score}` } }))), dispose() {} }),
+    provideCodeLenses: model => ({ lenses: (Outer.title(model) === null ? Shapes.lenses() : []).map(w => ({ range: new monaco.Range(w.line + 1, 1, w.line + 1, 1), command: { id: w.look ? 'ai1c.data' : w.fill ? 'ai1c.fill' : 'ai1c.shape', title: w.title, arguments: [w.key] } })).concat((Outer.title(model) === null ? Code.costs() : []).map(c => ({ range: new monaco.Range(c.line + 1, 1, c.line + 1, 1), command: { id: 'ai1c.speed', title: `Обращений к базе: ${c.formula}, оценка ${c.score}` } }))), dispose() {} }),
   });
   L.registerCodeActionProvider('bsl', {
     provideCodeActions(model, range, ctx) {

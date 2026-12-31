@@ -246,6 +246,7 @@ table { width:100%; border-collapse:collapse; font-size:13px; margin-top:5px; } 
 .scheme .legend { display:flex; flex-wrap:wrap; gap:1px 12px; min-width:0; font-size:12px; color:var(--muted); } .legend span { display:flex; align-items:center; gap:5px; } .legend i { width:4px; height:12px; border-radius:2px; background:var(--muted); }
 .legend .client, .legend .result { background:var(--blue); } .legend .server { background:var(--green); } .legend .table { background:var(--violet); } .legend .both, .legend .temp { background:var(--amber); } .legend .module { background:var(--coral); }
 #problems .head button[aria-pressed=false] { opacity:.6; }
+#problems .head > button.look { opacity:1 !important; background:var(--raised) !important; }
 #problems.runs { flex-shrink:1; } #problems .head .seg, .info .head .seg { flex-wrap:wrap; max-width:100%; }
 /* в узкой панели вкладки и кнопки справа держатся в одном ряду, остальное уходит под них */
 @container (width < 640px) { #problems .head > .small, #problems .head > small, #problems .head > [class^=lv], #problems .head > .chip { order:3; } #problems .head::after { content:""; order:2; flex-basis:100%; } }

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant, SystemTime};
 
 const MODULE: &str = include_str!("../assets/console/Module.bsl");
-const VERSION: &str = "8";
+const VERSION: &str = "9";
 /// Код человека стоит в попытке, чтобы после ошибки показать, до чего дошли переменные.
 const TRY: &str = "Попытка ";
 const CATCH: &str = ";Исключение ИИ_Итог.Вставить(\"ИИ_Ошибка\", ПодробноеПредставлениеОшибки(ИнформацияОбОшибке())); КонецПопытки;\n";
@@ -45,7 +45,10 @@ pub struct Console {
     link: Mutex<Option<Link>>,
     n: AtomicU64,
     busy: AtomicBool,
-    stop: AtomicBool,
+    /// Сколько раз просили не ждать. Каждый запуск помнит число на своём начале, поэтому чужую остановку не примет за свою.
+    stop: AtomicU64,
+    /// Номер задания открыть форму, пока его ждут.
+    opening: AtomicU64,
     /// 1С уже пишет планы запросов.
     planning: AtomicBool,
     /// Номер подключения: отменённое не должно открыть базу позже.
@@ -154,7 +157,7 @@ impl Console {
 
     /// Отключиться. Сама 1С остаётся открытой, закрывается только форма посредника.
     pub fn close(&self) {
-        self.stop.store(true, SeqCst);
+        self.stop.fetch_add(1, SeqCst);
         self.turn.fetch_add(1, SeqCst);
         self.planning.store(false, SeqCst);
         *self.late.lock().unwrap() = None;
@@ -170,27 +173,42 @@ impl Console {
     }
 
     pub fn stop_waiting(&self) {
-        self.stop.store(true, SeqCst);
+        self.stop.fetch_add(1, SeqCst);
+    }
+
+    /// На чём остановилось открытие формы: queue (1С ещё не взяла задание), make (создаёт форму), show (показывает).
+    pub fn step(&self) -> &'static str {
+        let n = self.opening.load(SeqCst);
+        let said = self.dir().filter(|_| n > 0).and_then(|d| std::fs::read(d.join("step.txt")).ok()).map(|b| onec::decode(&b)).unwrap_or_default();
+        match said.trim_start_matches('\u{feff}').trim().split_once(' ') {
+            Some((of, "make")) if of == n.to_string() => "make",
+            Some((of, "show")) if of == n.to_string() => "show",
+            _ => "queue",
+        }
     }
 
     /// Передать задание и дождаться ответа. Файл ответа с данными базы сразу удаляется.
     pub async fn run(&self, job: &Value, file: Option<&Path>) -> Result<Value, String> {
-        self.send(job, file, "run").await
+        self.send(job, file, "run", self.stop.load(SeqCst), None).await
     }
 
-    async fn send(&self, job: &Value, file: Option<&Path>, how: &str) -> Result<Value, String> {
+    /// `mark`: значение `stop` на начале запуска, `limit`: сколько ждать ответа.
+    async fn send(&self, job: &Value, file: Option<&Path>, how: &str, mark: u64, limit: Option<Duration>) -> Result<Value, String> {
         let dir = self.dir().filter(|_| self.state()["state"] == "on").ok_or("База не подключена")?;
         if self.busy.swap(true, SeqCst) {
             return Err("Прошлый запуск ещё не закончился".into());
         }
-        self.stop.store(false, SeqCst);
-        let r = self.wait(&dir, job, file, how).await;
+        let r = self.wait(&dir, job, file, how, mark, limit).await;
         self.busy.store(false, SeqCst);
         r
     }
 
-    async fn wait(&self, dir: &Path, job: &Value, file: Option<&Path>, how: &str) -> Result<Value, String> {
+    async fn wait(&self, dir: &Path, job: &Value, file: Option<&Path>, how: &str, mark: u64, limit: Option<Duration>) -> Result<Value, String> {
         let n = self.n.fetch_add(1, SeqCst) + 1;
+        let began = Instant::now();
+        if how == "form" {
+            self.opening.store(n, SeqCst);
+        }
         put(dir, &format!("{n}\r\n{how}\r\n{}\r\n{job}", file.map_or(String::new(), |f| f.display().to_string())))?;
         let out = dir.join(format!("out-{n}.json"));
         loop {
@@ -204,10 +222,14 @@ impl Console {
             if dir.join("closed.txt").exists() || !dir.exists() {
                 return Err("Базу закрыли, ответа нет".into());
             }
-            if self.stop.load(SeqCst) {
+            let over = limit.is_some_and(|l| began.elapsed() > l);
+            if over || self.stop.load(SeqCst) != mark {
                 // Если 1С задание ещё не взяла, оно уже и не начнётся.
                 let _ = std::fs::remove_file(dir.join("job.txt"));
                 *self.late.lock().unwrap() = Some(SystemTime::now());
+                if over {
+                    return Err("выполняется дольше минуты, ждать не стал".into());
+                }
                 return Err("Ожидание остановлено. В самой 1С код может ещё выполняться: новый запуск начнётся после него. Прервать его можно в окне 1С".into());
             }
         }
@@ -580,21 +602,35 @@ impl Console {
         Ok(Some(out))
     }
 
-    /// Выполнить функцию ради состава её результата. Изменения в базе всегда откатываются.
-    pub async fn shape(&self, module: String, lines: usize, values: Vec<(String, String)>) -> Result<String, String> {
+    /// Выполнить функцию ради состава её результата и самих данных: первых ста строк. Изменения в базе всегда откатываются.
+    pub async fn shape(&self, module: String, lines: usize, values: Vec<(String, String)>) -> Result<(String, Value), String> {
         let exe = self.link.lock().unwrap().as_ref().map(|l| l.exe.clone()).ok_or("База не подключена")?;
+        let mark = self.stop.load(SeqCst);
         let file = self.assembled(exe, module, false, None).await?;
-        let job = json!({"what": "code", "text": "", "args": [], "rollback": true, "limit": 1, "values": values});
-        let v = self.send(&job, file.as_deref(), "run").await?;
+        if self.stop.load(SeqCst) != mark {
+            return Err("Запуск отменён, функция не выполнялась".into());
+        }
+        let job = json!({"what": "code", "text": "", "args": [], "rollback": true, "limit": 100, "values": values});
+        // Время идёт с передачи в базу: сборка сюда не входит.
+        let mut v = self.send(&job, file.as_deref(), "run", mark, Some(Duration::from_secs(60))).await?;
         if let Some(e) = v["error"].as_str() {
             return Err(error(e, lines, 0)["text"].as_str().unwrap_or("").to_owned());
         }
-        Ok(v["messages"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"))
+        let said = v["messages"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+        Ok((said, v["vars"][0].take()))
     }
 
     /// Форма обработки или отчёта: открыть её (`open`) либо только прочитать, если она уже открыта.
     /// Пусто, если такой формы на экране нет.
     pub async fn form(&self, open: bool, about: &Value, file: Option<PathBuf>) -> Result<Option<Vec<crate::held::Field>>, String> {
+        let mark = self.stop.load(SeqCst);
+        // Прошлое ожидание только что остановили: ему нужно мгновение, чтобы закончиться.
+        for _ in 0..25 {
+            if !self.busy.load(SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
         let mut job = about.clone();
         job["act"] = if open { "open" } else { "read" }.into();
         // Сам файл может быть занят конфигуратором, поэтому 1С получает копию.
@@ -606,7 +642,8 @@ impl Console {
             }
             None => None,
         };
-        let v = self.send(&job, copy.as_deref(), "form").await;
+        // Открывать форму может и человек: он отвечает на вопросы 1С, поэтому срока тут нет, есть кнопка «Отменить».
+        let v = self.send(&job, copy.as_deref(), "form", mark, (!open).then_some(Duration::from_secs(15))).await;
         if let Some(c) = copy {
             let _ = std::fs::remove_file(c);
         }
@@ -630,14 +667,14 @@ impl Console {
     pub async fn code(&self, exe: Option<PathBuf>, r: Run) -> Result<Value, String> {
         // Заготовки, которые ещё ждут очереди, больше не нужны.
         self.warm.fetch_add(1, SeqCst);
-        self.stop.store(false, SeqCst);
+        let mark = self.stop.load(SeqCst);
         let (kind, file, client) = self.prepare(exe, &r, None).await?;
         // Остановили, пока обработка собиралась: в базу ничего не передано.
-        if self.stop.load(SeqCst) {
+        if self.stop.load(SeqCst) != mark {
             return Err("Запуск отменён, код не выполнялся".into());
         }
         let job = json!({"what": "code", "text": if kind == Kind::Text { wrapped(&r.text) } else { String::new() }, "args": r.args, "rollback": r.rollback, "limit": r.limit});
-        let mut v = self.send(&job, file.as_deref(), if client { "client" } else { "run" }).await?;
+        let mut v = self.send(&job, file.as_deref(), if client { "client" } else { "run" }, mark, None).await?;
         if let Some(e) = v["error"].as_str() {
             v["error"] = error(e, r.text.lines().count(), if kind == Kind::Text { TRY.chars().count() } else { 0 });
             if r.timed || client {
@@ -654,6 +691,7 @@ impl Console {
         if server && logs.is_none() {
             return Err("Для серверной базы план пишет сервер 1С. Настройте на нём журнал и укажите его папку".into());
         }
+        let stop = self.stop.load(SeqCst);
         let own = dbms::own();
         let to = logs.clone().unwrap_or(own);
         if !self.planning.load(SeqCst) {
@@ -671,7 +709,7 @@ impl Console {
                 if log.reached(mark) {
                     break;
                 }
-                if self.stop.load(SeqCst) {
+                if self.stop.load(SeqCst) != stop {
                     return Err("Ожидание остановлено".into());
                 }
                 if t.elapsed() > Duration::from_secs(if logs.is_some() { 20 } else { 100 }) {

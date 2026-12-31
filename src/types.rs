@@ -578,6 +578,8 @@ impl<'a> Scope<'a> {
                 at = if called { self.close(at + 2) + 1 } else { at + 2 };
             } else if self.sign(at, "[") {
                 ty = match self.string(at + 1) {
+                    // У соответствия виденных в базе ключей может быть больше, чем запомнено.
+                    Some(k) if self.sign(at + 2, "]") && ty.is("Соответствие") && !ty.keys.iter().any(|x| x.0.eq_ignore_ascii_case(&k)) => ty.items.as_ref().and_then(|i| i.keys.iter().find(|x| x.0 == "Значение")).map(|x| x.1.clone()).unwrap_or_default(),
                     Some(k) if self.sign(at + 2, "]") => self.step(&ty, &k, false),
                     _ => self.item(&ty),
                 };
@@ -1336,6 +1338,16 @@ impl<'a> Scope<'a> {
             let before = bar.replace_all(&self.text[f.from + 1..at], "\n").replace("\"\"", "\"");
             return json!({"query": true, "items": self.complete_query(&f.text, &before)});
         }
+        // Имя в скобках: Строка["Код"], Ответ["Данные"].
+        if let Some(i) = self.toks.iter().position(|t| t.k == K::Text && t.at < at && at < t.end.max(t.at + 2)).filter(|i| *i > 1 && self.sign(i - 1, "[")) {
+            let ty = self.chain(self.chain_start(i - 1), i - 1, 0).0;
+            let mut items: Vec<Value> = ty.keys.iter().map(|(n, t)| json!({"label": n, "kind": "field", "type": t.text(), "near": true})).collect();
+            if !ty.is("Соответствие") {
+                items.extend(ty.names.iter().flat_map(|n| self.own(n).iter().cloned().collect::<Vec<_>>()).map(|a| json!({"label": a.name, "kind": "field", "type": a.types.join(", "), "about": a.title, "near": true})));
+            }
+            once(&mut items);
+            return json!({"inside": true, "items": items});
+        }
         if self.notes.iter().any(|n| n.0 < at && at <= n.1) || self.toks.iter().any(|t| t.k == K::Text && t.at < at && at < t.end) {
             return json!({"items": []});
         }
@@ -1396,7 +1408,8 @@ impl<'a> Scope<'a> {
     }
 
     fn members(&self, ty: &Ty, side: (bool, bool), items: &mut Vec<Value>) {
-        items.extend(ty.keys.iter().map(|(n, t)| json!({"label": n, "kind": "field", "type": t.text(), "near": true})));
+        // К ключам соответствия через точку не обращаются.
+        items.extend(ty.keys.iter().filter(|_| !ty.is("Соответствие")).map(|(n, t)| json!({"label": n, "kind": "field", "type": t.text(), "near": true})));
         for n in &ty.names {
             items.extend(self.own(n).iter().cloned().chain(if n.starts_with("КоллекцияДвижений") { self.moves(n) } else { vec![] }).map(|a| json!({"label": a.name, "kind": if n.contains("Менеджер") { "value" } else { "field" }, "type": a.types.join(", "), "about": a.title, "near": true})));
             items.extend(self.exports(n).iter().map(|e| json!({"label": e.name, "kind": "method", "type": e.returns.join(", "), "about": e.about, "call": !e.params.is_empty(), "method": true, "near": true})));

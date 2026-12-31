@@ -66,7 +66,7 @@ pub fn call(what: &str, a: &Arg, root: Option<&Path>, help: &Help) -> Result<Val
         "audit.stop" => json!(crate::audit::stop()),
         "audit.open" => crate::audit::open(need()?, &a.name)?,
         // Каких функций по тексту не понять.
-        "shape" => json!(crate::shape::wants(&scope()).iter().map(crate::shape::Want::about).collect::<Vec<_>>()),
+        "shape" => json!(crate::shape::all(&scope()).iter().map(crate::shape::Want::about).collect::<Vec<_>>()),
         "complete" => scope().complete(at()),
         "hover" => scope().hover(at()),
         "signature" => scope().signature(at()),

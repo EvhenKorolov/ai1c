@@ -507,14 +507,14 @@ const Code = (() => {
   function problems() {
     $('problems').hidden = !panel || !asked && !notes.length && !perf?.list.length || mode === 'diff';
     $('problems').classList.toggle('whole', whole && !$('problems').hidden);
-    $('problems').classList.toggle('runs', ptab === 'run' || ptab === 'map');
+    $('problems').classList.toggle('runs', ptab === 'run' || ptab === 'map' || ptab === 'data');
     if ($('problems').hidden) return;
     // Пока вкладку не выбрали сами, показываем ту, где что-то есть.
     if (!asked) ptab = !notes.length && perf?.list.length ? 'speed' : 'notes';
     const f = (l, i, t) => el('button.lv' + l, { 'aria-pressed': String(levels.includes(l)), title: t, onclick: () => { levels = levels.includes(l) ? levels.filter(x => x !== l) : [...levels, l]; localStorage.setItem('levels', JSON.stringify(levels)); filter(); refresh(); } }, icon(i, 14), `${t}: ${count(l)}`);
     const t = (id, name) => el('button', { role: 'tab', 'aria-selected': String(ptab === id), text: name, onclick: () => { ptab = id; asked = true; refresh(); } });
-    $('problems').querySelector('.head').replaceChildren(el('div.seg', { role: 'tablist' }, t('notes', `Замечания ${notes.length || ''}`), t('speed', `Скорость ${perf?.list.length || ''}`), t('run', 'Запуск'), t('map', 'Схема'), t('marks', `Закладки ${Writing.list().length || ''}`)),
-      ...(ptab === 'map' ? Scheme.head(refresh) : ptab === 'run' ? Runner.head() : ptab === 'marks' ? [el('small', { text: 'Alt+F2 ставит, F2 ведёт к следующей' })] : ptab === 'notes' ? [f(1, 'error', 'Ошибки'), f(2, 'warn', 'Предупреждения'), f(3, 'info', 'Советы')] : [el('small', { text: 'Оценка по коду, без замера времени' })]), el('span.grow'),
+    $('problems').querySelector('.head').replaceChildren(el('div.seg', { role: 'tablist' }, t('notes', `Замечания ${notes.length || ''}`), t('speed', `Скорость ${perf?.list.length || ''}`), t('run', 'Запуск'), t('data', 'Данные'), t('map', 'Схема'), t('marks', `Закладки ${Writing.list().length || ''}`)),
+      ...(ptab === 'map' ? Scheme.head(refresh) : ptab === 'run' ? Runner.head() : ptab === 'data' ? Shapes.head() : ptab === 'marks' ? [el('small', { text: 'Alt+F2 ставит, F2 ведёт к следующей' })] : ptab === 'notes' ? [f(1, 'error', 'Ошибки'), f(2, 'warn', 'Предупреждения'), f(3, 'info', 'Советы')] : [el('small', { text: 'Оценка по коду, без замера времени' })]), el('span.grow'),
       ptab === 'speed' && perf?.list.length > 0 && el('button.small.primary', { disabled: locked() || hunks.length > 0 || S.running, onclick: () => faster(null) }, icon('bolt', 14), 'Ускорить с AI') || '',
       sizeBtn(whole, () => { whole = !whole; refresh(); }),
       el('button.tool', { title: 'Свернуть панель', 'aria-label': 'Свернуть панель', onclick: () => { whole = false; toggle(ptab); } }, icon('down', 16)));
@@ -534,6 +534,7 @@ const Code = (() => {
   }
   function rows() {
     if (ptab === 'run') return drawRun();
+    if (ptab === 'data') return drawData();
     if (ptab === 'map') return drawMap();
     if (ptab === 'marks') { $('problems').querySelector('.rows').dataset.of = 'marks'; return $('problems').querySelector('.rows').replaceChildren(...Writing.rows()); }
     if (ptab === 'speed') { $('problems').querySelector('.rows').dataset.of = 'speed'; return $('problems').querySelector('.rows').replaceChildren(...slow()); }
@@ -551,6 +552,13 @@ const Code = (() => {
     drawn = 'run';
     box.dataset.of = 'run';
     box.replaceChildren(...Runner.body());
+  }
+  function drawData() {
+    const box = $('problems').querySelector('.rows'), now = Shapes.sign();
+    if (box.dataset.of === 'data' && drawn === now) return;
+    drawn = now;
+    box.dataset.of = 'data';
+    box.replaceChildren(...Shapes.body().filter(Boolean));
   }
   function drawMap() {
     const box = $('problems').querySelector('.rows');
@@ -712,6 +720,7 @@ const Code = (() => {
     fault, times, line: n => n <= model.getLineCount() ? model.getLineContent(n) : '', goto: (l, c) => go(l, c),
     // Показать вкладку панели и перерисовать её.
     panel(t) { if (!open) return; panel = asked = true; ptab = t; drawn = ''; refresh(); },
+    data() { if (ptab === 'data' && !$('problems').hidden) refresh(); },
     rerun() { if (ptab === 'run') drawn = ''; refresh(); },
     // Код для запуска: выделение целыми строками или всё.
     piece1() {
