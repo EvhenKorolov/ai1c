@@ -46,6 +46,17 @@ pub fn call(what: &str, a: &Arg, root: Option<&Path>, help: &Help) -> Result<Val
     let need = || root.ok_or_else(|| "Укажите в настройках папку с выгрузкой конфигурации в файлы".to_owned());
     Ok(match what {
         "near" => around::about(&around::folder(), &a.title, &a.file, root),
+        "epf.look" => crate::epf::look(&scope())?,
+        "epf.text" => crate::epf::text(&scope())?,
+        "held" => crate::held::about(&scope()),
+        "held.save" => json!(crate::held::save(&scope(), &a.name)?),
+        "held.take" => json!(crate::held::take(&scope(), &a.name)?),
+        "held.remove" => crate::held::remove(&scope(), &a.name).map(|_| Value::Null)?,
+        "held.clear" => {
+            crate::held::clear(&scope());
+            Value::Null
+        }
+        "deliver" => json!(crate::deliver::report(&scope())),
         "outer.list" => json!(around::list(&around::folder())),
         "outer.remove" => around::remove(&around::folder(), &a.file).map(|_| Value::Null)?,
         "audit" => crate::audit::run(need()?, help, &a.name)?,

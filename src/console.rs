@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant, SystemTime};
 
 const MODULE: &str = include_str!("../assets/console/Module.bsl");
-const VERSION: &str = "13";
+const VERSION: &str = "14";
 /// Код человека стоит в попытке, чтобы после ошибки показать, до чего дошли переменные.
 const TRY: &str = "Попытка ";
 const CATCH: &str = ";Исключение ИИ_Итог.Вставить(\"ИИ_Ошибка\", ПодробноеПредставлениеОшибки(ИнформацияОбОшибке())); КонецПопытки;\n";
@@ -593,11 +593,80 @@ fn said(text: &str, all: &[patch::Method]) -> String {
     out + &text[at..]
 }
 
+/// Кадры стека с переменными. Ошибку, которую код поймал сам, забываем, как только пришла другая.
+const FRAMES: &str = r#"Процедура ИИ_Сбой(ИИ_М, ИИ_К, ИИ_Ош)
+	ИИ_Т = КраткоеПредставлениеОшибки(ИИ_Ош);
+	Если ИИ_Кадры = Неопределено Или ИИ_Слово <> ИИ_Т Тогда
+		ИИ_Кадры = Новый Массив;
+		ИИ_Слово = ИИ_Т;
+		ИИ_Полно = ПодробноеПредставлениеОшибки(ИИ_Ош);
+	КонецЕсли;
+	Если ИИ_Кадры.Количество() < 12 Тогда
+		ИИ_Кадры.Добавить(Новый Структура("method, vars", ИИ_М, ИИ_К));
+	КонецЕсли;
+КонецПроцедуры
+Процедура ИИ_Отдать(ИИ_Итог)
+	Если ИИ_Кадры <> Неопределено И СтрНайти(ИИ_Итог.ИИ_Ошибка, ИИ_Слово) > 0 Тогда
+		ИИ_Итог.ИИ_Ошибка = ИИ_Полно;
+		ИИ_Итог.Вставить("ИИ_Кадры", ИИ_Кадры);
+	КонецЕсли;
+КонецПроцедуры"#;
+
+/// Поставить методы в попытки. Вставки стоят после заголовка и перед концом метода, строки остаются на местах.
+fn catching(text: &str) -> String {
+    let all = query::tokens(text);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut put: Vec<(usize, String)> = vec![];
+    for m in patch::methods(text) {
+        let t: Vec<&query::Token> = all.iter().filter(|t| (m.from..m.to).contains(&t.line) && t.kind != query::Kind::Comment).collect();
+        let is = |i: usize, w: &[&str]| t.get(i).is_some_and(|x| x.kind == query::Kind::Word && w.contains(&x.low.as_str()));
+        let Some(mut i) = (0..t.len()).find(|i| is(*i, &["процедура", "функция", "procedure", "function"])) else { continue };
+        let mut depth = 0;
+        while i < t.len() {
+            depth += match t[i].text.as_str() { "(" => 1, ")" => -1, _ => 0 };
+            i += 1;
+            if depth == 0 && t[i - 1].text == ")" {
+                break;
+            }
+        }
+        if is(i, &["экспорт", "export"]) {
+            i += 1;
+        }
+        // Объявления переменных стоят только в начале метода.
+        while is(i, &["перем", "var"]) {
+            while i < t.len() && t[i].text != ";" {
+                i += 1;
+            }
+            i += 1;
+        }
+        let Some(end) = (i..t.len()).find(|k| is(*k, &["конецпроцедуры", "конецфункции", "endprocedure", "endfunction"])) else { continue };
+        // Пустому методу ломаться не на чем, а код в строке заголовка не трогаем.
+        if end == i || i == 0 || t[i].line == t[i - 1].line || is(0, &["асинх", "async"]) {
+            continue;
+        }
+        let body = lines[m.from..m.to].join("\n");
+        let mut vars: Vec<String> = tidy::params(&m.head).into_iter().map(|p| p.name).collect();
+        vars.extend(names(&body));
+        vars.extend((i..end).filter(|k| is(*k, &["каждого", "each"])).filter_map(|k| t.get(k + 1).map(|x| x.text.clone())));
+        let mut seen = std::collections::HashSet::new();
+        let keep: String = vars.iter().filter(|v| !v.starts_with("ИИ_") && seen.insert(v.to_lowercase())).take(40).map(|v| format!("ИИ_К.Вставить(\"{v}\", {v}); ")).collect();
+        put.push((t[i - 1].end(), " Попытка".into()));
+        put.push((t[end].at, format!(";Исключение ИИ_Ош = ИнформацияОбОшибке(); ИИ_К = Новый Структура; {keep}ИИ_Сбой(\"{}\", ИИ_К, ИИ_Ош); ВызватьИсключение; КонецПопытки; ", m.name)));
+    }
+    let mut out = text.to_owned();
+    for (at, x) in put.into_iter().rev() {
+        out.insert_str(at, &x);
+    }
+    out
+}
+
 /// Модуль временной обработки, а для клиента модуль её формы. Номера строк те же, что в редакторе.
-fn module(text: &str, kind: &Kind, args: &[String], client: bool, timed: bool) -> String {
+/// `caught`: при ошибке запомнить переменные каждого метода, через который она прошла.
+fn module(text: &str, kind: &Kind, args: &[String], client: bool, timed: bool, caught: bool) -> String {
     let side = if client { "&НаКлиенте " } else { "" };
-    let mut lines: Vec<String> = ready(text, kind, client, timed).lines().map(|l| if !client && l.trim_start().starts_with('&') { String::new() } else { l.to_owned() }).collect();
-    let extra = format!("{}{}", if timed { "Если ИИ_Сч <> Неопределено Тогда ИИ_Итог.Вставить(\"ИИ_Замер\", ИИ_Собрать()); КонецЕсли;\n" } else { "" }, if client { "ИИ_Итог.Вставить(\"ИИ_Сообщения\", ИИ_Слова());\n" } else { "" });
+    let whole = ready(text, kind, client, timed);
+    let mut lines: Vec<String> = if caught { catching(&whole) } else { whole }.lines().map(|l| if !client && l.trim_start().starts_with('&') { String::new() } else { l.to_owned() }).collect();
+    let extra = format!("{}{}{}", if caught { "Если ИИ_Итог.Свойство(\"ИИ_Ошибка\") Тогда ИИ_Отдать(ИИ_Итог); КонецЕсли;\n" } else { "" }, if timed { "Если ИИ_Сч <> Неопределено Тогда ИИ_Итог.Вставить(\"ИИ_Замер\", ИИ_Собрать()); КонецЕсли;\n" } else { "" }, if client { "ИИ_Итог.Вставить(\"ИИ_Сообщения\", ИИ_Слова());\n" } else { "" });
     match kind {
         Kind::Body(i) => {
             let vars: Vec<(String, String)> = names(&lines[*i..].join("\n")).into_iter().map(|n| (n.clone(), n)).collect();
@@ -617,7 +686,7 @@ fn module(text: &str, kind: &Kind, args: &[String], client: bool, timed: bool) -
             let call = if function { format!("ИИ_Итог.Вставить(\"Результат\", {call});") } else { format!("{call};") };
             let back: Vec<(String, String)> = params.iter().enumerate().filter(|(i, p)| given(*i) || !p.optional).map(|(i, p)| (p.name.clone(), format!("ИИ_{i}"))).collect();
             // С замером ошибка не должна оборвать запуск: до неё время уже посчитано.
-            let call = if timed || client { format!("{TRY}{call}\n{CATCH}") } else { call };
+            let call = if timed || client || caught { format!("{TRY}{call}\n{CATCH}") } else { call };
             lines.push(format!("{side}Функция ИИ_Тело(ИИ_П) Экспорт\nИИ_Итог = Новый Структура;\n{set}{call}\n{}{extra}Возврат ИИ_Итог;\nКонецФункции", keep(&back)));
         }
         Kind::Text => {}
@@ -626,6 +695,10 @@ fn module(text: &str, kind: &Kind, args: &[String], client: bool, timed: bool) -
     if timed {
         own += "ИИ_Сч, ИИ_Вр, ";
         lines.push(measure::helpers(side));
+    }
+    if caught {
+        own += "ИИ_Кадры, ИИ_Слово, ИИ_Полно, ";
+        lines.push(FRAMES.into());
     }
     if client {
         own += "ИИ_Речь, ";
@@ -656,7 +729,9 @@ fn error(text: &str, total: usize, shift: usize) -> Value {
             }
             continue;
         }
-        let own = skip && l.starts_with(char::is_whitespace) || l.contains("ИИ_") || l.starts_with("Ошибка инициализации модуля");
+        // Строка ниже кода человека: её дописали мы, чтобы его вызвать.
+        let ours = !out.is_empty() && here.captures(l).is_some_and(|c| c.get(1).is_some_and(|n| n.as_str().parse::<usize>().is_ok_and(|n| n > total)));
+        let own = ours || skip && l.starts_with(char::is_whitespace) || l.contains("ИИ_") || l.starts_with("Ошибка инициализации модуля");
         skip = false;
         let l = mark.replace(l, "").replace("<<?>>", "⟶");
         let l = l.trim().trim_start_matches(TRY).to_owned();
@@ -680,6 +755,8 @@ pub struct Own {
     /// Нужны запуску, а с формы ещё не прочитаны.
     pub lack: Vec<String>,
     pub opens: bool,
+    /// Путь и имя реквизитов, значения которых можно оставить для следующего запуска, и табличная ли это часть.
+    pub after: Vec<(String, String, bool)>,
 }
 
 impl Own {
@@ -689,7 +766,8 @@ impl Own {
             *l = format!("Перем {}; {l}", self.names.iter().map(|n| format!("{n} Экспорт")).collect::<Vec<_>>().join(", "));
         }
         let show: String = self.show.iter().map(|(n, table)| format!("Если Не ИИ_Итог.Свойство(\"{n}\") Тогда {} КонецЕсли;\n", if *table { format!("Попытка ИИ_Итог.Вставить(\"{n}\", {n}.Выгрузить()); Исключение ИИ_Итог.Вставить(\"{n}\", {n}); КонецПопытки;") } else { format!("ИИ_Итог.Вставить(\"{n}\", {n});") })).collect();
-        format!("{}\n{}\nПроцедура ИИ_После(ИИ_Итог) Экспорт\n{show}КонецПроцедуры", lines.join("\n"), self.code)
+        let after: String = self.after.iter().map(|(p, n, table)| format!("Попытка ИИ_З.Вставить(\"{p}\", {n}{}); Исключение ИИ_З = ИИ_З; КонецПопытки;\n", if *table { ".Выгрузить()" } else { "" })).collect();
+        format!("{}\n{}\nПроцедура ИИ_После(ИИ_Итог) Экспорт\n{show}КонецПроцедуры\nФункция ИИ_Значения() Экспорт\nИИ_З = Новый Соответствие;\n{after}Возврат ИИ_З;\nКонецФункции", lines.join("\n"), self.code)
     }
 }
 
@@ -706,6 +784,10 @@ pub struct Run {
     pub client: Option<bool>,
     /// Запуск для отладки и его точки останова.
     pub debug: Option<Vec<crate::debug::Point>>,
+    /// Вернуть значения реквизитов после запуска.
+    pub keep: bool,
+    /// Рассказать, что запуск изменил бы в базе. Только вместе с откатом.
+    pub watch: bool,
 }
 
 impl Console {
@@ -728,7 +810,8 @@ impl Console {
         if kind != Kind::Text {
             let opened = self.link.lock().unwrap().as_ref().map(|l| l.exe.clone());
             let exe = opened.or(exe).ok_or(crate::platform::NONE)?;
-            let text = module(&r.text, &kind, &r.args, client, r.timed);
+            // В отладчике значения видно и так, а лишние попытки мешали бы остановке на ошибке.
+            let text = module(&r.text, &kind, &r.args, client, r.timed, !client && r.debug.is_none());
             let text = own.map_or(text.clone(), |o| o.put(&text));
             match self.assembled(exe, text, client, turn).await? {
                 Some(out) => file = Some(out),
@@ -866,10 +949,11 @@ impl Console {
             d.own(&address, if client { form } else { object }, client, r.text.lines().count() as u32, r.debug.clone().unwrap_or_default()).await?;
             file = Some(address.into());
         }
-        let mut job = json!({"what": "code", "text": if kind == Kind::Text { wrapped(&r.text) } else { String::new() }, "args": r.args, "rollback": r.rollback, "limit": r.limit});
+        let mut job = json!({"what": "code", "text": if kind == Kind::Text { wrapped(&r.text) } else { String::new() }, "args": r.args, "rollback": r.rollback, "limit": r.limit, "watch": r.watch && r.rollback});
         let mut copy = None;
         if let Some(o) = r.own.as_ref().filter(|_| !client) {
             job["object"] = o.about.clone();
+            job["object"]["keep"] = r.keep.into();
             // Сам файл может быть занят конфигуратором, поэтому 1С получает копию. Без файла хватит и значений.
             if let (Some(from), Some(f)) = (&o.file, &file) {
                 let to = self.dir().ok_or("База не подключена")?.join("object.epf");
@@ -1006,6 +1090,28 @@ mod tests {
     use super::*;
     const CODE: &str = "&НаСервере\nФункция Сумма(А, Б = 2)\n\tВозврат А + Б;\nКонецФункции\n\nИтог = Сумма(1);\nСообщить(Итог);";
 
+    /// Выполнить свой код в настоящей 1С. AI1C_CODE: файл, части через строку «====», AI1C_BASE: база.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn live_script() {
+        let exe = crate::onec::platform(None).unwrap();
+        let c = Console::default();
+        c.open(&exe, &std::env::var("AI1C_BASE").unwrap(), None).unwrap();
+        let t = Instant::now();
+        while c.state()["state"] != "on" {
+            assert!(t.elapsed().as_secs() < 60, "{}", c.state());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        for part in std::fs::read_to_string(std::env::var("AI1C_CODE").unwrap()).unwrap().replace('\r', "").split("\n====\n") {
+            let (rollback, text) = (!part.starts_with("// запись"), part.to_owned());
+            let at = text.lines().position(|l| l.contains("// здесь")).unwrap_or(text.lines().count() - 1);
+            let run = Run { own: None, at, text, args: vec![], rollback, limit: 20, timed: false, client: None, debug: None, keep: false, watch: true };
+            println!("{}", serde_json::to_string_pretty(&c.code(None, run).await).unwrap());
+        }
+        c.close();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
     #[test]
     fn stops_waiting_for_closed_base() {
         let s = |n| Some(Duration::from_secs(n));
@@ -1017,6 +1123,22 @@ mod tests {
         let me = crate::win::command_line(std::process::id()).unwrap();
         assert!(me.contains("ai1c"), "{me}");
         assert!(!crate::win::started_with("нет-такой-пометки"));
+    }
+
+    #[test]
+    fn catches_variables() {
+        let code = "&НаСервере\nФункция А(Знач Б,\n\tВ = 2) Экспорт // слова\n\tПерем Г;\n\tГ = Б; Для Каждого С Из Г Цикл\n\tКонецЦикла;\n\tВозврат Г\nКонецФункции\nПроцедура Пустая()\nКонецПроцедуры";
+        let m = catching(code);
+        assert_eq!(m.lines().count(), code.lines().count());
+        let l: Vec<&str> = m.lines().collect();
+        assert_eq!((l[2], l[3]), ("\tВ = 2) Экспорт // слова", "\tПерем Г; Попытка"));
+        assert!(l[7].starts_with(";Исключение ") && l[7].ends_with("ВызватьИсключение; КонецПопытки; КонецФункции"));
+        for n in ["Б", "В", "Г", "С"] {
+            assert!(l[7].contains(&format!("ИИ_К.Вставить(\"{n}\", {n});")), "{}", l[7]);
+        }
+        assert_eq!(l[8..], ["Процедура Пустая()", "КонецПроцедуры"]);
+        let m = catching("Процедура А() Экспорт // слова\n\tБ = 1;\nКонецПроцедуры");
+        assert!(m.starts_with("Процедура А() Экспорт Попытка // слова\n"), "{m}");
     }
 
     #[test]
@@ -1036,11 +1158,11 @@ mod tests {
 
     #[test]
     fn keeps_line_numbers() {
-        let m = module(CODE, &Kind::Body(5), &[], false, false);
+        let m = module(CODE, &Kind::Body(5), &[], false, false, false);
         let l: Vec<&str> = m.lines().collect();
         assert_eq!((l[0], l[1], l[5]), ("", "Функция Сумма(А, Б = 2)", "Функция ИИ_Тело(ИИ_П) Экспорт ИИ_Итог = Новый Структура; Попытка Итог = Сумма(1);"));
         let Ok(k) = plan(CODE, 1) else { panic!() };
-        let m = module(CODE, &k, &["5".into(), String::new()], false, false);
+        let m = module(CODE, &k, &["5".into(), String::new()], false, false, false);
         assert!(m.contains("ИИ_Итог.Вставить(\"Результат\", Сумма(ИИ_0));") && !m.contains("ИИ_1") && !m.contains("Итог = Сумма(1)"), "{m}");
     }
 
@@ -1049,16 +1171,16 @@ mod tests {
         const FORM: &str = "&НаКлиенте\nПроцедура Нажать(Х)\n\tСообщить(Х);\n\tПроверить();\nКонецПроцедуры\n\n&НаСервере\nПроцедура Проверить()\n\tСообщить(1);\nКонецПроцедуры";
         let k = plan(FORM, 2).unwrap();
         assert!(client(FORM, &k) && !client(FORM, &plan(FORM, 8).unwrap()));
-        let m = module(FORM, &k, &["5".into()], true, true);
+        let m = module(FORM, &k, &["5".into()], true, true, false);
         let l: Vec<&str> = m.lines().collect();
         assert_eq!(l[0], "&НаКлиенте Перем ИИ_Сч, ИИ_Вр, ИИ_Речь; &НаКлиенте");
         assert_eq!((l[2], l[8]), ("\tИИ_Н = 0; ИИ_Т = 0; ИИ_З(ИИ_Н, ИИ_Т, 3); ИИ_Сообщить(Х);", "\tСообщить(1);"));
         assert!(m.contains("&НаКлиенте Функция ИИ_Тело(ИИ_П) Экспорт") && m.contains("ИИ_Собрать()"));
         // Методу без директивы клиент указываем сами.
-        let m = module("Функция А()\n\tВозврат 1;\nКонецФункции", &plan("Функция А()\n\tВозврат 1;\nКонецФункции", 1).unwrap(), &[], true, false);
+        let m = module("Функция А()\n\tВозврат 1;\nКонецФункции", &plan("Функция А()\n\tВозврат 1;\nКонецФункции", 1).unwrap(), &[], true, false, false);
         assert!(m.starts_with("&НаКлиенте Перем ИИ_Речь; &НаКлиенте Функция А()"), "{m}");
         // На сервере клиентских методов нет, номера строк те же.
-        let m = module(FORM, &plan(FORM, 8).unwrap(), &[], false, false);
+        let m = module(FORM, &plan(FORM, 8).unwrap(), &[], false, false, false);
         assert!(!m.contains("Нажать") && m.lines().nth(7) == Some("Процедура Проверить()"), "{m}");
     }
 
@@ -1079,6 +1201,8 @@ mod tests {
         assert_eq!((e["line"].as_u64(), e["text"].as_str()), (Some(2), Some("Деление на 0\nВ = А / Б;")));
         let e = error("{ВнешняяОбработка.Код0a1b.МодульОбъекта(3)}: Деление на 0\n\tВозврат 1/0;", 9, 0);
         assert_eq!((e["line"].as_u64(), e["text"].as_str()), (Some(2), Some("Деление на 0\nВозврат 1/0;")));
+        let e = error("{ВнешняяОбработка.Код0a1b.МодульОбъекта(3)}: Деление на 0\n{ВнешняяОбработка.Код0a1b.МодульОбъекта(3)}:\tВозврат 1/0;\n{ВнешняяОбработка.Код0a1b.МодульОбъекта(12)}:А();", 9, 0);
+        assert_eq!(e["text"], "Деление на 0\nВозврат 1/0;");
     }
 
     /// Настоящая 1С: AI1C_BASE=папка пробной базы, запуск с --ignored --nocapture. Открывает и сама закрывает базу.
@@ -1094,7 +1218,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         println!("{:.1?} {}", t.elapsed(), c.state());
-        let run = |text: &str, at: usize, args: &[&str], rollback: bool| c.code(Some(exe.clone()), Run { own: None, text: text.into(), at, args: args.iter().map(|a| a.to_string()).collect(), rollback, limit: 100, timed: false, client: None, debug: None });
+        let run = |text: &str, at: usize, args: &[&str], rollback: bool| c.code(Some(exe.clone()), Run { own: None, text: text.into(), at, args: args.iter().map(|a| a.to_string()).collect(), rollback, limit: 100, timed: false, client: None, debug: None, keep: false, watch: false });
         for (name, r) in [
             ("text", run("А = 2;\nРезультат = А * 21;\nСообщить(\"Привет\");\nТ = Новый ТаблицаЗначений;\nТ.Колонки.Добавить(\"Имя\");\nТ.Добавить().Имя = \"я\";\nС = Новый Структура(\"К, М\", 1, Новый Массив);\nД = '20260131';", 0, &[], true).await),
             ("fail", run("А = 1;\nБ = 0;\nВ = А / Б;", 0, &[], true).await),
@@ -1109,7 +1233,7 @@ mod tests {
         ] {
             println!("--- {name} {:.1?}\n{}", t.elapsed(), r.map_or_else(|e| e, |v| v.to_string()));
         }
-        let timed = |text: &str, at: usize, args: &[&str], timed: bool, client: Option<bool>| c.code(Some(exe.clone()), Run { own: None, text: text.into(), at, args: args.iter().map(|a| a.to_string()).collect(), rollback: true, limit: 100, timed, client, debug: None });
+        let timed = |text: &str, at: usize, args: &[&str], timed: bool, client: Option<bool>| c.code(Some(exe.clone()), Run { own: None, text: text.into(), at, args: args.iter().map(|a| a.to_string()).collect(), rollback: true, limit: 100, timed, client, debug: None, keep: false, watch: false });
         const LOOP: &str = "Функция Долго(Раз)\n\tИтог = 0;\n\tДля Сч = 1 По Раз Цикл\n\t\tИтог = Итог + Сч % 7;\n\tКонецЦикла;\n\tЕсли Итог > 5 Тогда Возврат Итог КонецЕсли;\nКонецФункции\n\nА = Долго(20000);\nБ = А + Долго(10);";
         const FORM: &str = "&НаКлиенте\nФункция Нажать(Х)\n\tСообщить(\"Клиент \" + Х);\n\tВозврат НаСервере(Х) + 1;\nКонецФункции\n\n&НаСервере\nФункция НаСервере(Х)\n\tВозврат Х * 2;\nКонецФункции";
         for (name, r) in [
@@ -1148,7 +1272,7 @@ mod tests {
             // Между двумя вопросами конфигурацию меняют снаружи.
             for n in 0..2 {
                 let t = Instant::now();
-                let v = c.code(None, Run { own: None, text: crate::meta::ask(&list), at: 0, args: vec![], rollback: true, limit: 1, timed: false, client: Some(false), debug: None }).await.unwrap();
+                let v = c.code(None, Run { own: None, text: crate::meta::ask(&list), at: 0, args: vec![], rollback: true, limit: 1, timed: false, client: Some(false), debug: None, keep: false, watch: false }).await.unwrap();
                 println!("--- {turn}.{n} {:?}\n{v}", t.elapsed());
                 let said = v["messages"].as_array().unwrap().iter().filter_map(|m| m.as_str()).collect::<Vec<_>>().join("\n");
                 println!("{:?}", crate::meta::learn(None, &said));
@@ -1174,7 +1298,7 @@ mod tests {
             assert!(t.elapsed() < Duration::from_secs(60), "{}", c.state());
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        let run = |text: &str, timed: bool| Run { own: None, text: text.into(), at: 0, args: vec![], rollback: true, limit: 100, timed, client: None, debug: None };
+        let run = |text: &str, timed: bool| Run { own: None, text: text.into(), at: 0, args: vec![], rollback: true, limit: 100, timed, client: None, debug: None, keep: false, watch: false };
         let long = tokio::spawn({
             let (c, r) = (c.clone(), run("К = ТекущаяДата() + 22;\nПока ТекущаяДата() < К Цикл\nКонецЦикла;", false));
             async move { c.code(None, r).await }

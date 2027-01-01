@@ -2,11 +2,11 @@
 'use strict';
 const Fill = (() => {
   // step: opening, fill, lost, fail. Полоса живёт, пока открыт тот же контекст.
-  let step = '', why = '', busy = false, open = false, whose = '', got = '', began = 0, at = 'queue', tick, shown = false, dropped = false;
+  let step = '', why = '', busy = false, again = false, open = false, whose = '', got = '', began = 0, at = 'queue', tick, shown = false, dropped = false;
   const now = () => Near.now(), id = () => now().file + '|' + now().title.split(': ')[0];
   const name = () => now().title.split(': ')[0] || 'обработка';
   const own = () => /^(Внешн|Обработка|Отч)/.test(now().title);
-  const ask = what => call(what, { title: now().title, file: now().file, text: Code.now().text });
+  const ask = (what, asked) => call(what, { asked, again: what === 'form.open' && again, title: now().title, file: now().file, text: Code.now().text });
   const list = l => l.length > 6 ? l.slice(0, 6).join(', ') + ` и ещё ${l.length - 6}` : l.join(', ');
   // Полоса говорит, чего ждём: иначе долгое открытие похоже на зависание.
   function opening() {
@@ -45,8 +45,10 @@ const Fill = (() => {
       el('button.tool', { title: 'Скрыть', 'aria-label': 'Скрыть', onclick: () => { if (step === 'opening') drop(); step = ''; draw(); } }, icon('close', 14)));
   }
   const fail = e => { step = 'fail'; why = 'Форма не открылась. ' + e.message.split('\n').slice(0, 2).join(' '); draw(); };
-  function start() {
+  // fresh: файл обработки записан заново, открытую форму нужно заменить новой.
+  function start(fresh) {
     if (busy) return;
+    again = fresh === true;
     if (!now().title) return Code.say('Выберите обработку или отчёт кнопкой «Контекст»: без этого неизвестно, какую форму открыть', true);
     Base.need($('near'), show);
   }
@@ -60,13 +62,13 @@ const Fill = (() => {
     // Функция, которую база сейчас выполняет, без значений формы всё равно не нужна.
     await Shapes.yield();
     if (dropped) { busy = false; step = ''; return draw(); }
-    try { const v = await ask('form.open'); busy = false; open = true; step = 'fill'; took(v); } catch (e) { busy = false; if (dropped) { step = ''; draw(); } else fail(e); }
+    try { const v = await ask('form.open'); busy = false; open = true; again = false; step = 'fill'; took(v); } catch (e) { busy = false; if (dropped) { step = ''; draw(); } else fail(e); }
     Shapes.check(0);
   }
   function took(v) {
     got = `Прочитано полей: ${v.count}`;
     draw();
-    if (v.changed) Shapes.check(0);
+    if (v.changed) { Shapes.check(0); Values.refresh(); }
   }
   // Сами читаем, только если форму открывали отсюда: чужие окна без просьбы не трогаем.
   async function read(asked) {
@@ -75,7 +77,7 @@ const Fill = (() => {
     busy = true;
     if (asked) draw();
     try {
-      const v = await ask('form.read');
+      const v = await ask('form.read', Boolean(asked));
       busy = false;
       if (v) { open = true; if (asked || step === 'lost') step = 'fill'; took(v); } else { open = false; if (asked || step === 'fill') step = 'lost'; draw(); }
     } catch (e) { busy = false; if (asked) fail(e); else draw(); }

@@ -748,7 +748,7 @@ impl App {
             }
             From::Draft => self.open_draft(),
             From::Faster { text, line } => self.desk_faster(text, line),
-            From::Repair { text, line, about } => self.desk_repair(text, line, about),
+            From::Repair { text, line, about, facts } => self.desk_repair(text, line, about, facts),
             From::Query { n, what, text, about, to } => self.query_job(n, what, text, about, to),
             From::Detach { .. } | From::Reopen { .. } | From::Clear | From::Model { .. } | From::Update | From::Drag | From::Swap => {}
         }

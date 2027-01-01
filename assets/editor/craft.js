@@ -376,7 +376,7 @@ const Sheet = (() => {
       document.body.append(over);
     }
     const body = el('div.body');
-    boxes[id] = el('section', { role: 'dialog', 'aria-modal': 'true', 'aria-label': title }, el('header', {}, icon(id === 'turn' ? 'braces' : 'regex', 18), el('h2', { text: title }), el('span.grow'), el('button.tool', { title: 'Закрыть (Esc)', 'aria-label': 'Закрыть', onclick: shut }, icon('close', 17))), body);
+    boxes[id] = el('section', { role: 'dialog', 'aria-modal': 'true', 'aria-label': title }, el('header', {}, icon({ turn: 'braces', store: 'form', deliver: 'check' }[id] || 'regex', 18), el('h2', { text: title }), el('span.grow'), el('button.tool', { title: 'Закрыть (Esc)', 'aria-label': 'Закрыть', onclick: shut }, icon('close', 17))), body);
     return body;
   }
   function show(id, focus) { if (over.hidden) back = document.activeElement; over.replaceChildren(boxes[id]); over.hidden = false; focus?.focus(); }

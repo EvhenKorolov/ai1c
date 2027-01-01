@@ -666,7 +666,14 @@ pub fn own(s: &Scope, line: usize) -> Option<crate::console::Own> {
     let (object, extra) = crate::held::names(s);
     let paths: Vec<String> = object.iter().map(|n| format!("объект.{}", n.to_lowercase())).chain(extra.iter().map(|n| n.to_lowercase())).collect();
     let help = HELP.split_inclusive("КонецФункции").next().unwrap_or("");
+    // «Ссылка», «Дата» и «Номер» нового документа значениями формы не бывают.
+    let after = list.iter().filter_map(|(n, _)| {
+        let low = n.to_lowercase();
+        let p = if form { low.clone() } else { format!("объект.{low}") };
+        paths.contains(&p).then(|| (p, n.clone(), !form && sections.contains(&low)))
+    }).collect();
     Some(crate::console::Own {
+        after,
         names: list.into_iter().map(|x| x.0).collect(),
         show,
         code: format!("{help}\nПроцедура ИИ_Реквизиты(ИИ_О, ИИ_Ф) Экспорт\n{set}КонецПроцедуры"),
@@ -950,13 +957,13 @@ pub mod tests {
         let w = look();
         assert_eq!((w.lack.clone(), w.have.len(), w.values.len(), w.opens), (vec![a.clone()], 0, 0, true));
         let s = Scope::new(&code, crate::help::none(), Some(&root), "Внешняя обработка: Модуль объекта").within(outer.clone());
-        crate::held::learn(&s, vec![crate::held::tests::field(&low, "пять")]);
+        crate::held::learn(&s, vec![crate::held::tests::field(&low, "пять")], true);
         let n = look();
         assert_eq!((n.lack.len(), n.have.clone(), n.values.len()), (0, vec![format!("{a} = пять")], 1));
         assert!(n.module.contains(&format!("ИИ_Рез = Х(ИИ_П[\"{low}\"]);")) && n.module.contains(&format!("{a} = ИИ_П[\"{low}\"];")), "{}", n.module);
         // Само значение в текст временной обработки не попадает, но другое значение это новый запуск.
         assert!(!n.module.contains("пять") && w.key != n.key);
-        crate::held::learn(&s, vec![crate::held::tests::field(&low, "шесть")]);
+        crate::held::learn(&s, vec![crate::held::tests::field(&low, "шесть")], true);
         assert!(look().key != n.key && look().module == n.module);
         std::fs::remove_dir_all(at).ok();
     }
@@ -1125,7 +1132,7 @@ pub mod tests {
         assert!(c.form(false, &about, None).await.unwrap().is_none());
         let t = std::time::Instant::now();
         // Прошлый код ещё идёт: форма ждёт его, и ожидание можно отменить.
-        let run = crate::console::Run { own: None, text: "К = ТекущаяДата() + 9;\nПока ТекущаяДата() < К Цикл\nКонецЦикла;".into(), at: 0, args: vec![], rollback: true, limit: 1, timed: false, client: None, debug: None };
+        let run = crate::console::Run { own: None, text: "К = ТекущаяДата() + 9;\nПока ТекущаяДата() < К Цикл\nКонецЦикла;".into(), at: 0, args: vec![], rollback: true, limit: 1, timed: false, client: None, debug: None, keep: false, watch: false };
         let stop = |ms: u64| { let c = &c; async move { tokio::time::sleep(std::time::Duration::from_millis(ms)).await; c.stop_waiting(); } };
         assert!(tokio::join!(c.code(None, run), stop(1500)).0.is_err());
         assert!(tokio::join!(c.form(true, &about, file.clone()), stop(1500)).0.is_err_and(|e| e.contains("остановлено")));
@@ -1150,13 +1157,13 @@ pub mod tests {
         let text = "Процедура Сохранить() Экспорт\n\tН = Новый Соответствие;\n\tН.Вставить(\"ДатаНачала\", ДатаНачала);\n\tТЗ = Счета.Выгрузить();\n\tПрефикс = Префикс + \"!\" + Формат(Н[\"ДатаНачала\"], \"ДФ=yyyyMMdd\") + \"|\" + ТЗ.Итог(\"Сумма\") + \"|\" + ТипЗнч(Счета) + ЭтотОбъект.ДатаОкончания;\nКонецПроцедуры";
         let go = |text: &'static str, at: usize, timed: bool| {
             let o = own(&Scope::new(text, &help, None, "Внешняя обработка ПробаФормы: Модуль объекта").within(outer.clone()), at);
-            c.code(None, crate::console::Run { own: o, text: text.into(), at, args: vec![], rollback: true, limit: 10, timed, client: None, debug: None })
+            c.code(None, crate::console::Run { own: o, text: text.into(), at, args: vec![], rollback: true, limit: 10, timed, client: None, debug: None, keep: false, watch: false })
         };
         let value = |v: &Value, n: &str| v["vars"].as_array().unwrap().iter().find(|x| x["name"] == n).map(|x| x.to_string()).unwrap_or_default();
         let v = go(text, 1, false).await.unwrap();
         println!("пустые: {v}");
         assert!(v["error"].is_null() && value(&v, "Префикс").contains("!|0|Внешняя обработка табличная часть"), "{v}");
-        assert!(crate::held::learn(&scope(), got));
+        assert!(crate::held::learn(&scope(), got, true));
         for timed in [false, true] {
             let v = go(text, 1, timed).await.unwrap();
             assert!(value(&v, "Счета").contains("columns"), "{v}");
@@ -1172,7 +1179,7 @@ pub mod tests {
         assert!(!wants(&scope()).iter().any(|w| w.name == "Данные"));
         tokio::time::sleep(std::time::Duration::from_secs(4)).await;
         let new = c.form(false, &about, None).await.unwrap().unwrap();
-        assert!(crate::held::learn(&scope(), new));
+        assert!(crate::held::learn(&scope(), new, false));
         // Открытая форма после запусков продолжает работать со своим сервером.
         println!("конец: {}", crate::held::get(&scope(), "объект.датаокончания").unwrap().text);
         assert_eq!(crate::held::get(&scope(), "объект.датаокончания").unwrap().text, "01.01.2028");

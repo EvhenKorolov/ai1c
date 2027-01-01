@@ -103,11 +103,13 @@ const spent = ms => ms === undefined ? '' : ms < 1000 ? `${ms.toLocaleString('ru
 const timesOf = n => `${n.toLocaleString('ru')} ${n % 10 > 1 && n % 10 < 5 && (n % 100 < 12 || n % 100 > 14) ? 'раза' : 'раз'}`;
 const rowsOf = n => { const d = n % 10, h = n % 100; return `${n.toLocaleString('ru')} ${d === 1 && h !== 11 ? 'строка' : d > 1 && d < 5 && (h < 12 || h > 14) ? 'строки' : 'строк'}`; };
 
+// Ячейка результата словами.
+const plain = v => v === null || v === undefined ? '' : v.d !== undefined ? v.d.replace(/^(\d+)-(\d+)-(\d+) (.*)$/, (_, y, m, d, h) => `${d}.${m}.${y}${h === '00:00:00' ? '' : ' ' + h}`) : v.z ? v.z : v === true ? 'Да' : v === false ? 'Нет' : typeof v === 'number' ? v.toLocaleString('ru', { maximumFractionDigits: 10 }) : String(v);
+
 // Таблица результата: порядок, отбор, итоги чисел, выгрузка.
 function grid(t, name = 'Результат') {
   const PAGE = 200;
   let sort = -1, down = false, find = '', shown = PAGE;
-  const plain = v => v === null || v === undefined ? '' : v.d !== undefined ? v.d.replace(/^(\d+)-(\d+)-(\d+) (.*)$/, (_, y, m, d, h) => `${d}.${m}.${y}${h === '00:00:00' ? '' : ' ' + h}`) : v.z ? v.z : v === true ? 'Да' : v === false ? 'Нет' : typeof v === 'number' ? v.toLocaleString('ru', { maximumFractionDigits: 10 }) : String(v);
   const key = v => v === null || v === undefined || v.z ? null : v.d ?? v;
   const number = t.columns.map((_, i) => t.rows.some(r => typeof r[i] === 'number') && t.rows.every(r => r[i] === null || r[i]?.z || typeof r[i] === 'number'));
   // Итоговые записи в сумму не берём: иначе числа посчитаются дважды.
@@ -152,7 +154,7 @@ const Runner = (() => {
   // lack: код ждёт решения о незаполненных реквизитах, blind: для какой обработки пустые согласованы.
   let reveal = '', lack = null, blind = '';
   const whose = () => ({ title: Near.now().title, file: Near.now().file });
-  let state = 'idle', began = 0, result = null, form = null, risk = null, ran = null, dbg = null, tick, side = null, timed = localStorage.getItem('timed') === 'yes', agreed = '', halted = false, hot = false, warming;
+  let state = 'idle', began = 0, result = null, form = null, risk = null, ran = null, dbg = null, tick, side = null, timed = localStorage.getItem('timed') === 'yes', agreed = '', halted = false, hot = false, warming, asking = false, mend = null;
   const atClient = plan => side === null ? plan.client : side;
   const show = () => Code.panel(dbg && !form && !risk && !lack && (state === 'run' || dbg.task && !result?.error) ? 'dbg' : 'run');
   const cell = v => el('span', { text: v });
@@ -162,6 +164,7 @@ const Runner = (() => {
     const c = Code.piece1();
     if (!c.text.trim()) return Code.say('Выполнять нечего: напишите код', true);
     dbg = how || null;
+    mend = null;
     Base.need(btn, () => prepare(c), Boolean(dbg));
     show();
   }
@@ -185,7 +188,8 @@ const Runner = (() => {
     form = risk = null;
     if (atClient(plan)) agreed = Base.name();
     halted = false;
-    state = 'run'; began = Date.now(); result = null; ran = { ...c, model: Code.editor().getModel() };
+    asking = false;
+    state = 'run'; began = Date.now(); result = null; ran = { ...c, args, model: Code.editor().getModel() };
     reveal = '';
     Code.fault(null);
     Code.times(null);
@@ -196,11 +200,12 @@ const Runner = (() => {
     const kept = Base.keep(), task = dbg?.task;
     // База может как раз узнавать состав функции.
     await Shapes.quiet();
-    try { if (halted) throw new Error('Запуск отменён, код не выполнялся'); await task?.before(c); result = await call('con.code', { text: c.text, line: c.at, ...whose(), args, rollback: !kept, limit: Base.limit(), timed: timed && !dbg, client: side, points: dbg ? Debug.own(c, dbg.extra) : undefined }); result.model = ran.model; result.saved = kept; if (result.error) trouble('', 'run'); }
+    try { if (halted) throw new Error('Запуск отменён, код не выполнялся'); await task?.before(c); result = await call('con.code', { text: c.text, line: c.at, ...whose(), args, rollback: !kept, limit: Base.limit(), timed: timed && !dbg, client: side, points: dbg ? Debug.own(c, dbg.extra) : undefined, keep: Values.keep(), watch: !kept && Changes.want(plan) }); result.model = ran.model; result.saved = kept; if (result.error) trouble('', 'run'); }
     catch (e) { trouble(e.message, 'run'); result = { error: { text: e.message, line: null } }; }
     clearInterval(tick);
     state = 'idle';
     hot = true;
+    if (result.held) Values.refresh();
     if (dbg) Debug.ended();
     if (task) await task.after(result, c).catch(e => Code.say(e.message, true));
     if (result.lines) { result.lines = result.lines.map(l => ({ ...l, line: l.line + c.from })).sort((a, b) => b.ms - a.ms || b.count - a.count); Code.times(result.lines); }
@@ -217,7 +222,7 @@ const Runner = (() => {
       if (!c.text.trim()) return;
       try {
         const plan = await call('con.plan', { text: c.text, line: c.at, ...whose() }), saved = JSON.parse(localStorage.getItem('args') || '{}');
-        await call('con.warm', { text: c.text, line: c.at, ...whose(), args: plan.params.map(p => saved[p.name.toLowerCase()] ?? p.value), timed, client: side });
+        await call('con.warm', { text: c.text, line: c.at, ...whose(), args: plan.params.map(p => saved[p.name.toLowerCase()] ?? p.value), timed, client: side, keep: Values.keep() });
       } catch { /* Код ещё не дописан. */ }
     }, 1500);
   }
@@ -246,16 +251,43 @@ const Runner = (() => {
     if (state === 'run') out.push(el('div.running', {}, el('i.pulse', {}), cell(`${Base.working() ? '1С заканчивает прошлый код, жду' : 'Выполняется'} ${Math.floor((Date.now() - began) / 1000)} с`), el('button.small', { onclick: () => call('con.stop') }, 'Не ждать')));
     else if (result) {
       const r = result, line = r.error?.line;
-      if (r.error) out.push(el('div.fail', {}, icon('error', 16), el('pre', { text: r.error.text }), line !== null && line !== undefined && el('button.small', { onclick: () => Code.goto(line + (ran?.from || 0) + 1, (r.error.col || 0) + 1) }, `Строка ${line + (ran?.from || 0) + 1}`)));
+      if (r.error) out.push(el('div.fail', {}, icon('error', 16), el('pre', { text: r.error.text }), line !== null && line !== undefined && el('button.small', { onclick: () => Code.goto(line + (ran?.from || 0) + 1, (r.error.col || 0) + 1) }, `Строка ${line + (ran?.from || 0) + 1}`), ran && line !== null && line !== undefined && !asking && !ran.mended && el('button.small.primary', { disabled: S.running, onclick: () => { asking = true; show(); document.querySelector('#problems .consent .row1')?.scrollIntoView({ block: 'nearest' }); } }, icon('spark', 14), 'Объяснить и исправить')));
+      if (r.error && asking) out.push(Explain.ask(r, fix, () => { asking = false; show(); }));
+      if (ran?.mended) out.push(el('div.warnbox.calm', {}, icon(r.error ? 'warn' : 'check', 17), el('span', { text: r.error ? 'С предложенной правкой ошибка осталась или появилась другая. Отклоните правку и попробуйте ещё раз' : 'С предложенной правкой код выполнился без ошибки. Правку можно принять' })));
       if (r.ms !== undefined) out.push(el('p.fact', { text: `${r.error ? 'Остановлено' : 'Выполнено'} за ${spent(r.ms)}${r.client ? ' на клиенте' : ''}. ${r.client ? 'Отката на клиенте нет.' : r.kept ? 'Код сам завершил транзакцию, поэтому его изменения остались в базе.' : r.saved ? (r.open ? 'Код не закрыл свою транзакцию, её изменения отменены.' : 'Изменения сохранены в базе.') : 'Изменения в базе отменены.'}` }));
+      if (r.held?.length) out.push(el('p.fact', { text: `Для следующего запуска оставлены: ${r.held.slice(0, 12).join(', ')}${r.held.length > 12 ? ` и ещё ${r.held.length - 12}` : ''}.` }));
+      if (r.error) out.push(...Explain.stack(r));
+      out.push(...Changes.view(r.changes, r.error));
       if (r.lines?.length) out.push(times(r.lines));
       if (r.messages?.length) out.push(el('h4', { text: 'Сообщения' }), el('pre.says', { text: r.messages.join('\n') }));
       if (r.vars?.length) out.push(el('h4', { text: 'Переменные' }), ...r.vars.map((v, i) => valueView(v, reveal ? v.name.toLowerCase() === reveal : i === 0 && Boolean(v.columns || v.items))));
     } else if (!form && !risk && !lack && !out.some(Boolean)) out.push(Base.error() ? el('div.fail', {}, icon('error', 16), el('pre', { text: Base.error() })) : el('p', { text: 'Ctrl+Enter выполняет выделенные строки, весь код или процедуру под курсором. Методы с &НаКлиенте работают на клиенте 1С, остальное на сервере. Здесь появятся сообщения, значения переменных и ошибки.' }));
     return out.filter(Boolean);
   }
+  // Отдать ошибку модели. Код в редакторе должен быть тем же, что выполнялся.
+  function fix(facts) {
+    const line = result.error.line + ran.from, same = Code.editor().getModel() === ran.model && Code.now().text.split('\n').slice(ran.from, ran.from + ran.text.split('\n').length).join('\n') === ran.text;
+    asking = false;
+    if (!same) { show(); return Code.say('Код изменился после запуска. Выполните его ещё раз', true); }
+    if (Code.repair(line + 1, result.error.text.split('\n')[0], facts)) mend = { args: ran.args, at: ran.at + ran.from, text: Code.now().text, model: ran.model };
+    show();
+  }
+  // Выполнить предложенную правку, не принимая её: тот же метод с теми же параметрами.
+  function retry(btn) {
+    const m = mend, text = Code.now().text, heads = t => { const out = []; t.split('\n').forEach((l, i) => { const h = l.match(METHOD); if (h) out.push([i, h[2].toLowerCase()]); }); return out; };
+    const was = heads(m.text).filter(([i]) => i <= m.at).at(-1), at = was ? heads(text).find(([, n]) => n === was[1])?.[0] : undefined;
+    const end = was && m.text.split('\n').findIndex((l, i) => i > was[0] && /^\s*(конецпроцедуры|конецфункции|endprocedure|endfunction)/i.test(l));
+    const inside = was && m.at <= end, c = { text, from: 0, at: inside ? at ?? -1 : text.split('\n').length - 1 };
+    if (c.at < 0) return Code.say('Метод, который выполнялся, в правке переименован. Примите её и запустите сами', true);
+    dbg = null;
+    Base.need(btn, async () => {
+      risk = form = lack = null;
+      try { const plan = await call('con.plan', { text: c.text, line: c.at, ...whose() }); check({ ...c, mended: true }, plan, m.args); } catch (e) { trouble(e.message); result = { error: { text: e.message, line: null } }; show(); }
+    });
+    show();
+  }
   Base.heard(() => Code.rerun());
-  return { start, warm, body,
+  return { start, warm, body, retry, mending: () => mend && mend.model === Code.editor()?.getModel() && Code.now().text !== mend.text,
     // Показать переменную прошлого запуска, если она в нём есть.
     reveal(name, model) {
       const low = name.toLowerCase();
@@ -265,5 +297,5 @@ const Runner = (() => {
       [...document.querySelectorAll('#problems .var b')].find(b => b.textContent.toLowerCase() === low)?.scrollIntoView({ block: 'center' });
       return true;
     },
-    busy: () => state === 'run', head: () => [Base.chip(), Base.guard(), sides(), meter(), Base.lim(() => Code.refresh()), Base.past('code', t => Code.put(t))] };
+    busy: () => state === 'run', head: () => [Base.chip(), Base.guard(), Values.chip(), sides(), Changes.chip(), meter(), Base.lim(() => Code.refresh()), Base.past('code', t => Code.put(t))] };
 })();

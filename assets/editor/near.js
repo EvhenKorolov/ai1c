@@ -104,8 +104,15 @@ const Near = (() => {
   setInterval(() => { if (!document.hidden) fresh(); }, 3000);
   addEventListener('focus', () => { fresh(); live(); });
   Base.heard(() => { const on = Base.on(); if (on && !base) live(); base = on; });
+  // Пока помощник сам пишет файл, перечитывать его не нужно.
+  async function work(f) {
+    if (busy) throw new Error('Состав обработки ещё читается. Повторите через несколько секунд');
+    busy = true;
+    draw();
+    try { return await f(); } finally { busy = false; await again(); }
+  }
   return {
-    now, put,
+    now, put, work,
     // Открыли другую вкладку.
     front(t) {
       tab = t;

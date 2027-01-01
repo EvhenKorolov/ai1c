@@ -189,6 +189,28 @@ const Probe = (() => {
     Code.panel('dbg');
     draw();
   }
+  // Тесты для проверки перед сдачей. Код из редактора берём нынешний, а не тот, что был при записи теста.
+  function fresh(text) {
+    const p = Trail.parse(text), END = /^\s*(конецпроцедуры|конецфункции)/i;
+    return tests.flatMap(t => {
+      if (t.title) return [t];
+      if (!p.methods.some(m => m.low === t.name.toLowerCase())) return [];
+      const l = t.code.split('\n'), end = l.findLastIndex(x => END.test(x));
+      return [{ ...t, code: Trail.closure(text, t.name) + '\n' + l.slice(end + 1).join('\n') }];
+    });
+  }
+  async function pass(list, go) {
+    const out = [], live = Debug.on();
+    if (live) await call('dbg.mute', { on: true }).catch(() => {});
+    try {
+      for (const t of list) {
+        if (!go()) break;
+        const r = await attempt(t.code).catch(e => ({ error: e.message }));
+        out.push({ name: t.name, ok: !r.error && r.hash === t.hash, error: r.error || '', want: t.text.slice(0, 120), text: (r.text || '').slice(0, 120) });
+      }
+    } finally { if (live) await call('dbg.mute', { on: false }).catch(() => {}); }
+    return out;
+  }
   async function check(list) {
     if (checking || !list.length) return;
     Code.panel('dbg');
@@ -242,5 +264,5 @@ const Probe = (() => {
       on && (st?.measuring ? ['stop', 'Закончить и показать строки', 'Отметить всё, что база выполнила с начала записи', () => lines(false, Debug.last()).catch(e => say(e.message, true))] : ['eye', 'Следить за строками всей базы', 'Поработайте в базе, потом закончите здесь же', () => lines(true).then(() => say('Поработайте в базе и выберите «Закончить и показать строки»'), e => say(e.message, true))]),
       live && ['save', 'Сделать тест из остановки', 'Параметры и результат текущего метода', make], tests.length && ['play', `Проверить тесты: ${tests.length}`, '', () => check([...tests])]].filter(Boolean);
   }
-  return { nodes, tools, record, covering, make, why, paint, check, sign: () => [phase, runs.length, picked, cause?.i, cause?.run.id, cover?.list.length, draft?.id, checking, tests.map(t => t.last?.at || 0), tests.length], tests: () => tests.length };
+  return { nodes, tools, record, covering, make, why, paint, check, fresh, pass, sign: () => [phase, runs.length, picked, cause?.i, cause?.run.id, cover?.list.length, draft?.id, checking, tests.map(t => t.last?.at || 0), tests.length], tests: () => tests.length };
 })();

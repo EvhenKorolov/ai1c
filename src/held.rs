@@ -1,15 +1,15 @@
 //! Значения, которые человек ввёл на форме обработки или отчёта в подключённой базе.
 //!
 //! Их видно при наведении на реквизит, и с ними выполняются функции. Держим только в памяти,
-//! пока открыт помощник: ни в файлы, ни модели они не попадают.
+//! пока открыт помощник. В файл попадает только набор, который человек сохранил сам, и без паролей.
 use crate::types::{K, Part, Scope};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Field {
     /// «объект.датаначала» для данных объекта, «датаначала» для реквизита самой формы.
     path: String,
@@ -21,6 +21,10 @@ pub struct Field {
 
 type Held = HashMap<String, HashMap<String, Field>>;
 static HELD: LazyLock<Mutex<Held>> = LazyLock::new(Default::default);
+/// Что в прошлый раз стояло на самой форме: её чтение не должно затирать набор, пока человек на ней ничего не менял.
+static FORM: LazyLock<Mutex<Held>> = LazyLock::new(Default::default);
+/// Откуда нынешние значения: форма, набор или прошлый запуск.
+static FROM: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
 
 fn held() -> MutexGuard<'static, Held> {
     HELD.lock().unwrap_or_else(|e| e.into_inner())
@@ -32,14 +36,159 @@ fn whose(s: &Scope) -> Option<String> {
     Some(format!("{}.{}|{}", o.kind, o.name, s.outer.as_ref().map_or(String::new(), |x| x.dir.display().to_string())).to_lowercase())
 }
 
-/// Запомнить прочитанное с формы. Возвращает, изменилось ли что-нибудь.
-pub fn learn(s: &Scope, fields: Vec<Field>) -> bool {
+fn from(key: &str, what: &str) {
+    FROM.lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_owned(), what.to_owned());
+}
+
+/// Запомнить прочитанное с формы. `asked`: человек сам попросил взять значения, тогда форма важнее всего.
+/// Возвращает, изменилось ли что-нибудь.
+pub fn learn(s: &Scope, fields: Vec<Field>, asked: bool) -> bool {
     let Some(key) = whose(s) else { return false };
     let new: HashMap<String, Field> = fields.into_iter().map(|f| (f.path.clone(), f)).collect();
+    let was = FORM.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), new.clone());
     let mut all = held();
-    let same = all.get(&key).is_some_and(|old| old.len() == new.len() && new.iter().all(|(p, f)| old.get(p).is_some_and(|o| o.inner == f.inner)));
-    all.insert(key, new);
-    !same
+    let now = all.entry(key.clone()).or_default();
+    let fresh: HashMap<String, Field> = match was.filter(|_| !asked) {
+        None => {
+            let same = now.len() == new.len() && new.iter().all(|(p, f)| now.get(p).is_some_and(|o| o.inner == f.inner));
+            if same {
+                return false;
+            }
+            now.clear();
+            new
+        }
+        // Берём только то, что на форме поменяли.
+        Some(w) => new.into_iter().filter(|(p, f)| w.get(p).is_none_or(|o| o.inner != f.inner)).collect(),
+    };
+    let changed = fresh.iter().any(|(p, f)| now.get(p).is_none_or(|o| o.inner != f.inner));
+    if changed {
+        now.extend(fresh);
+        from(&key, "с формы");
+    }
+    changed
+}
+
+/// Оставить то, что присвоил код. Возвращает имена изменённых реквизитов.
+pub fn keep(s: &Scope, fields: Vec<Field>) -> Vec<String> {
+    let Some(key) = whose(s) else { return vec![] };
+    let (object, own) = names(s);
+    let mut all = held();
+    let now = all.entry(key.clone()).or_default();
+    let mut out = vec![];
+    for f in fields {
+        // Пустое значение, которого не было и раньше, не новость.
+        if now.get(&f.path).map_or(f.empty, |o| o.inner == f.inner) {
+            continue;
+        }
+        let low = f.path.rsplit('.').next().unwrap_or("").to_owned();
+        out.push(object.iter().chain(&own).find(|n| n.to_lowercase() == low).cloned().unwrap_or(low));
+        now.insert(f.path.clone(), f);
+    }
+    if !out.is_empty() {
+        from(&key, "после запуска");
+    }
+    out
+}
+
+// ---------- наборы на диске ----------
+#[derive(Clone, Deserialize, Serialize)]
+struct Set {
+    name: String,
+    when: u64,
+    fields: Vec<Field>,
+    /// Чего в наборе нет: пароли, ключи и слишком большое.
+    skipped: Vec<String>,
+}
+
+fn shelf(s: &Scope) -> Option<std::path::PathBuf> {
+    let o = s.subject()?;
+    let whose = format!("{}.{}|{}", o.kind, o.name, s.outer.as_ref().and_then(|x| x.file()).map_or(String::new(), |f| f.display().to_string())).to_lowercase();
+    let hash = whose.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    Some(crate::update::local().join("sets").join(format!("{}-{:08x}.json", o.name, hash as u32)))
+}
+
+fn sets(s: &Scope) -> Vec<Set> {
+    shelf(s).and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn store(s: &Scope, all: &[Set]) -> Result<(), String> {
+    let p = shelf(s).ok_or("Выберите обработку кнопкой «Контекст»")?;
+    if all.is_empty() {
+        let _ = std::fs::remove_file(p);
+        return Ok(());
+    }
+    std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::write(&p, serde_json::to_vec(all).unwrap())).map_err(|e| format!("Набор не сохранён: {e}"))
+}
+
+/// Может ли значение попасть на диск. Пароль бывает и внутри: в колонке таблицы или в ключе структуры.
+fn safe(s: &Scope, f: &Field) -> bool {
+    let last = f.path.rsplit('.').next().unwrap_or("");
+    let columns = s.subject().and_then(|o| o.sections.iter().find(|x| x.name.to_lowercase() == last).map(|x| x.attrs.iter().any(|a| secret(&a.name)))).unwrap_or(false);
+    let low = f.inner.to_lowercase();
+    !secret(last) && !columns && f.inner.len() < 1_000_000 && !["парол", "password", "pwd=", "токен", "token", "secret", "apikey", "api_key", "bearer ", "authorization"].iter().any(|w| low.contains(w))
+}
+
+/// Что сейчас с реквизитами и какие есть наборы.
+pub fn about(s: &Scope) -> Value {
+    let Some(key) = whose(s) else { return json!({"count": 0, "sets": []}) };
+    let count = held().get(&key).map_or(0, |f| f.values().filter(|x| !x.empty).count());
+    let from = FROM.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned().unwrap_or_default();
+    json!({"count": count, "from": from, "sets": sets(s).iter().map(|x| json!({"name": x.name, "when": x.when, "count": x.fields.iter().filter(|f| !f.empty).count(), "skipped": x.skipped})).collect::<Vec<_>>()})
+}
+
+/// Сохранить нынешние значения под именем. Возвращает, чего в наборе нет.
+pub fn save(s: &Scope, name: &str) -> Result<Vec<String>, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Назовите набор".into());
+    }
+    let fields: Vec<Field> = whose(s).and_then(|k| held().get(&k).map(|f| f.values().cloned().collect())).unwrap_or_default();
+    if fields.is_empty() {
+        return Err("Значений ещё нет. Заполните форму или выполните код с сохранением реквизитов".into());
+    }
+    let (good, bad): (Vec<_>, Vec<_>) = fields.into_iter().partition(|f| safe(s, f));
+    let (object, own) = names(s);
+    let mut skipped: Vec<String> = bad.iter().filter(|f| !f.empty).map(|f| { let low = f.path.rsplit('.').next().unwrap_or(""); object.iter().chain(&own).find(|n| n.to_lowercase() == low).cloned().unwrap_or(low.to_owned()) }).collect();
+    skipped.sort();
+    let mut all = sets(s);
+    all.retain(|x| x.name.to_lowercase() != name.to_lowercase());
+    let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    all.insert(0, Set { name: name.to_owned(), when, fields: good, skipped: skipped.clone() });
+    all.truncate(40);
+    store(s, &all)?;
+    if let Some(k) = whose(s) {
+        from(&k, &format!("набор «{name}»"));
+    }
+    Ok(skipped)
+}
+
+/// Взять значения из набора. То, чего в нём нет нарочно, остаётся прежним.
+pub fn take(s: &Scope, name: &str) -> Result<Vec<String>, String> {
+    let set = sets(s).into_iter().find(|x| x.name == name).ok_or("Такого набора больше нет")?;
+    let key = whose(s).ok_or("Выберите обработку кнопкой «Контекст»")?;
+    let mut all = held();
+    let now = all.entry(key.clone()).or_default();
+    now.retain(|_, f| !safe(s, f));
+    let lack = set.skipped.iter().filter(|n| { let low = n.to_lowercase(); !now.keys().any(|p| p.rsplit('.').next() == Some(&low)) }).cloned().collect();
+    now.extend(set.fields.into_iter().map(|f| (f.path.clone(), f)));
+    drop(all);
+    from(&key, &format!("набор «{name}»"));
+    Ok(lack)
+}
+
+pub fn remove(s: &Scope, name: &str) -> Result<(), String> {
+    let mut all = sets(s);
+    all.retain(|x| x.name != name);
+    store(s, &all)
+}
+
+/// Забыть значения: реквизиты снова пустые.
+pub fn clear(s: &Scope) {
+    if let Some(k) = whose(s) {
+        held().remove(&k);
+        FORM.lock().unwrap_or_else(|e| e.into_inner()).remove(&k);
+        FROM.lock().unwrap_or_else(|e| e.into_inner()).remove(&k);
+    }
 }
 
 pub fn get(s: &Scope, path: &str) -> Option<Field> {
@@ -175,9 +324,27 @@ pub mod tests {
         needs(&s, 0, s.toks.len(), &mut out);
         assert_eq!(out, vec![(attr.clone(), format!("объект.{low}"))]);
         assert_eq!(hover(&s, at_(2)), json!({"ask": true}));
-        assert!(learn(&s, vec![field(&format!("объект.{low}"), "7")]));
-        assert!(!learn(&s, vec![field(&format!("объект.{low}"), "7")]));
+        let one = |v: &str| vec![field(&format!("объект.{low}"), v)];
+        assert!(learn(&s, one("7"), false));
+        assert!(!learn(&s, one("7"), false));
         assert_eq!(hover(&s, at_(2)), json!({"value": "7"}));
+        // Код поменял реквизит: пока форму не трогали, её чтение это не затирает.
+        assert_eq!(keep(&s, one("8")), vec![attr.clone()]);
+        assert!(!learn(&s, one("7"), false));
+        assert_eq!(hover(&s, at_(2)), json!({"value": "8"}));
+        assert!(learn(&s, one("9"), false) && learn(&s, one("5"), true));
+        assert!(!safe(&s, &field("объект.парольсервиса", "1")) && !safe(&s, &field("настройки", "Password=1")) && safe(&s, &field(&low, "1")));
+        // Набор хранится без паролей.
+        assert!(!learn(&s, vec![], false));
+        learn(&s, vec![field(&format!("объект.{low}"), "5"), field("объект.парольсервиса", "1")], true);
+        assert_eq!(save(&s, "Март").unwrap(), ["парольсервиса"]);
+        assert!(!std::fs::read_to_string(shelf(&s).unwrap()).unwrap().contains("парольсервиса\",\"text"));
+        clear(&s);
+        assert_eq!((hover(&s, at_(2)), take(&s, "Март").unwrap()), (json!({"ask": true}), vec!["парольсервиса".to_owned()]));
+        assert_eq!(hover(&s, at_(2)), json!({"value": "5"}));
+        assert_eq!(about(&s)["from"], "набор «Март»");
+        remove(&s, "Март").unwrap();
+        assert!(!shelf(&s).unwrap().exists() && take(&s, "Март").is_err());
         std::fs::remove_dir_all(at).ok();
     }
 }
