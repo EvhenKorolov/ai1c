@@ -1386,7 +1386,7 @@ mod tests {
         for client in [false, true] {
             let code = if client { "А = 1;\nБ = Новый Массив;\nБ.Добавить(А);\nСообщить(А);" } else { code }.to_owned();
             let points = if client { vec![p(2, "", 0, "")] } else { vec![p(5, "", 3, ""), p(4, "", 0, "вход {С.Количество()}"), p(9, "", 0, "")] };
-            let (c, run) = (con.clone(), crate::console::Run { text: code, at: 0, args: vec![], rollback: true, limit: 100, timed: false, client: Some(client), debug: Some(points) });
+            let (c, run) = (con.clone(), crate::console::Run { own: None, text: code, at: 0, args: vec![], rollback: true, limit: 100, timed: false, client: Some(client), debug: Some(points) });
             let work = tokio::spawn(async move { c.code(None, run).await });
             let next = async |was: u64| {
                 let mut rev = 0;
@@ -1422,7 +1422,7 @@ mod tests {
         }
         // Ошибка в коде.
         d.errors(true, "").await.unwrap();
-        let (c, run) = (con.clone(), crate::console::Run { text: "А = 0;\nБ = 1 / А;".into(), at: 0, args: vec![], rollback: true, limit: 10, timed: false, client: Some(false), debug: Some(vec![]) });
+        let (c, run) = (con.clone(), crate::console::Run { own: None, text: "А = 0;\nБ = 1 / А;".into(), at: 0, args: vec![], rollback: true, limit: 10, timed: false, client: Some(false), debug: Some(vec![]) });
         let work = tokio::spawn(async move { c.code(None, run).await });
         for _ in 0..10 {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1462,7 +1462,7 @@ mod tests {
         on().await;
         println!("окно впереди прежнее: {}", front == crate::win::foreground());
         let run = async |client, points: Option<Vec<Point>>| {
-            let r = crate::console::Run { text: "А = 1;\nБ = А + 1;\nВ = Б + 1;".into(), at: 0, args: vec![], rollback: true, limit: 10, timed: false, client: Some(client), debug: points };
+            let r = crate::console::Run { own: None, text: "А = 1;\nБ = А + 1;\nВ = Б + 1;".into(), at: 0, args: vec![], rollback: true, limit: 10, timed: false, client: Some(client), debug: points };
             let c = con.clone();
             tokio::spawn(async move { c.code(None, r).await })
         };
@@ -1534,7 +1534,7 @@ mod tests {
         let row = source(calc, Some(&root), None).unwrap().lines().position(|l| l.contains("Если Процент")).unwrap() as u32;
         d.points(vec![Point { title: calc.into(), line: row, on: true, ..Default::default() }, Point { title: "Внешняя обработка КодПроба: Модуль объекта".into(), line: 3, on: true, ..Default::default() }], Some(root), None, Some(var("AI1C_EPF").into())).await.unwrap();
         // В тесте обработка не раскрыта, поэтому её номер подставляем сами.
-        let run = crate::console::Run { text: format!("Проба.ПрямоИзФайла(\"{}\");", var("AI1C_EPF")), at: 0, args: vec![], rollback: true, limit: 10, timed: false, client: Some(false), debug: Some(vec![]) };
+        let run = crate::console::Run { own: None, text: format!("Проба.ПрямоИзФайла(\"{}\");", var("AI1C_EPF")), at: 0, args: vec![], rollback: true, limit: 10, timed: false, client: Some(false), debug: Some(vec![]) };
         let c = con.clone();
         let work = tokio::spawn(async move { c.code(None, run).await });
         for _ in 0..80 {
@@ -1580,7 +1580,7 @@ mod tests {
         let row = |t: &str| lines.lines().position(|l| l.contains(t)).unwrap() as u32;
         d.points(vec![], Some(root.clone()), None, None).await.unwrap();
         let run = |text: &str, points: Vec<Point>| {
-            let (c, run) = (con.clone(), crate::console::Run { text: text.into(), at: 0, args: vec![], rollback: true, limit: 100, timed: false, client: Some(false), debug: Some(points) });
+            let (c, run) = (con.clone(), crate::console::Run { own: None, text: text.into(), at: 0, args: vec![], rollback: true, limit: 100, timed: false, client: Some(false), debug: Some(points) });
             tokio::spawn(async move { c.code(None, run).await })
         };
         let stop = async || {

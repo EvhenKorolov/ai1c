@@ -149,10 +149,12 @@ function valueView(v, open) {
 
 // ---------- запуск кода ----------
 const Runner = (() => {
-  let reveal = '';
+  // lack: код ждёт решения о незаполненных реквизитах, blind: для какой обработки пустые согласованы.
+  let reveal = '', lack = null, blind = '';
+  const whose = () => ({ title: Near.now().title, file: Near.now().file });
   let state = 'idle', began = 0, result = null, form = null, risk = null, ran = null, dbg = null, tick, side = null, timed = localStorage.getItem('timed') === 'yes', agreed = '', halted = false, hot = false, warming;
   const atClient = plan => side === null ? plan.client : side;
-  const show = () => Code.panel(dbg && !form && !risk && (state === 'run' || dbg.task && !result?.error) ? 'dbg' : 'run');
+  const show = () => Code.panel(dbg && !form && !risk && !lack && (state === 'run' || dbg.task && !result?.error) ? 'dbg' : 'run');
   const cell = v => el('span', { text: v });
   // how: запуск с отладкой, extra в нём строки, на которых остановиться один раз.
   async function start(btn, how) {
@@ -164,9 +166,11 @@ const Runner = (() => {
     show();
   }
   async function prepare(c) {
-    risk = form = null;
+    risk = form = lack = null;
     try {
-      const plan = await call('con.plan', { text: c.text, line: c.at });
+      const plan = await call('con.plan', { text: c.text, line: c.at, ...whose() });
+      // С пустыми реквизитами код может сделать не то, чего ждут: спрашиваем один раз на обработку.
+      if (!atClient(plan) && plan.lack.length && blind !== Near.now().title) { lack = { c, plan }; result = null; return show(); }
       if (plan.params.length) { const saved = JSON.parse(localStorage.getItem('args') || '{}'); form = { c, plan, values: plan.params.map(p => saved[p.name.toLowerCase()] ?? p.value) }; result = null; return show(); }
       check(c, plan, []);
     } catch (e) { trouble(e.message); result = { error: { text: e.message, line: null } }; show(); }
@@ -192,7 +196,7 @@ const Runner = (() => {
     const kept = Base.keep(), task = dbg?.task;
     // База может как раз узнавать состав функции.
     await Shapes.quiet();
-    try { if (halted) throw new Error('Запуск отменён, код не выполнялся'); await task?.before(c); result = await call('con.code', { text: c.text, line: c.at, args, rollback: !kept, limit: Base.limit(), timed: timed && !dbg, client: side, points: dbg ? Debug.own(c, dbg.extra) : undefined }); result.model = ran.model; result.saved = kept; if (result.error) trouble('', 'run'); }
+    try { if (halted) throw new Error('Запуск отменён, код не выполнялся'); await task?.before(c); result = await call('con.code', { text: c.text, line: c.at, ...whose(), args, rollback: !kept, limit: Base.limit(), timed: timed && !dbg, client: side, points: dbg ? Debug.own(c, dbg.extra) : undefined }); result.model = ran.model; result.saved = kept; if (result.error) trouble('', 'run'); }
     catch (e) { trouble(e.message, 'run'); result = { error: { text: e.message, line: null } }; }
     clearInterval(tick);
     state = 'idle';
@@ -212,8 +216,8 @@ const Runner = (() => {
       const c = Code.piece1();
       if (!c.text.trim()) return;
       try {
-        const plan = await call('con.plan', { text: c.text, line: c.at }), saved = JSON.parse(localStorage.getItem('args') || '{}');
-        await call('con.warm', { text: c.text, line: c.at, args: plan.params.map(p => saved[p.name.toLowerCase()] ?? p.value), timed, client: side });
+        const plan = await call('con.plan', { text: c.text, line: c.at, ...whose() }), saved = JSON.parse(localStorage.getItem('args') || '{}');
+        await call('con.warm', { text: c.text, line: c.at, ...whose(), args: plan.params.map(p => saved[p.name.toLowerCase()] ?? p.value), timed, client: side });
       } catch { /* Код ещё не дописан. */ }
     }, 1500);
   }
@@ -230,6 +234,11 @@ const Runner = (() => {
     const out = [Base.question(), Base.waiting()];
     if (risk && atClient(risk.plan)) out.push(el('div.warnbox', {}, icon('warn', 17), el('span', { text: `Код выполнится на клиенте 1С. Отката там нет: всё, что он запишет, останется в базе «${Base.name()}».${risk.plan.writes.length ? ` В нём есть: ${risk.plan.writes.join(', ')}.` : ''}` }), el('button.small', { onclick: () => { risk = null; show(); } }, 'Отмена'), el('button.small.danger', { onclick: () => go(risk.c, risk.plan, risk.args) }, 'Выполнить на клиенте')));
     else if (risk) out.push(el('div.warnbox', {}, icon('warn', 17), el('span', { text: `Код изменит базу «${Base.name()}» без отката. В нём есть: ${risk.plan.writes.join(', ')}.` }), el('button.small', { onclick: () => { risk = null; show(); } }, 'Отмена'), el('button.small.danger', { onclick: () => go(risk.c, risk.plan, risk.args) }, 'Выполнить и сохранить')));
+    if (lack) {
+      const l = lack, names = l.plan.lack, drop = () => { lack = null; show(); };
+      out.push(el('div.warnbox', {}, icon('form', 17), el('span', { text: `Код обращается к реквизитам: ${names.slice(0, 8).join(', ')}${names.length > 8 ? ` и ещё ${names.length - 8}` : ''}. Их значения с формы ещё не взяты.` }), el('button.small', { onclick: drop }, 'Отмена'),
+        el('button.small', { title: 'Больше не спрашивать для этой обработки', onclick: () => { blind = Near.now().title; lack = null; prepare(l.c); } }, 'Выполнить с пустыми'), el('button.small.primary', { onclick: () => { lack = null; show(); Fill.start(); } }, icon('form', 14), l.plan.opens ? 'Заполнить на форме' : 'Взять значения')));
+    }
     if (form) {
       const f = form, submit = () => { const saved = JSON.parse(localStorage.getItem('args') || '{}'); f.plan.params.forEach((p, i) => { saved[p.name.toLowerCase()] = f.values[i]; }); localStorage.setItem('args', JSON.stringify(saved)); form = null; check(f.c, f.plan, f.values); };
       out.push(el('form.args', { onsubmit: e => { e.preventDefault(); submit(); } }, el('h4', { text: `Параметры метода ${f.plan.name}` }), ...f.plan.params.map((p, i) => el('label', {}, el('span', { text: p.name + (p.optional ? ', не обязательно' : '') }), el('input', { value: f.values[i], spellcheck: 'false', placeholder: 'Выражение 1С: 10, "текст", ТекущаяДата()', oninput: e => { f.values[i] = e.target.value; } }))), el('div.row', {}, el('button.small.primary', { type: 'submit' }, icon('play', 14), 'Выполнить'), el('button.small', { type: 'button', onclick: () => { form = null; show(); } }, 'Отмена'))));
@@ -242,7 +251,7 @@ const Runner = (() => {
       if (r.lines?.length) out.push(times(r.lines));
       if (r.messages?.length) out.push(el('h4', { text: 'Сообщения' }), el('pre.says', { text: r.messages.join('\n') }));
       if (r.vars?.length) out.push(el('h4', { text: 'Переменные' }), ...r.vars.map((v, i) => valueView(v, reveal ? v.name.toLowerCase() === reveal : i === 0 && Boolean(v.columns || v.items))));
-    } else if (!form && !risk && !out.some(Boolean)) out.push(Base.error() ? el('div.fail', {}, icon('error', 16), el('pre', { text: Base.error() })) : el('p', { text: 'Ctrl+Enter выполняет выделенные строки, весь код или процедуру под курсором. Методы с &НаКлиенте работают на клиенте 1С, остальное на сервере. Здесь появятся сообщения, значения переменных и ошибки.' }));
+    } else if (!form && !risk && !lack && !out.some(Boolean)) out.push(Base.error() ? el('div.fail', {}, icon('error', 16), el('pre', { text: Base.error() })) : el('p', { text: 'Ctrl+Enter выполняет выделенные строки, весь код или процедуру под курсором. Методы с &НаКлиенте работают на клиенте 1С, остальное на сервере. Здесь появятся сообщения, значения переменных и ошибки.' }));
     return out.filter(Boolean);
   }
   Base.heard(() => Code.rerun());

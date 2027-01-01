@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant, SystemTime};
 
 const MODULE: &str = include_str!("../assets/console/Module.bsl");
-const VERSION: &str = "12";
+const VERSION: &str = "13";
 /// Код человека стоит в попытке, чтобы после ошибки показать, до чего дошли переменные.
 const TRY: &str = "Попытка ";
 const CATCH: &str = ";Исключение ИИ_Итог.Вставить(\"ИИ_Ошибка\", ПодробноеПредставлениеОшибки(ИнформацияОбОшибке())); КонецПопытки;\n";
@@ -511,14 +511,14 @@ fn writes(text: &str, kind: &Kind) -> Vec<&'static str> {
     out
 }
 
-pub fn describe(text: &str, at: usize) -> Result<Value, String> {
+pub fn describe(text: &str, at: usize, own: Option<&Own>) -> Result<Value, String> {
     let kind = plan(text, at)?;
     let (name, params) = match &kind {
         Kind::Text => (String::new(), vec![]),
         Kind::Body(_) => ("код модуля".into(), vec![]),
         Kind::Method(m) => (m.name.clone(), tidy::params(&m.head).into_iter().map(|p| json!({"name": p.name, "optional": p.optional, "value": query::value_for(&p.name)})).collect()),
     };
-    Ok(json!({"client": client(text, &kind), "name": name, "params": params, "writes": writes(text, &kind), "build": kind != Kind::Text}))
+    Ok(json!({"client": client(text, &kind), "name": name, "params": params, "writes": writes(text, &kind), "lack": own.map_or(&[][..], |o| &o.lack), "opens": own.is_some_and(|o| o.opens), "build": kind != Kind::Text}))
 }
 
 fn keep(vars: &[(String, String)]) -> String {
@@ -667,7 +667,34 @@ fn error(text: &str, total: usize, shift: usize) -> Value {
     json!({"text": out.join("\n"), "line": place.map(|p| p.0 - 1), "col": place.map(|p| p.1.saturating_sub(1 + if p.0 == 1 { shift } else { 0 }))})
 }
 
+/// Реквизиты обработки или другого объекта, в модуле которого стоит код. Во временной обработке их
+/// нет, поэтому объявляем переменными модуля, а значения берём из настоящего объекта и с формы.
+pub struct Own {
+    pub names: Vec<String>,
+    /// Что показать после запуска вместе с переменными и табличная ли это часть.
+    pub show: Vec<(String, bool)>,
+    pub code: String,
+    /// Вид и имя объекта, значения с формы.
+    pub about: Value,
+    pub file: Option<PathBuf>,
+    /// Нужны запуску, а с формы ещё не прочитаны.
+    pub lack: Vec<String>,
+    pub opens: bool,
+}
+
+impl Own {
+    fn put(&self, text: &str) -> String {
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        if let Some(l) = lines.iter_mut().find(|l| !l.trim_start().starts_with('#')) {
+            *l = format!("Перем {}; {l}", self.names.iter().map(|n| format!("{n} Экспорт")).collect::<Vec<_>>().join(", "));
+        }
+        let show: String = self.show.iter().map(|(n, table)| format!("Если Не ИИ_Итог.Свойство(\"{n}\") Тогда {} КонецЕсли;\n", if *table { format!("Попытка ИИ_Итог.Вставить(\"{n}\", {n}.Выгрузить()); Исключение ИИ_Итог.Вставить(\"{n}\", {n}); КонецПопытки;") } else { format!("ИИ_Итог.Вставить(\"{n}\", {n});") })).collect();
+        format!("{}\n{}\nПроцедура ИИ_После(ИИ_Итог) Экспорт\n{show}КонецПроцедуры", lines.join("\n"), self.code)
+    }
+}
+
 pub struct Run {
+    pub own: Option<Own>,
     pub text: String,
     pub at: usize,
     pub args: Vec<String>,
@@ -692,7 +719,8 @@ impl Console {
     async fn prepare(&self, exe: Option<PathBuf>, r: &Run, turn: Option<u64>) -> Result<(Kind, Option<PathBuf>, bool), String> {
         let mut kind = plan(&r.text, r.at)?;
         let client = r.client.unwrap_or_else(|| client(&r.text, &kind));
-        if let (true, Kind::Text) = (client || r.timed || r.debug.is_some(), &kind) {
+        let own = r.own.as_ref().filter(|_| !client);
+        if let (true, Kind::Text) = (client || r.timed || r.debug.is_some() || own.is_some(), &kind) {
             // Отметкам, клиенту и отладке нужен настоящий модуль.
             kind = Kind::Body(r.text.lines().position(plain).unwrap_or(0));
         }
@@ -701,6 +729,7 @@ impl Console {
             let opened = self.link.lock().unwrap().as_ref().map(|l| l.exe.clone());
             let exe = opened.or(exe).ok_or(crate::platform::NONE)?;
             let text = module(&r.text, &kind, &r.args, client, r.timed);
+            let text = own.map_or(text.clone(), |o| o.put(&text));
             match self.assembled(exe, text, client, turn).await? {
                 Some(out) => file = Some(out),
                 None => return Ok((kind, None, client)),
@@ -837,8 +866,23 @@ impl Console {
             d.own(&address, if client { form } else { object }, client, r.text.lines().count() as u32, r.debug.clone().unwrap_or_default()).await?;
             file = Some(address.into());
         }
-        let job = json!({"what": "code", "text": if kind == Kind::Text { wrapped(&r.text) } else { String::new() }, "args": r.args, "rollback": r.rollback, "limit": r.limit});
+        let mut job = json!({"what": "code", "text": if kind == Kind::Text { wrapped(&r.text) } else { String::new() }, "args": r.args, "rollback": r.rollback, "limit": r.limit});
+        let mut copy = None;
+        if let Some(o) = r.own.as_ref().filter(|_| !client) {
+            job["object"] = o.about.clone();
+            // Сам файл может быть занят конфигуратором, поэтому 1С получает копию. Без файла хватит и значений.
+            if let (Some(from), Some(f)) = (&o.file, &file) {
+                let to = self.dir().ok_or("База не подключена")?.join("object.epf");
+                if std::fs::copy(from, &to).is_ok() {
+                    file = Some(format!("{}|{}", f.display(), to.display()).into());
+                    copy = Some(to);
+                }
+            }
+        }
         let v = self.send(&job, file.as_deref(), if client { "client" } else { "run" }, mark, None).await;
+        if let Some(c) = copy {
+            let _ = std::fs::remove_file(c);
+        }
         if let Some(d) = debug {
             d.done().await;
         }
@@ -1050,7 +1094,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         println!("{:.1?} {}", t.elapsed(), c.state());
-        let run = |text: &str, at: usize, args: &[&str], rollback: bool| c.code(Some(exe.clone()), Run { text: text.into(), at, args: args.iter().map(|a| a.to_string()).collect(), rollback, limit: 100, timed: false, client: None, debug: None });
+        let run = |text: &str, at: usize, args: &[&str], rollback: bool| c.code(Some(exe.clone()), Run { own: None, text: text.into(), at, args: args.iter().map(|a| a.to_string()).collect(), rollback, limit: 100, timed: false, client: None, debug: None });
         for (name, r) in [
             ("text", run("А = 2;\nРезультат = А * 21;\nСообщить(\"Привет\");\nТ = Новый ТаблицаЗначений;\nТ.Колонки.Добавить(\"Имя\");\nТ.Добавить().Имя = \"я\";\nС = Новый Структура(\"К, М\", 1, Новый Массив);\nД = '20260131';", 0, &[], true).await),
             ("fail", run("А = 1;\nБ = 0;\nВ = А / Б;", 0, &[], true).await),
@@ -1065,7 +1109,7 @@ mod tests {
         ] {
             println!("--- {name} {:.1?}\n{}", t.elapsed(), r.map_or_else(|e| e, |v| v.to_string()));
         }
-        let timed = |text: &str, at: usize, args: &[&str], timed: bool, client: Option<bool>| c.code(Some(exe.clone()), Run { text: text.into(), at, args: args.iter().map(|a| a.to_string()).collect(), rollback: true, limit: 100, timed, client, debug: None });
+        let timed = |text: &str, at: usize, args: &[&str], timed: bool, client: Option<bool>| c.code(Some(exe.clone()), Run { own: None, text: text.into(), at, args: args.iter().map(|a| a.to_string()).collect(), rollback: true, limit: 100, timed, client, debug: None });
         const LOOP: &str = "Функция Долго(Раз)\n\tИтог = 0;\n\tДля Сч = 1 По Раз Цикл\n\t\tИтог = Итог + Сч % 7;\n\tКонецЦикла;\n\tЕсли Итог > 5 Тогда Возврат Итог КонецЕсли;\nКонецФункции\n\nА = Долго(20000);\nБ = А + Долго(10);";
         const FORM: &str = "&НаКлиенте\nФункция Нажать(Х)\n\tСообщить(\"Клиент \" + Х);\n\tВозврат НаСервере(Х) + 1;\nКонецФункции\n\n&НаСервере\nФункция НаСервере(Х)\n\tВозврат Х * 2;\nКонецФункции";
         for (name, r) in [
@@ -1104,7 +1148,7 @@ mod tests {
             // Между двумя вопросами конфигурацию меняют снаружи.
             for n in 0..2 {
                 let t = Instant::now();
-                let v = c.code(None, Run { text: crate::meta::ask(&list), at: 0, args: vec![], rollback: true, limit: 1, timed: false, client: Some(false), debug: None }).await.unwrap();
+                let v = c.code(None, Run { own: None, text: crate::meta::ask(&list), at: 0, args: vec![], rollback: true, limit: 1, timed: false, client: Some(false), debug: None }).await.unwrap();
                 println!("--- {turn}.{n} {:?}\n{v}", t.elapsed());
                 let said = v["messages"].as_array().unwrap().iter().filter_map(|m| m.as_str()).collect::<Vec<_>>().join("\n");
                 println!("{:?}", crate::meta::learn(None, &said));
@@ -1130,7 +1174,7 @@ mod tests {
             assert!(t.elapsed() < Duration::from_secs(60), "{}", c.state());
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        let run = |text: &str, timed: bool| Run { text: text.into(), at: 0, args: vec![], rollback: true, limit: 100, timed, client: None, debug: None };
+        let run = |text: &str, timed: bool| Run { own: None, text: text.into(), at: 0, args: vec![], rollback: true, limit: 100, timed, client: None, debug: None };
         let long = tokio::spawn({
             let (c, r) = (c.clone(), run("К = ТекущаяДата() + 22;\nПока ТекущаяДата() < К Цикл\nКонецЦикла;", false));
             async move { c.code(None, r).await }

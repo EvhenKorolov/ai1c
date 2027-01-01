@@ -575,6 +575,108 @@ fn around(s: &Scope) -> Vec<(String, Vec<String>)> {
     out
 }
 
+/// Значение незаполненного реквизита, если настоящий объект создать не вышло. Ничего не угадываем.
+fn blank(ty: &Ty) -> String {
+    match &ty.names[..] {
+        [n] if n == "Дата" => "'00010101'".into(),
+        [n] if n == "ТабличнаяЧасть" || n.contains("ТабличнаяЧасть.") => value(&Ty { names: vec![TABLES[0].into()], ..ty.clone() }, ""),
+        [n] if matches!(n.as_str(), "Строка" | "Число" | "Булево") || TABLES.contains(&n.as_str()) || n.contains("Ссылка.") => value(ty, ""),
+        _ => "Неопределено".into(),
+    }
+}
+
+/// Реквизиты объекта, к которым обращается этот код: без них он во временной обработке не соберётся.
+/// `line`: строка курсора, по ней видно, какой метод запускают.
+pub fn own(s: &Scope, line: usize) -> Option<crate::console::Own> {
+    let o = s.subject()?;
+    // Слово после точки чужое, а перед скобкой это вызов: Дата(2026, 1, 1).
+    let whole = (0..s.toks.len()).any(|i| s.word(i, &["этотобъект", "thisobject"]) && !s.sign(i + 1, "."));
+    let words: HashSet<&str> = (0..s.toks.len())
+        .filter(|i| s.toks[*i].k == K::Word && !s.sign(i + 1, "(") && (*i == 0 || !s.sign(i - 1, ".") || *i > 1 && s.word(i - 2, &["этотобъект", "thisobject"])))
+        .map(|i| s.toks[i].low.as_str())
+        .collect();
+    let first = s.methods.first().map_or(usize::MAX, |m| m.line);
+    let mine: HashSet<String> = s.text.lines().take(first).filter(|l| ["перем ", "var "].iter().any(|w| l.trim_start().to_lowercase().starts_with(w))).flat_map(query::tokens).map(|t| t.low).collect();
+
+    let sections: HashSet<String> = o.sections.iter().map(|x| x.name.to_lowercase()).collect();
+    let mut keys: Vec<(String, Ty)> = o.dims.iter().chain(&o.res).chain(&o.attrs).map(|a| (a.name.clone(), Ty::of(&a.types))).collect();
+    keys.extend(o.sections.iter().map(|x| (x.name.clone(), Ty { keys: x.attrs.iter().map(|a| (a.name.clone(), Ty::of(&a.types))).collect(), ..Ty::one(TABLES[0]) })));
+    let form = s.part() == Part::Form;
+    let mut list: Vec<(String, String)> = vec![];
+    let fill = |n: &str| {
+        let low = n.to_lowercase();
+        let put = if sections.contains(&low) { format!("ИИ_О.{n}.Загрузить(ИИ_З);") } else { format!("ИИ_О.{n} = ИИ_З;") };
+        format!("ИИ_З = ИИ_Ф[\"объект.{low}\"]; Если ИИ_З <> Неопределено Тогда Попытка {put} Исключение ИИ_З = ИИ_З; КонецПопытки; КонецЕсли;\n")
+    };
+    if form {
+        for (n, t) in s.this().map(|t| t.keys.clone()).unwrap_or_default() {
+            if n != "Элементы" && !["Объект", "Отчет", "Запись"].contains(&n.as_str()) {
+                let low = n.to_lowercase();
+                list.push((n.clone(), format!("{n} = ИИ_Ф[\"{low}\"]; Если {n} = Неопределено Тогда {n} = {}; КонецЕсли;\n", blank(&t))));
+            }
+        }
+    } else {
+        let held = |n: &str, t: &Ty| {
+            let low = n.to_lowercase();
+            // Настоящий реквизит сам приводит значение к своему типу. Без объекта остаётся само значение.
+            format!("Попытка {n} = ИИ_О.{n}; Исключение {n} = ИИ_Ф[\"объект.{low}\"]; Если {n} = Неопределено Тогда {n} = {}; КонецЕсли; КонецПопытки;\n", blank(t))
+        };
+        list.extend(keys.iter().map(|(n, t)| (n.clone(), held(n, t))));
+        if !opens(&o.kind) {
+            for (n, t) in [("Ссылка", format!("{}Ссылка.{}", o.kind, o.name)), ("Дата", "Дата".into()), ("Номер", "Строка".into()), ("Код", "Строка".into()), ("Наименование", "Строка".into())] {
+                list.push((n.into(), held(n, &Ty::one(t))));
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    list.retain(|(n, _)| { let low = n.to_lowercase(); !low.starts_with('<') && !mine.contains(&low) && (whole || words.contains(low.as_str())) && seen.insert(low) });
+    // Данные формы и код, про который неизвестно, чей он: к реквизитам идут через «Объект».
+    let data: Vec<&str> = if form || !s.title.contains(": ") { ["Объект", "Отчет", "Запись"].into_iter().filter(|n| words.contains(n.to_lowercase().as_str()) && !mine.contains(&n.to_lowercase())).collect() } else { vec![] };
+    if list.is_empty() && data.is_empty() {
+        return None;
+    }
+    let show = list.iter().map(|x| (x.0.clone(), !form && sections.contains(&x.0.to_lowercase()))).collect();
+    let mut set: String = keys.iter().map(|k| fill(&k.0)).collect();
+    for n in data.iter().filter(|n| seen.insert(n.to_lowercase())) {
+        let parts: String = keys.iter().map(|(k, t)| format!("{n}.Вставить(\"{k}\", ?(ИИ_Ф[\"объект.{0}\"] = Неопределено, {1}, ИИ_Ф[\"объект.{0}\"]));\n", k.to_lowercase(), blank(t))).collect();
+        list.push(((*n).into(), format!("{n} = ИИ_О;\nЕсли {n} = Неопределено Тогда\n{n} = Новый Структура;\n{parts}КонецЕсли;\n")));
+    }
+    set.extend(list.iter().map(|x| x.1.as_str()));
+
+    // Что на самом деле понадобится запуску: метод под курсором либо код после методов.
+    let ranges = match s.methods.iter().find(|m| m.line <= line && line <= m.end_line) {
+        Some(m) => reach(s, m),
+        None => {
+            let after = s.methods.iter().map(|m| m.end_line + 1).max().unwrap_or(0);
+            let from = s.toks.iter().position(|t| t.line >= after).unwrap_or(s.toks.len());
+            let mut all: Vec<(usize, usize)> = (from..s.toks.len()).filter_map(|i| s.method_named(&called(s, i).filter(|c| c.module.is_none()).map(|c| s.toks[c.name].low.clone())?)).flat_map(|m| reach(s, &s.methods[m])).collect();
+            if from < s.toks.len() {
+                all.insert(0, (from, s.toks.len()));
+            } else if let [m] = &s.methods[..] {
+                all.extend(reach(s, m));
+            }
+            all
+        }
+    };
+    let mut needs = vec![];
+    for (a, b) in ranges {
+        crate::held::needs(s, a, b, &mut needs);
+    }
+    let lack = needs.iter().filter(|(_, p)| crate::held::get(s, p).is_none()).map(|x| x.0.clone()).collect();
+    let (object, extra) = crate::held::names(s);
+    let paths: Vec<String> = object.iter().map(|n| format!("объект.{}", n.to_lowercase())).chain(extra.iter().map(|n| n.to_lowercase())).collect();
+    let help = HELP.split_inclusive("КонецФункции").next().unwrap_or("");
+    Some(crate::console::Own {
+        names: list.into_iter().map(|x| x.0).collect(),
+        show,
+        code: format!("{help}\nПроцедура ИИ_Реквизиты(ИИ_О, ИИ_Ф) Экспорт\n{set}КонецПроцедуры"),
+        about: json!({"kind": o.kind, "name": o.name, "values": crate::held::sent(s, &paths)}),
+        file: s.outer.as_ref().and_then(|x| x.file()),
+        lack,
+        opens: opens(&o.kind),
+    })
+}
+
 fn module(s: &Scope, code: &str, call: &str) -> String {
     let mut lines: Vec<String> = if code.is_empty() { vec![String::new()] } else { code.lines().map(str::to_owned).collect() };
     let mut set = String::new();
@@ -952,6 +1054,30 @@ pub mod tests {
         assert_eq!(wants(&scope()).len(), 1);
     }
 
+    #[test]
+    fn gives_own_attributes() {
+        let _one = meta::tests::alone();
+        let root = meta::tests::sample("own");
+        let at = std::env::temp_dir().join(format!("ai1c-own-{}", std::process::id()));
+        let id = crate::around::tests::sample(&at, &root);
+        let outer = crate::around::get(&at, &id, Some(&root));
+        let (attr, part) = { let o = &outer.as_ref().unwrap().object; (o.attrs[0].name.clone(), o.sections[0].name.clone()) };
+        let help = crate::help::none();
+        let code = format!("Процедура А() Экспорт\n\tН = Новый Соответствие;\n\tН.Вставить(\"Д\", {attr});\nКонецПроцедуры\nПроцедура Б({attr})\n\tВ = {attr};\nКонецПроцедуры\nПроцедура В()\n\tБ(1);\n\t{part}.Выгрузить();\nКонецПроцедуры\n");
+        let find = |code: &str, line: usize| own(&Scope::new(code, help, Some(&root), "Внешняя обработка: Модуль объекта").within(outer.clone()), line);
+        let o = find(&code, 1).unwrap();
+        assert_eq!((o.lack.clone(), o.names.clone()), (vec![attr.clone()], vec![attr.clone(), part.clone()]));
+        assert!(o.code.contains(&format!("ИИ_О.{part}.Загрузить(ИИ_З)")) && o.code.contains(&format!("Попытка {attr} = ИИ_О.{attr};")), "{}", o.code);
+        // Параметр закрывает реквизит, а нужен только тот, до которого доходит этот метод.
+        assert!(find(&code, 5).unwrap().lack.is_empty());
+        assert_eq!(find(&code, 8).unwrap().lack, [part.clone()]);
+        // Своя переменная модуля, чужое поле и код без реквизитов.
+        assert!(find(&format!("Перем {attr};\nВ = {attr} + Выборка.{attr};"), 1).is_none());
+        // Несколько выделенных строк метода.
+        assert_eq!(find(&format!("В = {attr};\nГ = В;"), 0).unwrap().lack, [attr]);
+        std::fs::remove_dir_all(at).ok();
+    }
+
     /// Настоящая форма в базе AI1C_BASE: открыть, прочитать, выполнить цепочку функций с её значениями.
     #[tokio::test]
     #[ignore]
@@ -972,7 +1098,7 @@ pub mod tests {
                 assert!(p.contains("Form"));
                 *t = t.replacen("КонецПроцедуры", "\tОбъект.ДатаНачала = '20260301';\n\tОбъект.Префикс = \"Счёт \"\"1\"\"\";\n\tС = Объект.Счета.Добавить();\n\tС.Код = \"А1\";\n\tС.Сумма = 5;\nКонецПроцедуры", 1);
                 // Вместо человека поле меняет сама форма.
-                *t += "\n&НаКлиенте\nПроцедура ПриОткрытии(Отказ)\n\tПодключитьОбработчикОжидания(\"Позже\", 4, Истина);\nКонецПроцедуры\n&НаКлиенте\nПроцедура Позже() Экспорт\n\tОбъект.ДатаНачала = '20270501';\nКонецПроцедуры\n";
+                *t += "\n&НаКлиенте\nПроцедура ПриОткрытии(Отказ)\n\tПодключитьОбработчикОжидания(\"Позже\", 4, Истина);\nКонецПроцедуры\n&НаКлиенте\nПроцедура Позже() Экспорт\n\tОбъект.ДатаНачала = '20270501';\n\tОбъект.ДатаОкончания = Конец();\nКонецПроцедуры\n&НаСервере\nФункция Конец()\n\tВозврат '20280101';\nКонецФункции\n";
             }
             for (_, t) in m.iter_mut().filter(|x| x.0.ends_with("Ext/Form.xml")) {
                 *t = t.replace("</Events>", "<Event name=\"OnOpen\">ПриОткрытии</Event></Events>");
@@ -999,7 +1125,7 @@ pub mod tests {
         assert!(c.form(false, &about, None).await.unwrap().is_none());
         let t = std::time::Instant::now();
         // Прошлый код ещё идёт: форма ждёт его, и ожидание можно отменить.
-        let run = crate::console::Run { text: "К = ТекущаяДата() + 9;\nПока ТекущаяДата() < К Цикл\nКонецЦикла;".into(), at: 0, args: vec![], rollback: true, limit: 1, timed: false, client: None, debug: None };
+        let run = crate::console::Run { own: None, text: "К = ТекущаяДата() + 9;\nПока ТекущаяДата() < К Цикл\nКонецЦикла;".into(), at: 0, args: vec![], rollback: true, limit: 1, timed: false, client: None, debug: None };
         let stop = |ms: u64| { let c = &c; async move { tokio::time::sleep(std::time::Duration::from_millis(ms)).await; c.stop_waiting(); } };
         assert!(tokio::join!(c.code(None, run), stop(1500)).0.is_err());
         assert!(tokio::join!(c.form(true, &about, file.clone()), stop(1500)).0.is_err_and(|e| e.contains("остановлено")));
@@ -1020,7 +1146,25 @@ pub mod tests {
         let got = got.unwrap_or_else(|e| { c.close(); panic!("{e}") }).unwrap();
         println!("полей: {}", got.len());
         assert!(c.form(false, &about, None).await.unwrap().is_some_and(|l| l.len() == got.len()));
+        // Запуск и отладочный модуль видят реквизиты обработки: сначала пустые, потом с формы.
+        let text = "Процедура Сохранить() Экспорт\n\tН = Новый Соответствие;\n\tН.Вставить(\"ДатаНачала\", ДатаНачала);\n\tТЗ = Счета.Выгрузить();\n\tПрефикс = Префикс + \"!\" + Формат(Н[\"ДатаНачала\"], \"ДФ=yyyyMMdd\") + \"|\" + ТЗ.Итог(\"Сумма\") + \"|\" + ТипЗнч(Счета) + ЭтотОбъект.ДатаОкончания;\nКонецПроцедуры";
+        let go = |text: &'static str, at: usize, timed: bool| {
+            let o = own(&Scope::new(text, &help, None, "Внешняя обработка ПробаФормы: Модуль объекта").within(outer.clone()), at);
+            c.code(None, crate::console::Run { own: o, text: text.into(), at, args: vec![], rollback: true, limit: 10, timed, client: None, debug: None })
+        };
+        let value = |v: &Value, n: &str| v["vars"].as_array().unwrap().iter().find(|x| x["name"] == n).map(|x| x.to_string()).unwrap_or_default();
+        let v = go(text, 1, false).await.unwrap();
+        println!("пустые: {v}");
+        assert!(v["error"].is_null() && value(&v, "Префикс").contains("!|0|Внешняя обработка табличная часть"), "{v}");
         assert!(crate::held::learn(&scope(), got));
+        for timed in [false, true] {
+            let v = go(text, 1, timed).await.unwrap();
+            assert!(value(&v, "Счета").contains("columns"), "{v}");
+            assert!(v["error"].is_null() && value(&v, "Префикс").contains("!20260301|5|Внешняя обработка табличная часть"), "{v}");
+        }
+        let v = go("А = ДатаНачала;\nБ = 1 / 0;", 0, false).await.unwrap();
+        println!("строки: {v}");
+        assert!(v["error"]["line"] == 1 && value(&v, "ДатаНачала").contains("2026"), "{v}");
         let w = data();
         println!("есть: {:?}, нет: {:?}", w.have, w.lack);
         let (m, n, v) = w.job();
@@ -1029,6 +1173,9 @@ pub mod tests {
         tokio::time::sleep(std::time::Duration::from_secs(4)).await;
         let new = c.form(false, &about, None).await.unwrap().unwrap();
         assert!(crate::held::learn(&scope(), new));
+        // Открытая форма после запусков продолжает работать со своим сервером.
+        println!("конец: {}", crate::held::get(&scope(), "объект.датаокончания").unwrap().text);
+        assert_eq!(crate::held::get(&scope(), "объект.датаокончания").unwrap().text, "01.01.2028");
         // Значение изменилось: функция просится снова и работает уже с ним.
         let (m, n, v) = data().job();
         let said = c.shape(m, n, v).await;

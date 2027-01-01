@@ -246,9 +246,13 @@ impl Shared {
                 reply(Ok(Value::Null));
             }
             "con.planlog" => reply(Ok(crate::plan::settings(&text("name")).into())),
-            "con.plan" => reply(crate::console::describe(&text("text"), arg["line"].as_u64().unwrap_or(0) as usize)),
+            "con.plan" => {
+                let root = project_dir(&self.cfg.lock().unwrap()).and_then(|r| project::resolve(&r, "").ok());
+                drop(self.rt.spawn_blocking(move || reply(crate::console::describe(arg["text"].as_str().unwrap_or(""), arg["line"].as_u64().unwrap_or(0) as usize, own(&arg, root.as_deref()).as_ref()))));
+            }
             "con.code" | "con.warm" | "con.query" | "con.types" | "con.find" => {
                 let limit = arg["limit"].as_u64().unwrap_or(1000).clamp(1, 100_000);
+                let root = project_dir(&self.cfg.lock().unwrap()).and_then(|r| project::resolve(&r, "").ok());
                 self.rt.spawn(async move {
                     let t = arg["text"].as_str().unwrap_or("").to_owned();
                     reply(match what.as_str() {
@@ -260,7 +264,9 @@ impl Shared {
                         "con.code" | "con.warm" => {
                             let args = arg["args"].as_array().into_iter().flatten().map(|a| a.as_str().unwrap_or("").to_owned()).collect();
                             // Без явного выключения изменения всегда откатываются.
-                            let run = crate::console::Run { text: t, at: arg["line"].as_u64().unwrap_or(0) as usize, args, rollback: arg["rollback"].as_bool().unwrap_or(true), limit, timed: arg["timed"] == true, client: arg["client"].as_bool(), debug: arg["points"].is_array().then(|| serde_json::from_value(arg["points"].clone()).unwrap_or_default()) };
+                            let a = arg.clone();
+                            let own = tokio::task::spawn_blocking(move || own(&a, root.as_deref())).await.ok().flatten();
+                            let run = crate::console::Run { own, text: t, at: arg["line"].as_u64().unwrap_or(0) as usize, args, rollback: arg["rollback"].as_bool().unwrap_or(true), limit, timed: arg["timed"] == true, client: arg["client"].as_bool(), debug: arg["points"].is_array().then(|| serde_json::from_value(arg["points"].clone()).unwrap_or_default()) };
                             let exe = crate::onec::platform(me.dock.host().and_then(win::exe));
                             if what == "con.warm" { me.console.warm(exe, run).await } else { me.console.code(exe, run).await }
                         }
@@ -304,7 +310,7 @@ impl Shared {
                 self.rt.spawn(async move {
                     let run = async {
                         let list = tools::mentioned(arg["title"].as_str().unwrap_or(""), arg["text"].as_str().unwrap_or(""));
-                        let run = crate::console::Run { text: crate::meta::ask(&list), at: 0, args: vec![], rollback: true, limit: 1, timed: false, client: Some(false), debug: None };
+                        let run = crate::console::Run { own: None, text: crate::meta::ask(&list), at: 0, args: vec![], rollback: true, limit: 1, timed: false, client: Some(false), debug: None };
                         let v = me.console.code(None, run).await?;
                         let said = v["messages"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
                         tokio::task::spawn_blocking(move || crate::meta::learn(root.as_deref(), &said)).await.map_err(|e| e.to_string())?
@@ -488,6 +494,18 @@ impl Shared {
         let link = self.engine.link(Role::Fim, &cfg.local_completion, cfg.gpu, |_| ()).await?;
         local::complete(link, project_dir(&cfg).as_deref(), ctx, |_| ()).await
     }
+}
+
+/// Реквизиты объекта, в модуле которого стоит запускаемый код.
+fn own(arg: &Value, root: Option<&std::path::Path>) -> Option<crate::console::Own> {
+    let text = |k: &str| arg[k].as_str().unwrap_or("").to_owned();
+    let a = tools::Arg { text: text("text"), title: text("title"), file: text("file"), ..Default::default() };
+    if a.title.is_empty() {
+        return None;
+    }
+    let help = help::ready().unwrap_or_default();
+    // Недописанный код бывает любым: без реквизитов 1С хотя бы объяснит ошибку сама.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::shape::own(&a.scope(root, &help), arg["line"].as_u64().unwrap_or(0) as usize))).ok().flatten()
 }
 
 impl App {
