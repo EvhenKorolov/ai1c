@@ -10,7 +10,7 @@ use std::time::Duration;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Threading::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, IsWindowEnabled, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PWSTR};
 
@@ -227,6 +227,55 @@ pub fn bring_started(mark: &str) {
     let ours = windows_where(|w| unsafe { IsWindowVisible(w.h()) }.as_bool() && w.class().starts_with("V8TopLevelFrame"));
     if let Some(w) = ours.into_iter().find(|w| command_line(w.thread_pid().1).is_some_and(|l| l.contains(mark))) {
         bring(w);
+    }
+}
+
+/// Открытые окна 1С:Предприятия, верхнее первым. Конфигуратор сюда не входит.
+pub fn clients() -> Vec<Win> {
+    windows_where(|w| {
+        unsafe { IsWindowVisible(w.h()) }.as_bool()
+            && w.class().starts_with("V8TopLevelFrame")
+            && !w.title().is_empty()
+            && !is_configurator_title(&w.title())
+            && exe(w).and_then(|p| Some(p.file_stem()?.to_string_lossy().to_lowercase())).is_some_and(|n| n.starts_with("1cv8"))
+    })
+}
+
+/// Работает ли программа этого окна.
+pub fn running(pid: u32) -> bool {
+    unsafe {
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let mut code = 0;
+        let ok = GetExitCodeProcess(p, &mut code).is_ok();
+        let _ = CloseHandle(p);
+        ok && code == STILL_ACTIVE.0 as u32
+    }
+}
+
+/// Ждёт ли окно ответа на вопрос или диалог.
+pub fn asking(w: Win) -> bool {
+    w.alive() && !unsafe { IsWindowEnabled(w.h()) }.as_bool()
+}
+
+/// Передать окну файл так, как будто его перетащили мышью. Само окно на передний план не выходит.
+pub fn drop_file(w: Win, file: &std::path::Path) -> Result<(), String> {
+    use windows::Win32::System::Memory::*;
+    if asking(w) {
+        return Err("в окне 1С открыт вопрос или диалог. Закройте его и попробуйте ещё раз".into());
+    }
+    // DROPFILES: смещение списка, точка, признак рамки, признак Юникода. За ним сам список имён.
+    let mut b: Vec<u8> = [20u32, 50, 50, 0, 1].iter().flat_map(|n| n.to_le_bytes()).collect();
+    b.extend(file.as_os_str().to_string_lossy().encode_utf16().chain([0, 0]).flat_map(u16::to_le_bytes));
+    unsafe {
+        let g = GlobalAlloc(GHND, b.len()).map_err(|e| e.to_string())?;
+        let p = GlobalLock(g);
+        if p.is_null() {
+            return Err("не хватило памяти".into());
+        }
+        std::ptr::copy_nonoverlapping(b.as_ptr(), p.cast(), b.len());
+        let _ = GlobalUnlock(g);
+        // Память дальше принадлежит окну, которое приняло сообщение.
+        PostMessageW(Some(w.h()), WM_DROPFILES, WPARAM(g.0 as usize), LPARAM(0)).map_err(|_| "Windows не пропустила обращение к окну 1С. Если 1С запущена от имени администратора, запустите так же и помощника".to_owned())
     }
 }
 

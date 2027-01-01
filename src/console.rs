@@ -10,10 +10,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant, SystemTime};
 
 const MODULE: &str = include_str!("../assets/console/Module.bsl");
-const VERSION: &str = "11";
+const VERSION: &str = "12";
 /// Код человека стоит в попытке, чтобы после ошибки показать, до чего дошли переменные.
 const TRY: &str = "Попытка ";
 const CATCH: &str = ";Исключение ИИ_Итог.Вставить(\"ИИ_Ошибка\", ПодробноеПредставлениеОшибки(ИнформацияОбОшибке())); КонецПопытки;\n";
+
+/// Файл, в котором посредник из уже открытого окна найдёт папку обмена.
+const NOTE: &str = "окно.txt";
 
 struct Link {
     dir: PathBuf,
@@ -30,12 +33,34 @@ struct Link {
     gone: Option<Instant>,
     /// База открыта для отладки.
     debug: Option<std::sync::Arc<crate::debug::Session>>,
+    /// Окно, которое открыли до нас: помощник к нему только подключился.
+    window: Option<crate::win::Win>,
+    pid: u32,
+    /// 1С спросила, можно ли открыть посредника, и мы показали её окно.
+    asked: bool,
+    /// Номер сеанса 1С.
+    session: u32,
+}
+
+impl Link {
+    /// Работает ли 1С, с которой связались.
+    fn alive(&self) -> bool {
+        match self.window {
+            Some(_) => crate::win::running(self.pid),
+            None => crate::win::started_with(&self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+        }
+    }
+
+    /// Остановится ли код в этом окне. Чужое окно человек разрешает отлаживать сам.
+    fn debugged(&self) -> bool {
+        self.debug.as_ref().is_some_and(|d| !d.ended() && (self.window.is_none() || d.has(self.session)))
+    }
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
         if let Some(d) = &self.debug {
-            d.end("Базу закрыли, отладка закончена");
+            d.retire();
         }
     }
 }
@@ -67,6 +92,8 @@ pub struct Console {
     late: Mutex<Option<SystemTime>>,
     /// Обработки собираем по одной: вторая просьба о той же возьмёт готовую.
     making: tokio::sync::Mutex<()>,
+    /// Серверы отладки по базам. Живут вместе с помощником, чтобы окно 1С не пришлось открывать ещё раз.
+    servers: tokio::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<crate::debug::Session>>>,
     /// Номер последней просьбы собрать заранее.
     warm: AtomicU64,
 }
@@ -79,8 +106,34 @@ fn age(p: &Path) -> Option<Duration> {
 }
 
 impl Console {
-    /// Собрать посредника, если его ещё нет, и открыть базу в режиме предприятия.
+    /// Сервер отладки для базы: прежний, если он работает, или новый. `key`: строка соединения.
+    pub async fn server(&self, exe: &Path, key: &str, alias: &str) -> Result<std::sync::Arc<crate::debug::Session>, String> {
+        let mut all = self.servers.lock().await;
+        all.retain(|_, d| !d.ended());
+        let key = format!("{key}|{}", crate::platform::tag(exe));
+        if let Some(d) = all.get(&key) {
+            return Ok(d.clone());
+        }
+        let d = crate::debug::Session::start(exe, alias).await?;
+        all.insert(key, d.clone());
+        Ok(d)
+    }
+
+    /// Открыть базу в новом окне.
     pub fn open(&self, exe: &Path, base: &str, debug: Option<std::sync::Arc<crate::debug::Session>>) -> Result<(), String> {
+        self.link(exe, base, debug, None)
+    }
+
+    /// Подключиться к окну 1С, которое уже открыто: посредник откроется в нём.
+    pub fn attach(&self, exe: &Path, base: &str, window: crate::win::Win) -> Result<(), String> {
+        if !window.alive() {
+            return Err("Этого окна 1С уже нет".into());
+        }
+        self.link(exe, base, None, Some(window))
+    }
+
+    /// Собрать посредника, если его ещё нет, и открыть его: в новом окне базы или в готовом.
+    fn link(&self, exe: &Path, base: &str, debug: Option<std::sync::Arc<crate::debug::Session>>, window: Option<crate::win::Win>) -> Result<(), String> {
         self.close();
         let turn = self.turn.load(SeqCst);
         let home = update::local().join("console");
@@ -93,7 +146,7 @@ impl Console {
         let platform = crate::platform::tag(exe);
         let bridge = home.join(format!("ИИшница {VERSION} {platform}.epf"));
         if !bridge.is_file() {
-            build_bridge(exe, &bridge)?;
+            build_bridge(exe, &bridge, &home.join(NOTE))?;
         }
         let dir = home.join(onec::uuid());
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -102,8 +155,21 @@ impl Console {
             let _ = std::fs::remove_dir_all(&dir);
             return Err("Подключение отменено".into());
         }
+        let note = home.join(NOTE);
+        let _ = std::fs::remove_file(&note);
+        let link = Link { dir: dir.clone(), exe: exe.to_owned(), base: base.to_owned(), since: Instant::now(), seen: false, looked: Instant::now(), ran: window.is_some(), gone: Some(Instant::now()).filter(|_| window.is_none()), debug: debug.clone(), window, pid: window.map_or(0, |w| w.thread_pid().1), asked: false, session: 0 };
+        if let Some(w) = window {
+            std::fs::write(&note, format!("\u{feff}{}", dir.display())).map_err(|e| e.to_string())?;
+            if let Err(e) = crate::win::drop_file(w, &bridge) {
+                let _ = std::fs::remove_file(&note);
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(e);
+            }
+            *self.link.lock().unwrap() = Some(link);
+            return Ok(());
+        }
         start::launch(exe, "ENTERPRISE", base, &format!("/Execute \"{}\" /C \"ai1c={}\"{}", bridge.display(), dir.display(), debug.as_ref().map_or(String::new(), |d| format!(" {}", d.keys()))))?;
-        *self.link.lock().unwrap() = Some(Link { dir, exe: exe.to_owned(), base: base.to_owned(), since: Instant::now(), seen: false, looked: Instant::now(), ran: false, gone: Some(Instant::now()), debug });
+        *self.link.lock().unwrap() = Some(link);
         Ok(())
     }
 
@@ -119,7 +185,29 @@ impl Console {
 
     /// Сеанс отладки, если база открыта для неё.
     pub fn debug(&self) -> Option<std::sync::Arc<crate::debug::Session>> {
-        self.link.lock().unwrap().as_ref()?.debug.clone()
+        self.link.lock().unwrap().as_ref()?.debug.clone().filter(|d| !d.ended())
+    }
+
+    /// Чем открыта база и её строка соединения, которую назвала 1С.
+    pub fn opened(&self) -> Option<(PathBuf, String)> {
+        let l = self.link.lock().unwrap();
+        let l = l.as_ref()?;
+        let about: Value = serde_json::from_str(&onec::decode(&std::fs::read(l.dir.join("alive.json")).ok()?)).ok()?;
+        Some((l.exe.clone(), about["base"].as_str()?.to_owned()))
+    }
+
+    /// Отлаживать подключённую базу через этот сервер.
+    pub fn debug_with(&self, d: std::sync::Arc<crate::debug::Session>) {
+        if let Some(l) = self.link.lock().unwrap().as_mut() {
+            l.debug = Some(d);
+        }
+    }
+
+    /// Если это окно уже отлаживали, отладка в нём включена и сейчас.
+    fn known(&self, l: &mut Link, about: &Value) {
+        let Ok(all) = self.servers.try_lock() else { return };
+        let key = format!("{}|{}", start::key_of(about["base"].as_str().unwrap_or("")), crate::platform::tag(&l.exe));
+        l.debug = all.get(&key).filter(|d| !d.ended() && d.has(l.session)).cloned();
     }
 
     fn dir(&self) -> Option<PathBuf> {
@@ -131,12 +219,11 @@ impl Console {
         let mut link = self.link.lock().unwrap();
         let Some(l) = link.as_mut() else { return json!({"state": "none"}) };
         let beat = l.dir.join("beat.txt");
-        let mark = l.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let quiet = age(&beat).is_some_and(|a| a > QUIET);
         let mut dead = false;
         if quiet && l.looked.elapsed() > Duration::from_secs(1) {
             l.looked = Instant::now();
-            dead = !crate::win::started_with(&mark);
+            dead = !l.alive();
         }
         if dead || l.dir.join("closed.txt").exists() {
             let _ = std::fs::remove_dir_all(&l.dir);
@@ -163,7 +250,7 @@ impl Console {
         let about: Option<Value> = std::fs::read(l.dir.join("alive.json")).ok().and_then(|b| serde_json::from_str(&onec::decode(&b)).ok());
         if about.is_none() && l.looked.elapsed() > Duration::from_secs(1) {
             l.looked = Instant::now();
-            if crate::win::started_with(&mark) {
+            if l.alive() {
                 (l.ran, l.gone) = (true, None);
             } else {
                 l.gone.get_or_insert_with(Instant::now);
@@ -174,9 +261,25 @@ impl Console {
                 return json!({"state": "none", "failed": base, "why": why});
             }
         }
+        let asking = about.is_none() && l.window.is_some_and(crate::win::asking);
+        if asking && !std::mem::replace(&mut l.asked, true) {
+            crate::win::bring(l.window.unwrap());
+        }
         match about {
-            Some(a) => json!({"state": "on", "debug": l.debug.is_some(), "base": l.base, "about": a, "working": working, "fresh": !std::mem::replace(&mut l.seen, true)}),
-            None => json!({"state": "wait", "debug": l.debug.is_some(), "base": l.base, "seconds": l.since.elapsed().as_secs()}),
+            Some(a) => {
+                if l.session == 0 {
+                    l.session = a["session"].as_u64().unwrap_or(0) as u32;
+                    if let Some(w) = l.window {
+                        let _ = std::fs::remove_file(l.dir.with_file_name(NOTE));
+                        l.base = a["base"].as_str().and_then(start::name_of).unwrap_or_else(|| w.title());
+                    }
+                }
+                if l.debug.is_none() {
+                    self.known(l, &a);
+                }
+                json!({"state": "on", "known": start::listed(&l.base), "debug": l.debugged(), "attached": l.window.is_some(), "asked": l.asked, "base": l.base, "about": a, "working": working, "fresh": !std::mem::replace(&mut l.seen, true)})
+            }
+            None => json!({"state": "wait", "debug": l.debug.is_some(), "attached": l.window.is_some(), "asking": asking, "base": l.base, "seconds": l.since.elapsed().as_secs()}),
         }
     }
 
@@ -188,7 +291,9 @@ impl Console {
         *self.late.lock().unwrap() = None;
         dbms::disable();
         let link = self.link.lock().unwrap().take();
-        if let Some(l) = link {
+        if let Some(mut l) = link {
+            // Отладку гасит тот, кто отключает базу, и до этого места.
+            l.debug = None;
             let _ = put(&l.dir, &format!("{}\r\nquit", self.n.fetch_add(1, SeqCst) + 1));
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(3));
@@ -220,8 +325,13 @@ impl Console {
     /// `mark`: значение `stop` на начале запуска, `limit`: сколько ждать ответа.
     async fn send(&self, job: &Value, file: Option<&Path>, how: &str, mark: u64, limit: Option<Duration>) -> Result<Value, String> {
         let dir = self.dir().filter(|_| self.state()["state"] == "on").ok_or("База не подключена")?;
-        if self.busy.swap(true, SeqCst) {
-            return Err("Прошлый запуск ещё не закончился".into());
+        // Сразу после подключения помощник сам спрашивает базу о мелочах: это доли секунды.
+        let asked = Instant::now();
+        while self.busy.swap(true, SeqCst) {
+            if asked.elapsed() > Duration::from_secs(4) {
+                return Err("Прошлый запуск ещё не закончился".into());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let r = self.wait(&dir, job, file, how, mark, limit).await;
         self.busy.store(false, SeqCst);
@@ -281,7 +391,7 @@ fn put(dir: &Path, text: &str) -> Result<(), String> {
     Err("Задание не передано: файл обмена занят".into())
 }
 
-pub fn build_bridge(exe: &Path, out: &Path) -> Result<(), String> {
+pub fn build_bridge(exe: &Path, out: &Path, note: &Path) -> Result<(), String> {
     let state = Field { name: "Состояние".into(), title: "Состояние".into(), kind: "Строка".into(), required: false };
     let mut spec = Spec { name: "ПосредникПомощника".into(), title: "ИИшница 1С: консоль".into(), attributes: vec![state], ..Default::default() };
     spec.normalize();
@@ -289,7 +399,7 @@ pub fn build_bridge(exe: &Path, out: &Path) -> Result<(), String> {
         let mut f = onec::files(&spec, &Code::default(), version);
         for (path, text) in f.iter_mut() {
             if path.ends_with("Ext/Form/Module.bsl") {
-                *text = MODULE.into();
+                *text = MODULE.replace("%ОКНО%", &note.display().to_string());
             } else if path.ends_with("Ext/Form.xml") {
                 *text = text.replace("</Events>", "<Event name=\"OnOpen\">ПриОткрытии</Event><Event name=\"OnClose\">ПриЗакрытии</Event></Events>");
             }
@@ -694,6 +804,9 @@ impl Console {
 
     /// Показать окно подключённой базы: там человек заполняет форму.
     pub fn bring(&self) {
+        if let Some(w) = self.link.lock().unwrap().as_ref().and_then(|l| l.window) {
+            return crate::win::bring(w);
+        }
         if let Some(mark) = self.dir().and_then(|d| Some(d.file_name()?.to_string_lossy().into_owned())) {
             crate::win::bring_started(&mark);
         }

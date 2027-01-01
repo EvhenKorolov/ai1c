@@ -160,19 +160,49 @@ impl Shared {
                 });
             }
             "bases" => drop(self.rt.spawn_blocking(move || reply(Ok(crate::start::list())))),
+            "con.windows" => drop(self.rt.spawn_blocking(move || reply(Ok(crate::start::windows())))),
+            "con.bring" => {
+                self.console.bring();
+                reply(Ok(Value::Null));
+            }
+            // Отладка в окне, которое открыли без неё: человек впишет в нём этот адрес.
+            "con.debug" => {
+                self.rt.spawn(async move {
+                    let run = async {
+                        let (exe, connect) = me.console.opened().ok_or("База не подключена")?;
+                        let d = match me.console.debug() {
+                            Some(d) => d,
+                            None => me.console.server(&exe, &crate::start::key_of(&connect), &crate::start::alias_of(&connect)).await?,
+                        };
+                        me.console.debug_with(d.clone());
+                        Ok(json!(d.url))
+                    };
+                    reply(run.await);
+                });
+            }
             "con.open" => {
                 let (base, debug, server) = (text("name"), arg["debug"] == true, text("server"));
+                let (window, another) = (win::Win(arg["window"].as_i64().unwrap_or(0) as isize).some(), arg["another"] == true);
                 self.rt.spawn(async move {
                     let run = async {
                         let host = me.dock.host().and_then(win::exe);
                         let exe = crate::start::platform(&base, host).ok_or(crate::platform::NONE)?;
                         if let Some(d) = me.console.debug() {
-                            d.close().await;
+                            d.rest().await;
+                        }
+                        // Базу, которая уже открыта, второй раз не открываем.
+                        let ready = window.or_else(|| (server.is_empty() && !another).then(|| crate::start::window(&base)).flatten());
+                        if let Some(w) = ready {
+                            let exe = crate::platform::find(win::exe(w)).ok_or(crate::platform::NONE)?;
+                            return tokio::task::spawn_blocking(move || me.console.attach(&exe, &base, w)).await.map_err(|e| e.to_string())?.map(|_| Value::Null);
                         }
                         let alias = crate::start::alias(&base);
                         let session = match server.as_str() {
-                            _ if !debug => None,
-                            "" => Some(crate::debug::Session::start(&exe, &alias).await?),
+                            // Отладка понадобится позже, а окно открываем один раз. Без неё база тоже откроется.
+                            "" => match me.console.server(&exe, &crate::start::key(&base), &alias).await {
+                                Err(e) if debug => return Err(e),
+                                d => d.ok(),
+                            },
                             // Сервер отладки 1С, который указал человек.
                             url => Some(crate::debug::Session::join(url, &alias).await?),
                         };
@@ -189,7 +219,10 @@ impl Shared {
                     d.mine(n as u32);
                 }
                 // База открылась поверх панели и кода. Она нужна открытой, но не на виду.
-                if v["fresh"] == true {
+                if v["fresh"] == true && v["asked"] == true {
+                    win::bring(self.dock.panel());
+                }
+                if v["fresh"] == true && v["attached"] != true {
                     let front = win::foreground();
                     let ours = win::exe(front).and_then(|p| Some(p.file_stem()?.to_string_lossy().to_lowercase())).is_some_and(|n| n.starts_with("1cv8"));
                     if ours && Some(front) != self.dock.host() {
@@ -202,7 +235,7 @@ impl Shared {
             "con.close" => {
                 self.rt.spawn(async move {
                     if let Some(d) = me.console.debug() {
-                        d.close().await;
+                        d.rest().await;
                     }
                     let _ = tokio::task::spawn_blocking(move || me.console.close()).await;
                     reply(Ok(Value::Null));

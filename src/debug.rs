@@ -494,6 +494,7 @@ pub struct Session {
     waits: Mutex<HashMap<String, oneshot::Sender<Value>>>,
     rev: watch::Sender<u64>,
     over: AtomicBool,
+    rt: tokio::runtime::Handle,
     /// Точки передаём серверу по одному разу, чтобы поздняя просьба не затёрла новую.
     sending: tokio::sync::Mutex<()>,
 }
@@ -585,6 +586,7 @@ impl Session {
             waits: Default::default(),
             rev: watch::Sender::new(1),
             over: AtomicBool::new(false),
+            rt: tokio::runtime::Handle::current(),
             sending: Default::default(),
         });
         // Без foregroundAbility 1С не ждёт секунду на каждом шаге, пока отладчик поднимет своё окно.
@@ -610,7 +612,8 @@ impl Session {
                         let quiet = n.kids.is_empty();
                         s.events(&n).await;
                         if quiet {
-                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            // Пока останавливаться негде, спрашиваем реже.
+                            tokio::time::sleep(Duration::from_millis(if s.idle() { 400 } else { 40 })).await;
                         }
                     }
                     Err(e) => {
@@ -661,6 +664,52 @@ impl Session {
         self.over.store(true, SeqCst);
         self.waits.lock().unwrap().clear();
         self.told();
+    }
+
+    pub fn ended(&self) -> bool {
+        self.over.load(SeqCst)
+    }
+
+    /// Виден ли серверу отладки этот сеанс 1С.
+    pub fn has(&self, session: u32) -> bool {
+        session > 0 && self.st.lock().unwrap().targets.iter().any(|t| t.session == session)
+    }
+
+    fn idle(&self) -> bool {
+        let s = self.st.lock().unwrap();
+        s.points.is_empty() && s.own.points.is_empty() && s.own.ids.is_empty() && s.stops.is_empty() && s.walk.is_none() && s.trace.is_none() && !s.errors.0 && !s.measuring
+    }
+
+    /// Базу отключили: отпустить код, снять точки и ждать следующего подключения. Чужой сервер отпускаем совсем.
+    pub async fn rest(&self) {
+        if self.shared {
+            return self.close().await;
+        }
+        if self.st.lock().unwrap().measuring {
+            let _ = self.measure(false).await;
+        }
+        let stops: Vec<String> = {
+            let mut s = self.st.lock().unwrap();
+            s.own = Own::default();
+            s.points.clear();
+            (s.walk, s.trace, s.mine, s.muted) = (None, None, None, false);
+            s.picked.clear();
+            s.log.clear();
+            s.passes.clear();
+            std::mem::take(&mut s.stops).into_iter().map(|x| x.target).collect()
+        };
+        let _ = self.errors(false, "").await;
+        let _ = self.push().await;
+        for t in stops {
+            let _ = self.step_raw(&t, "Continue").await;
+        }
+        self.told();
+    }
+
+    /// То же, когда ждать некому.
+    pub fn retire(self: &Arc<Self>) {
+        let me = self.clone();
+        self.rt.spawn(async move { me.rest().await });
     }
 
     /// Отпустить всё, что стоит, и закончить. База остаётся открытой и работает дальше.
@@ -1389,6 +1438,82 @@ mod tests {
         println!("итог {:?}", work.await.unwrap());
         con.close();
         d.close().await;
+    }
+
+    /// Окно 1С, которое открыл человек. AI1C_PID: его программа. Отладку в окне по адресу из журнала включает другой.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn live_attach() {
+        let pid: u32 = std::env::var("AI1C_PID").unwrap().parse().unwrap();
+        let w = crate::win::clients().into_iter().find(|w| w.thread_pid().1 == pid).unwrap();
+        let exe = crate::platform::find(crate::win::exe(w)).unwrap();
+        println!("окна {} найдено {:?}", crate::start::windows(), crate::start::window(&std::env::var("AI1C_BASE").unwrap()));
+        let front = crate::win::foreground();
+        let con = Arc::new(crate::console::Console::default());
+        let on = async || {
+            let t = Instant::now();
+            con.attach(&exe, "проба", w).unwrap();
+            while con.state()["state"] != "on" {
+                assert!(t.elapsed() < Duration::from_secs(40), "{}", con.state());
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            println!("подключено за {:?}: {}", t.elapsed(), con.state());
+        };
+        on().await;
+        println!("окно впереди прежнее: {}", front == crate::win::foreground());
+        let run = async |client, points: Option<Vec<Point>>| {
+            let r = crate::console::Run { text: "А = 1;\nБ = А + 1;\nВ = Б + 1;".into(), at: 0, args: vec![], rollback: true, limit: 10, timed: false, client: Some(client), debug: points };
+            let c = con.clone();
+            tokio::spawn(async move { c.code(None, r).await })
+        };
+        println!("код {:?}", run(false, None).await.await.unwrap());
+        let (exe1, connect) = con.opened().unwrap();
+        let d = con.server(&exe1, &crate::start::key_of(&connect), "DefAlias").await.unwrap();
+        con.debug_with(d.clone());
+        assert_eq!(con.state()["debug"], false);
+        println!("адрес {}", d.url);
+        for turn in 0..2 {
+            for _ in 0..60 {
+                if con.state()["debug"] == true { break; }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            assert_eq!(con.state()["debug"], true, "отладку не включили");
+            d.mine(con.state()["about"]["session"].as_u64().unwrap() as u32);
+            for client in [false, true, false] {
+                let t = Instant::now();
+                let work = run(client, Some(vec![Point { line: 1, on: true, ..Default::default() }])).await;
+                let mut stood = false;
+                while !work.is_finished() && t.elapsed() < Duration::from_secs(20) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if !d.state(0).await["stop"].is_null() {
+                        println!("стоит за {:?}: {}", t.elapsed(), d.locals(0).await.unwrap());
+                        // Долгая остановка не должна выглядеть закрытой базой.
+                        if turn == 0 && !client && !stood { tokio::time::sleep(Duration::from_secs(14)).await; assert_eq!(con.state()["state"], "on"); }
+                        stood = true;
+                        d.go("go", "").await.unwrap();
+                    }
+                }
+                assert!(stood, "не остановилось, на клиенте: {client}");
+                work.await.unwrap().unwrap();
+            }
+            d.rest().await;
+            con.close();
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            if turn == 0 { on().await; }
+        }
+        d.close().await;
+        // Помощника закрыли и открыли снова: сервер отладки другой, окно то же.
+        on().await;
+        let d = con.server(&exe1, &crate::start::key_of(&connect), "DefAlias").await.unwrap();
+        con.debug_with(d.clone());
+        let t = Instant::now();
+        while con.state()["debug"] != true && t.elapsed() < Duration::from_secs(12) {
+            let _ = run(false, None).await.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        println!("после перезапуска {} отладка {} за {:?}", d.url, con.state()["debug"], t.elapsed());
+        con.close();
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 
     /// Как 1С называет обработку, открытую из файла. AI1C_EPF: файл.

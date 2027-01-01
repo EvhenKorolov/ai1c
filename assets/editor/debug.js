@@ -422,7 +422,7 @@ const Debug = (() => {
     for (const [kind, user, n, picked] of st?.targets || []) { const x = by.get(n) || by.set(n, { n, user, picked, kinds: [] }).get(n); x.user ||= user; if (!x.kinds.includes(kind)) x.kinds.push(kind); }
     const list = [...by.values()].sort((a, b) => (b.n === st.mine) - (a.n === st.mine) || a.n - b.n);
     return [...list.map(x => el('label.bprow', { title: 'Без отметки код этого сеанса не останавливается' }, el('input', { type: 'checkbox', checked: x.picked, onchange: e => call('dbg.session', { n: x.n, on: e.target.checked }).catch(e => say(e.message, true)) }), el('span.ln', { text: x.n }), el('span', { text: x.kinds.join(', ') }), el('small', { text: [x.n === st.mine ? 'сеанс помощника' : '', x.user].filter(Boolean).join(', ') }))),
-      el('p', { text: st?.shared ? 'Чужие сеансы без отметки работают как обычно. Отметьте тот, который хотите остановить.' : 'Здесь видны сеансы, открытые отсюда, и их фоновые задания. Окно, которое открыли раньше сами, 1С подключить не даёт.' }),
+      el('p', { text: st?.shared ? 'Чужие сеансы без отметки работают как обычно. Отметьте тот, который хотите остановить.' : `Здесь видны сеансы, открытые отсюда, и их фоновые задания. Своё окно можно добавить: включите в его параметрах отладку по HTTP с адресом ${st?.url}.` }),
       el('div.row1', {}, el('button.small', { title: 'Например, под другим пользователем', onclick: () => call('dbg.another').catch(e => say(e.message, true)) }, icon('window', 14), 'Ещё окно этой базы'))];
   }
   // Сервер отладки 1С, на котором уже работают другие люди.

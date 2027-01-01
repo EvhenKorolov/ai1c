@@ -74,11 +74,74 @@ pub fn alias(base: &str) -> String {
     reference(&connect).unwrap_or_else(|| "DefAlias".into())
 }
 
+/// То же по строке соединения.
+pub fn alias_of(connect: &str) -> String {
+    reference(connect).unwrap_or_else(|| "DefAlias".into())
+}
+
 fn reference(connect: &str) -> Option<String> {
     connect.split(';').find_map(|p| {
         let (k, v) = p.split_once('=')?;
         (k.trim().eq_ignore_ascii_case("ref")).then(|| v.trim().trim_matches('"').to_owned())
     })
+}
+
+/// Строка соединения без кавычек и регистра, чтобы сравнивать записи из разных мест.
+fn plain(s: &str) -> String {
+    s.replace('"', "").to_lowercase().trim().trim_end_matches([';', '\\']).to_owned()
+}
+
+/// По чему узнать базу: строка соединения из списка или папка.
+pub fn key(base: &str) -> String {
+    if Path::new(base).is_absolute() {
+        return plain(&format!("File={base}"));
+    }
+    plain(&bases().into_iter().find(|b| b.name == base).map_or_else(|| base.to_owned(), |b| b.connect))
+}
+
+/// То же по строке соединения, которую назвала сама 1С.
+pub fn key_of(connect: &str) -> String {
+    plain(connect)
+}
+
+/// Как база называется в списке. Если её там нет, папка файловой базы.
+pub fn name_of(connect: &str) -> Option<String> {
+    let k = plain(connect);
+    bases().into_iter().find(|b| plain(&b.connect) == k).map(|b| b.name).or_else(|| Some(connect.split(';').find_map(|p| p.trim().strip_prefix("File="))?.trim_matches('"').to_owned()))
+}
+
+/// Сможем ли мы открыть эту базу сами.
+pub fn listed(base: &str) -> bool {
+    Path::new(base).is_absolute() || bases().iter().any(|b| b.name == base)
+}
+
+/// Открывали ли 1С с этой базой, судя по командной строке. `connect`: её строка соединения.
+fn opened_with(line: &str, name: &str, connect: &str) -> bool {
+    let l = line.replace('"', "").to_lowercase();
+    // За именем базы идёт следующий ключ или конец: «Торговля» не то же, что «Торговля копия».
+    let ends = |what: &str| !what.is_empty() && l.match_indices(what).any(|(i, _)| { let r = l[i + what.len()..].trim_start_matches([';', '\\', ' ']); r.is_empty() || r.starts_with(['/', '-']) });
+    let c = plain(connect);
+    let name = name.to_lowercase();
+    ends(c.strip_prefix("file=").unwrap_or(&c)) || !name.is_empty() && (ends(&format!("/ibname{name}")) || ends(&format!("/ibname {name}")))
+}
+
+/// Имя базы, открытой в окне 1С, если оно видно по командной строке.
+fn base_in(w: crate::win::Win, all: &[Base]) -> Option<String> {
+    let line = crate::win::command_line(w.thread_pid().1)?;
+    all.iter().find(|b| opened_with(&line, &b.name, &b.connect)).map(|b| b.name.clone())
+}
+
+/// Окно, в котором эта база уже открыта.
+pub fn window(base: &str) -> Option<crate::win::Win> {
+    let connect = if Path::new(base).is_absolute() { format!("File={base}") } else { bases().into_iter().find(|b| b.name == base)?.connect };
+    let name = if Path::new(base).is_absolute() { "" } else { base };
+    crate::win::clients().into_iter().find(|w| crate::win::command_line(w.thread_pid().1).is_some_and(|l| opened_with(&l, name, &connect)))
+}
+
+/// Открытые окна 1С: номер, заголовок, имя базы или null.
+pub fn windows() -> Value {
+    let all = bases();
+    crate::win::clients().into_iter().map(|w| json!([w.0, w.title(), base_in(w, &all)])).collect()
 }
 
 /// Открыть базу. `exe`: чем, `mode`: DESIGNER или ENTERPRISE, `extra`: остальные ключи.
@@ -240,5 +303,18 @@ mod tests {
         assert_eq!((place(&b[0].connect), place(&b[1].connect)), ("C:\\Базы\\УТ".into(), "app1, erp".into()));
         assert_eq!(target("База \"А\""), "/IBName \"База \"\"А\"\"\"");
         assert_eq!(target("C:\\Базы\\УТ"), "/F \"C:\\Базы\\УТ\"");
+    }
+
+    #[test]
+    fn base_by_command_line() {
+        let file = |l: &str| opened_with(l, "Торговля", "File=\"D:\\Базы\\Торг\";");
+        assert!(file("1cv8c.exe ENTERPRISE /F \"D:\\базы\\Торг\""));
+        assert!(file("1cv8c.exe ENTERPRISE /IBConnectionString \"File=\"\"D:\\Базы\\Торг\\\"\";\" /TComp -SDC"));
+        assert!(file("1cv8.exe /IBName \"Торговля\" /DEBUG") && file("1cv8.exe /IBName\"Торговля\""));
+        assert!(!file("1cv8c.exe /F \"D:\\Базы\\Торг 2\"") && !file("1cv8c.exe /IBName \"Торговля копия\"") && !file("1cv8c.exe"));
+        let server = |l: &str| opened_with(l, "ERP", "Srvr=\"app:1541\";Ref=\"erp\";");
+        assert!(server("1cv8c.exe /IBConnectionString\"Srvr=\"\"app:1541\"\";Ref=\"\"erp\"\";\" /L ru"));
+        assert!(!server("1cv8c.exe /IBConnectionString\"Srvr=\"\"app:1541\"\";Ref=\"\"erp_test\"\";\""));
+        assert_eq!(key("D:\\Базы\\Торг\\"), key_of("File=\"D:\\Базы\\торг\";"));
     }
 }

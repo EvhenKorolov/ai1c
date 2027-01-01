@@ -462,12 +462,13 @@ $('intent').onclick = () => openMenu($('intent'), ['auto', 'ask', 'edit', null, 
 $('model').onclick = () => openMenu($('model'), [...S.models.map(([id, name]) => [null, name, '', () => send({ type: 'model', name: id }), id === S.modelId]), ...(S.models.length ? [null] : []), ['gear', 'Настроить модели', '', () => send({ type: 'settings' })]]);
 let wantHosts = false;
 // Базы из списка 1С. Последняя открытая стоит первой.
-async function pickBase(btn, note, act, extra = []) {
+// open: окна 1С, в которых базы уже открыты.
+async function pickBase(btn, note, act, extra = [], open = null) {
   if (owner === btn) return menu.hidePopover();
-  const last = localStorage.getItem('base'), list = await call('bases').catch(() => []);
+  const last = localStorage.getItem('base'), [list, shown] = await Promise.all([call('bases').catch(() => []), open ? call('con.windows').catch(() => []) : []]), busy = new Set(shown.map(w => w[2]));
   list.sort((a, b) => (b[0] === last) - (a[0] === last));
   const go = name => { localStorage.setItem('base', name); act(name); };
-  openMenu(btn, [note, ...list.map(([name, place]) => ['data', name, place, () => go(name)]), list.length ? null : 'Список баз 1С пуст', ...extra, ['folder', 'Папка файловой базы', 'Если базы нет в списке', async () => { const p = await call('folder'); if (p) go(p); }]]);
+  openMenu(btn, [note, ...shown.map(([id, title, name]) => ['window', name || title, name && title !== name ? `Открыта в 1С: ${title}` : 'Открыта в 1С', () => { if (name) localStorage.setItem('base', name); open(id, name || title); }]), shown.length ? null : false, ...list.filter(b => !busy.has(b[0])).map(([name, place]) => ['data', name, place, () => go(name)]), list.length ? null : 'Список баз 1С пуст', ...extra, ['folder', 'Папка файловой базы', 'Если базы нет в списке', async () => { const p = await call('folder'); if (p) go(p); }]].filter(i => i !== false));
 }
 const start1c = btn => pickBase(btn, 'Открыть в конфигураторе', name => call('launch', { name }).catch(e => alarm(e.message)), [['window', 'Окно запуска 1С', 'Обычный список баз', () => call('launch', { name: '' }).catch(e => alarm(e.message))]]);
 const alarm = t => { trouble(t); own = t; drawTop(); };
