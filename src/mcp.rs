@@ -90,7 +90,7 @@ impl Server {
                 let word = a["word"] == true;
                 let f = find::search(&need()?, &text("text"), &text("module"), How { word, code: word, regex: a["regex"] == true, case: false }, 100)?;
                 let mut out = format!("Найдено строк: {}, модулей: {}{}\n", f.total, f.modules, if f.partial { ". Поиск не закончен за минуту, уточните запрос" } else { "" });
-                f.list.iter().for_each(|h| out.push_str(&format!("{}:{}: {}\n", h.path, h.line + 1, h.text)));
+                f.list.iter().filter(|h| crate::sent::barred_path(&h.path).is_none()).for_each(|h| out.push_str(&format!("{}:{}: {}\n", h.path, h.line + 1, h.text)));
                 Ok(out)
             }
             "find_by_meaning" => crate::sense::listing(&need()?, &text("question"), &text("module"), 30),
@@ -106,7 +106,7 @@ impl Server {
             "object_info" => Ok(ask("object", object())?.to_string()),
             "where_used" => {
                 let v = ask("usage", object())?;
-                let list = v["list"].as_array().into_iter().flatten().map(|u| format!("{}:{}: {}", u[0].as_str().unwrap_or(""), u[1], u[2].as_str().unwrap_or("")));
+                let list = v["list"].as_array().into_iter().flatten().filter(|u| crate::sent::barred_path(u[0].as_str().unwrap_or("")).is_none()).map(|u| format!("{}:{}: {}", u[0].as_str().unwrap_or(""), u[1], u[2].as_str().unwrap_or("")));
                 Ok(format!("Найдено: {}{}\n{}", v["total"], if v["partial"] == true { ", поиск не закончен" } else { "" }, list.collect::<Vec<_>>().join("\n")))
             }
             "platform_help" => {

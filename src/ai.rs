@@ -79,6 +79,13 @@ fn chat_system(version: Option<&str>, project: bool) -> String {
     )
 }
 
+const PLACE: &str = "Claude API";
+
+/// Запрос таким, каким он уходит: его видно в журнале, по нему же работают запреты.
+fn json(p: &MessageCreateParams) -> Result<serde_json::Value, String> {
+    serde_json::to_value(p).map_err(|e| format!("Запрос не собран: {e}"))
+}
+
 fn supports_fallbacks(model: &str) -> bool {
     ["claude-opus-5", "claude-fable-5", "claude-sonnet-5-5", "claude-sonnet-5-6"].iter().any(|m| model.starts_with(m))
 }
@@ -152,13 +159,14 @@ pub async fn chat(
                 .add_tool(BetaTool::for_type::<ReadInput>("read_file").description("Чтение строк файла выгрузки.").eager_input_streaming(true))
                 .add_tool(BetaTool::for_type::<ListInput>("list_dir").description("Список файлов и папок выгрузки.").eager_input_streaming(true));
         }
+        let pass = crate::sent::open("", PLACE, &model, &json(&params)?)?;
         let mut stream = client.beta().messages().create_stream(params).accumulate().await.map_err(explain)?;
         while let Some(event) = stream.try_next().await.map_err(|e| format!("Ответ прервался: {e}"))? {
             if let Some(t) = event.text_delta() {
                 progress(Progress::Text(t.to_owned()));
             }
         }
-        let mut reply = stream.final_message().await.map_err(|e| format!("Ответ прервался: {e}"))?;
+        let mut reply = pass.done(stream.final_message().await.map_err(|e| format!("Ответ прервался: {e}")))?;
         clean(&mut reply);
         match &reply.stop_reason {
             Some(BetaStopReason::ToolUse) => {
@@ -202,6 +210,7 @@ pub async fn once(client: Client, model: String, q: crate::make::Query, on: impl
         system.push_str(&format!("\n\nОтветь только одним объектом JSON по этой схеме, без пояснений и ограждения:\n{s}"));
     }
     let params = base(&model, vec![BetaMessageParam::user(q.prompt)], 32000, BetaEffortLevel::Medium).system(system);
+    let pass = crate::sent::open("", PLACE, &model, &json(&params)?)?;
     let mut stream = client.beta().messages().create_stream(params).accumulate().await.map_err(explain)?;
     let mut said = String::new();
     while let Some(event) = stream.try_next().await.map_err(|e| format!("Ответ прервался: {e}"))? {
@@ -210,7 +219,7 @@ pub async fn once(client: Client, model: String, q: crate::make::Query, on: impl
             on(&said);
         }
     }
-    let reply = stream.final_message().await.map_err(|e| format!("Ответ прервался: {e}"))?;
+    let reply = pass.done(stream.final_message().await.map_err(|e| format!("Ответ прервался: {e}")))?;
     match reply.stop_reason {
         Some(BetaStopReason::EndTurn | BetaStopReason::StopSequence) => Ok(reply.text()),
         Some(BetaStopReason::Refusal) => Err("Модель отказалась выполнять это задание. Переформулируйте его.".into()),
@@ -255,7 +264,8 @@ pub fn completion(version: Option<&str>, ctx: &Context) -> (String, String) {
 pub async fn complete(client: Client, model: String, version: Option<String>, ctx: Context) -> Result<String, String> {
     let (system, text) = completion(version.as_deref(), &ctx);
     let params = base(&model, vec![BetaMessageParam::user(text)], 8000, BetaEffortLevel::Low).system(system);
-    let reply = client.beta().messages().create(params).await.map_err(explain)?;
+    let pass = crate::sent::open("Дополнение кода", PLACE, &model, &json(&params)?)?;
+    let reply = pass.done(client.beta().messages().create(params).await.map_err(explain))?;
     match reply.stop_reason {
         Some(BetaStopReason::EndTurn) => Ok(strip_fence(&reply.text())),
         Some(BetaStopReason::Refusal) => Err("Модель отказалась дополнять этот код".into()),

@@ -1,7 +1,7 @@
 // Палитра: любое действие, метод открытого кода или объект конфигурации по Ctrl+Shift+P. И первое знакомство с панелью.
 'use strict';
 const Palette = (() => {
-  let box, input, list, rows = [], at = 0, count = 0, timer, back, wanted = null;
+  let box, input, list, rows = [], at = 0, count = 0, timer, back, wanted = null, whole = false;
   const right = f => () => { setHome(false); if (S.view === 'chat') send({ type: 'view', v: 'split' }); f(); };
   const actions = () => [
     ...S.actions.map(([n, about], i) => [ACT[i], n, about, () => act(i), S.running]),
@@ -12,6 +12,8 @@ const Palette = (() => {
     ['search', 'Найти в коде конфигурации', 'Текст во всех модулях выгрузки', right(() => showTab('find'))],
     ['search', 'Найти метод по смыслу', 'Опишите словами, что делает код', () => Finder.near('')],
     ...Craft.list().map(([i, n, about, go]) => [i, n, about, right(() => setTimeout(go, 60))]),
+    ...Code.shown() ? [['clock', 'История версий', 'Вернуть код целиком или один метод', right(() => Keep.start())], ['list', 'Задача по шагам', 'План и отдельная правка на каждый шаг', right(() => Code.panel('task'))], ['pencil', 'Список изменений', 'Все правки, замечания, описание доработки', right(() => Code.panel('edits'))], ['split', 'Второе окно кода', 'Другой модуль, вкладка или метод рядом', right(() => setTimeout(() => Twin.menu($('codetools')), 60))]] : [],
+    ['eye', 'Что ушло модели', 'Журнал запросов и запреты', () => Sent.start()],
     ['shield', 'Проверить всю выгрузку', 'Ошибки, опасные и медленные места, забытые методы', right(Audit.run)],
     ...TABS.map(([id, n, i]) => [i, `Вкладка «${n}»`, '', right(() => showTab(id))]),
     ...[['home', 'Главная'], ['chat', 'Показать чат'], ['split', 'Показать чат и код'], ['code', 'Показать код']].map(([v, n]) => [v, n, '', () => turn(v), page() === v]),
@@ -79,7 +81,7 @@ const Palette = (() => {
     timer = setTimeout(async () => {
       const v = await call('objects', { text: q }).catch(e => ({ list: [], bad: e.message })), f = wanted;
       if (n !== count || box.hidden || !f) return;
-      const list = v.list.filter(([k]) => k !== 'ОбщийМодуль').slice(0, 40);
+      const list = v.list.filter(([k]) => k !== 'ОбщийМодуль' || whole).slice(0, 40);
       draw([['Объекты конфигурации', list.map(([k, name, title]) => ['tree', name, title && title !== name ? `${k}, ${title}` : k, () => f(k, name)])]]);
       if (v.bad) $('pallist').replaceChildren(el('p', { text: v.bad }));
     }, q ? 160 : 0);
@@ -88,6 +90,7 @@ const Palette = (() => {
   function show(pick) {
     if (S.compact) return;
     wanted = typeof pick?.f === 'function' ? pick.f : null;
+    whole = Boolean(pick?.whole);
     if (!box) {
       input = el('input', { type: 'text', spellcheck: 'false', role: 'combobox', 'aria-expanded': 'true', 'aria-controls': 'pallist', placeholder: 'Действие, метод или объект конфигурации', 'aria-label': 'Что найти' });
       list = el('div', { id: 'pallist', role: 'listbox' });
@@ -117,7 +120,7 @@ const Palette = (() => {
     e.stopPropagation();
     box && !box.hidden ? hide() : show();
   }, true);
-  return { show, hide, pick: (about, f) => show({ about, f }) };
+  return { show, hide, pick: (about, f, whole = false) => show({ about, f, whole }) };
 })();
 
 // Знакомство: несколько подсказок рядом с тем, о чём они говорят.

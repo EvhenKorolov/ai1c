@@ -77,6 +77,7 @@ const Outer = (() => {
     view.setModel(model);
     const name = title(model);
     head.replaceChildren(el('button.small', { title: 'Назад, Alt+← или Esc', onclick: back }, icon('undo', 15), 'Назад'), el('b', { text: name, title: name }), el('small', { text: 'только просмотр' }), el('span.grow'),
+      el('button.small', { title: 'Показать этот модуль рядом со своим кодом', onclick: () => { const line = view.getPosition().lineNumber - 1; hide(); Twin.put({ title: name, text: model.getValue(1), line, method: true }); } }, icon('split', 15), 'Рядом'),
       el('button.tool', { title: 'Вернуться к своему коду', 'aria-label': 'Вернуться к своему коду', onclick: () => { hide(); Code.focus(); } }, icon('close', 16)));
     view.focus();
   }
@@ -150,7 +151,7 @@ const Code = (() => {
       ? { range: new monaco.Range(line, 1, line + h.new.length - 1, 1), options: { isWholeLine: true, className: 'added', linesDecorationsClassName: 'addbar', overviewRuler: { color: '#3f9d63', position: 4 } } }
       : { range: new monaco.Range(at, 1, at, 1), options: {} }]);
     const box = el('div.hunk', {}), bar = el('div.acts', {}), old = el('div.old', {});
-    for (const [name, i, f] of [['Принять', 'check', h => { drop(h); refresh(); }], ['Отклонить', 'close', reject]]) {
+    for (const [name, i, f] of [['Принять', 'check', h => { drop(h); taken(); refresh(); }], ['Отклонить', 'close', reject]]) {
       const b = el('button.small', { onclick: () => { if (!busy && !saving) f(h); } }, icon(i, 14), name);
       // Monaco перехватывает мышь, чтобы двигать каретку.
       b.addEventListener('mousedown', e => e.stopPropagation());
@@ -200,25 +201,44 @@ const Code = (() => {
     if (place.length) requestAnimationFrame(() => requestAnimationFrame(() => editor.revealLineInCenter(place[0])));
   }
 
-  // Снять предложенные правки, вернуть прежний текст и сами правки: на другой вкладке их не видно.
-  function unpropose() {
-    const lines = text().split('\n'), out = [], list = [];
+  // Тот же текст без предложенных правок и сами правки: номера строк у них от этого текста.
+  function plain() {
+    const lines = text().split('\n'), out = [], list = [], of = [];
     let i = 0;
     for (const h of hunks.map(h => [h, h.deco.getRange(0)]).sort((a, b) => a[1].startLineNumber - b[1].startLineNumber)) {
       const [o, at] = h, from = o.end ? lines.length : at.startLineNumber - 1, to = o.new.length ? at.endLineNumber : from;
       out.push(...lines.slice(i, from));
       list.push({ at: out.length, old: o.old, new: lines.slice(from, to) });
+      of.push(o);
       out.push(...o.old);
       i = to;
     }
     out.push(...lines.slice(i));
+    return { text: out.join('\n'), list, of };
+  }
+  // Снять предложенные правки, вернуть прежний текст и сами правки: на другой вкладке их не видно.
+  function unpropose() {
+    const { text: was, list } = plain();
     [...hunks].forEach(drop);
     Writing.keep();
     quiet = true;
-    model.pushEditOperations([], [{ range: model.getFullModelRange(), text: out.join('\n') }], () => null);
+    model.pushEditOperations([], [{ range: model.getFullModelRange(), text: was }], () => null);
     Writing.restore();
     quiet = false;
     return list;
+  }
+  const put1 = (t, list) => { const l = t.split('\n'); [...list].reverse().forEach(h => l.splice(h.at, h.old.length, ...h.new)); return l.join('\n'); };
+  // Приняли последнюю правку: такую версию стоит запомнить.
+  function taken() { if (!hunks.length) Keep.add('Правка принята', text()); }
+  // Переделать место: модель видит метод, в котором стоит строка, вместе с ещё не принятыми правками.
+  function rework(at, about, name) {
+    if (locked()) return say(writable ? 'Дождитесь окончания работы с этим кодом' : 'Этот код открыт только для просмотра', true), false;
+    if (S.running) return say('Модель занята', true), false;
+    const lines = text().split('\n'), x = at < 0 ? null : Craft.core.methods(Craft.core.mask(lines)).find(m => at <= m.to && (at >= m.from || lines.slice(at, m.from).every(l => /^\s*(\/\/|&|$)/.test(l))));
+    let from = x ? x.from : 0;
+    while (x && from > 0 && /^\s*(\/\/|&)/.test(lines[from - 1])) from--;
+    send({ type: 'rework', text: lines.join('\n'), base: plain().text, from, to: x ? x.to + 1 : 0, about, name });
+    return true;
   }
 
   // ---------- вкладки ----------
@@ -393,7 +413,7 @@ const Code = (() => {
     $('title').title = draft ? me.extra ? 'Черновик. Если закрыть вкладку, его можно вернуть' : 'Черновик хранится в помощнике, пока вы его не очистите' : writable ? title : title + ', только просмотр';
     $('offer').hidden = !n;
     const gain = before !== null && perf && before !== perf.score ? `, скорость: ${before} → ${perf.score}` : '';
-    if (n) $('offer').replaceChildren(el('span', { text: `Правок: ${n}${gain}` }), el('span.grow'), Runner.mending() && el('button.small', { disabled: busy || saving || Runner.busy(), title: 'Выполнить код с правкой. Принимать её для этого не нужно', onclick: e => Runner.retry(e.currentTarget) }, icon('play', 14), 'Проверить запуском') || '', el('button.small', { disabled: busy || saving, onclick: () => [...hunks].reverse().forEach(reject) }, icon('close', 14), 'Отклонить всё'), el('button.small.primary', { disabled: busy || saving, onclick: () => { [...hunks].forEach(drop); refresh(); } }, icon('check', 15), 'Принять всё'));
+    if (n) $('offer').replaceChildren(el('span', { text: `Правок: ${n}${gain}` }), el('span.grow'), Runner.mending() && el('button.small', { disabled: busy || saving || Runner.busy(), title: 'Выполнить код с правкой. Принимать её для этого не нужно', onclick: e => Runner.retry(e.currentTarget) }, icon('play', 14), 'Проверить запуском') || '', el('button.small', { disabled: busy || saving, onclick: () => [...hunks].reverse().forEach(reject) }, icon('close', 14), 'Отклонить всё'), el('button.small.primary', { disabled: busy || saving, onclick: () => { [...hunks].forEach(drop); taken(); refresh(); } }, icon('check', 15), 'Принять всё'));
     const c = $('counts');
     c.replaceChildren(...(state === 'wait' ? ['Проверяю'] : state === 'none' && !notes.length ? ['Без проверки'] : !notes.length ? [icon('check', 14), 'Чисто'] : [el('span.lv1', {}, icon('error', 14), String(count(1))), el('span.lv2', {}, icon('warn', 14), String(count(2))), el('span.lv3', {}, icon('info', 14), String(count(3)))]));
     c.title = state === 'none' ? 'Сервер проверки не ответил или выключен в настройках' : 'Ошибки, предупреждения и советы. Нажмите, чтобы показать или скрыть список';
@@ -410,7 +430,7 @@ const Code = (() => {
     const t = (i, label, f, off) => el('button.tool', { title: label, 'aria-label': label, disabled: off, onclick: f }, icon(i, 17));
     const none = !n && mode !== 'diff' && !shown.length;
     const runs = Runner.busy();
-    swap($('codetools'), el('button.tool.run' + (runs ? '.on' : ''), { title: runs ? 'Не ждать окончания' : 'Выполнить в базе 1С, Ctrl+Enter', 'aria-label': runs ? 'Не ждать окончания' : 'Выполнить код', disabled: !text().trim() || n > 0 || busy, onclick: e => Runner.start(e.currentTarget) }, icon(runs ? 'stop' : 'play', 17)), t('bug', 'Отладка: точки останова, шаги, значения', () => toggle('dbg')), el('i.sep'), el('button.tool', { 'data-craft': '', title: 'Инструменты: окружить, вынести в метод, переименовать, регулярные выражения', 'aria-label': 'Инструменты кода', onclick: e => Craft.menu(e.currentTarget) }, icon('tools', 17)), t('prev', `Назад: ${what}`, () => step(-1), none), t('down', `Дальше: ${what}`, () => step(1), none), el('i.sep'),
+    swap($('codetools'), el('button.tool.run' + (runs ? '.on' : ''), { title: runs ? 'Не ждать окончания' : 'Выполнить в базе 1С, Ctrl+Enter', 'aria-label': runs ? 'Не ждать окончания' : 'Выполнить код', disabled: !text().trim() || n > 0 || busy, onclick: e => Runner.start(e.currentTarget) }, icon(runs ? 'stop' : 'play', 17)), t('bug', 'Отладка: точки останова, шаги, значения', () => toggle('dbg')), t('list', 'Задача по шагам: план, правка на каждый шаг, проверка', () => toggle('task')), el('i.sep'), el('button.tool', { 'data-craft': '', title: 'Инструменты: окружить, вынести в метод, переименовать, регулярные выражения', 'aria-label': 'Инструменты кода', onclick: e => Craft.menu(e.currentTarget) }, icon('tools', 17)), t('prev', `Назад: ${what}`, () => step(-1), none), t('down', `Дальше: ${what}`, () => step(1), none), el('i.sep'),
       t('shield', 'Исправить замечания', () => job('fix'), locked() || n > 0 || !notes.length || state === 'none'), t('format', 'Форматировать код', () => job('format'), locked() || n > 0 || state === 'none'), ghostButton(), t('graph', 'Схема: кто кого вызывает', () => toggle('map')), t('dots', 'Другие действия', more), el('i.sep'),
       t('close', draft ? me.extra ? 'Закрыть. Черновик можно будет вернуть' : 'Закрыть. Черновик сохранится' : 'Закрыть код', () => close(), busy || saving));
     const s = $('save');
@@ -423,6 +443,7 @@ const Code = (() => {
     $('asksend').replaceChildren(icon(busy ? 'stop' : 'up', 16));
     $('ask').disabled = busy || !writable;
     problems();
+    Steps.beat();
   }
   function close(t = me) {
     if (!t || t === me && (busy || saving)) return;
@@ -447,6 +468,7 @@ const Code = (() => {
         drawContext();
       }
     }
+    Twin.gone(t);
     t.model.dispose();
     keep();
     refresh();
@@ -468,7 +490,8 @@ const Code = (() => {
       ['check', 'Проверка перед сдачей', 'Ошибки, права, медленные места, следы отладки, тесты', () => Deliver.start()], Store.can() && ['form', 'Записать в обработку', 'Прямо в файл, затем открыть форму', () => Store.start()], null,
       ['list', 'Список методов', 'Ctrl+Alt+P', () => run('editor.action.quickOutline')], ['data', 'Запрос под курсором', 'Открыть на вкладке «Запрос»', () => Query.fromCode()], ['help', 'Справка по слову', 'Ctrl+F1', () => Syntax.word(word())],
       free && ['doc', 'Добавить описания', 'Комментарии к процедурам и функциям', () => job('describe')], free && ['bolt', 'Ускорить весь код', 'AI перепишет медленные места', () => faster(null)], ['spark', 'Дополнить код', S.keys?.[0] || 'Alt+\\', () => run('editor.action.inlineSuggest.trigger')],
-      'Вид', ['bookmark', 'Закладка на этой строке', 'Alt+F2, или щелчок слева от номера строки', () => Writing.toggle()], ['bookmark', 'Список закладок', 'Подписи, описания, переход', () => { panel = asked = true; ptab = 'marks'; refresh(); }],
+      'Контроль', ['clock', 'История версий', 'Вернуть код целиком или один метод', () => Keep.start()], ['pencil', 'Список изменений', 'Все правки, замечания к ним, описание доработки', () => Code.panel('edits')], ['list', 'Задача по шагам', 'План и отдельная правка на каждый шаг', () => Code.panel('task')], ['eye', 'Что ушло модели', 'Журнал запросов и запреты', () => Sent.start()],
+      'Вид', ['split', 'Второе окно кода', 'Другой модуль, вкладка или метод рядом', () => setTimeout(() => Twin.menu($('codetools').lastChild.previousSibling), 130)], ['spark', 'Подсказки в строке', 'Имена параметров и типы переменных', Hints.flip, Hints.on()], ['bookmark', 'Закладка на этой строке', 'Alt+F2, или щелчок слева от номера строки', () => Writing.toggle()], ['bookmark', 'Список закладок', 'Подписи, описания, переход', () => { panel = asked = true; ptab = 'marks'; refresh(); }],
       ['split', 'Карта кода справа', 'Видна, когда окно достаточно широкое', () => Writing.flip(), Writing.map()], ['minus', 'Свернуть методы', 'Видны только заголовки', () => Writing.folded()], ['plus', 'Развернуть всё', 'Ctrl+K, Ctrl+J', () => run('editor.unfoldAll')], 'Файл',
       ['folder', 'Открыть файл', 'Код .bsl попадёт к каретке', () => call('load').then(t => { if (t !== null) add(t); }).catch(e => say(e.message, true))], ['save', 'Сохранить в файл', '', () => call('save', { text: text(), name: 'Код.bsl' }).then(n => { if (n) say('Сохранено: ' + n); }).catch(e => say(e.message, true))],
       ['plus', 'Новая вкладка', 'Чистый лист рядом с открытым кодом', () => sheet()], idle() && (localStorage.getItem('draft') || '').trim() && ['undo', 'Открыть черновик', 'Код, который вы писали раньше', () => send({ type: 'draft' })],
@@ -480,7 +503,7 @@ const Code = (() => {
     const s = editor.getSelection(), part = !s.isEmpty(), code = part ? model.getValueInRange(s, 1) : text(), what = part ? 'Выделенный код' : 'Весь код';
     const go = (how, done) => async () => {
       saving = true; say(''); refresh();
-      try { say(await call(how, { text: code }) || done); } catch (e) { say(e.message, true); }
+      try { say(await call(how, { text: code }) || done); Keep.add('Вставлено в модуль', text()); } catch (e) { say(e.message, true); }
       saving = false; refresh();
     };
     openMenu(btn, [...Store.can() ? [['form', 'Записать в обработку', 'Прямо в файл, затем открыть форму', () => Store.start()], null] : [], ['insert', 'Вставить у каретки', `${what}. Заменит выделение в модуле`, go('paste', 'Код вставлен в модуль')], ['down', 'Добавить в конец модуля', `${what}. Отмена там: Ctrl+Z`, go('append', 'Код добавлен в конец модуля')], ['copy', 'Копировать', 'В буфер обмена', () => { send({ type: 'copy', text: code }); say('Скопировано'); }]]);
@@ -512,14 +535,14 @@ const Code = (() => {
   function problems() {
     $('problems').hidden = !panel || !asked && !notes.length && !perf?.list.length || mode === 'diff';
     $('problems').classList.toggle('whole', whole && !$('problems').hidden);
-    $('problems').classList.toggle('runs', ptab === 'run' || ptab === 'map' || ptab === 'data' || ptab === 'dbg');
+    $('problems').classList.toggle('runs', ptab === 'run' || ptab === 'map' || ptab === 'data' || ptab === 'dbg' || ptab === 'task' || ptab === 'edits');
     if ($('problems').hidden) return;
     // Пока вкладку не выбрали сами, показываем ту, где что-то есть.
     if (!asked) ptab = !notes.length && perf?.list.length ? 'speed' : 'notes';
     const f = (l, i, t) => el('button.lv' + l, { 'aria-pressed': String(levels.includes(l)), title: t, onclick: () => { levels = levels.includes(l) ? levels.filter(x => x !== l) : [...levels, l]; localStorage.setItem('levels', JSON.stringify(levels)); filter(); refresh(); } }, icon(i, 14), `${t}: ${count(l)}`);
     const t = (id, name, i) => el('button', { role: 'tab', 'aria-selected': String(ptab === id), title: name, onclick: () => { ptab = id; asked = true; refresh(); } }, icon(i, 14), el('span', { text: name }));
-    $('problems').querySelector('.head').replaceChildren(el('div.seg', { role: 'tablist' }, t('notes', `Замечания ${notes.length || ''}`, 'warn'), t('speed', `Скорость ${perf?.list.length || ''}`, 'bolt'), t('run', 'Запуск', 'play'), t('dbg', 'Отладка', 'bug'), t('data', 'Данные', 'table'), t('map', 'Схема', 'graph'), t('marks', `Закладки ${Writing.list().length || ''}`, 'bookmark')),
-      ...(ptab === 'map' ? Scheme.head(refresh) : ptab === 'run' ? Runner.head() : ptab === 'dbg' ? Debug.head() : ptab === 'data' ? Shapes.head() : ptab === 'marks' ? [el('small', { text: 'Alt+F2 ставит, F2 ведёт к следующей' })] : ptab === 'notes' ? [f(1, 'error', 'Ошибки'), f(2, 'warn', 'Предупреждения'), f(3, 'info', 'Советы')] : [el('small', { text: 'Оценка по коду, без замера времени' })]), el('span.grow'),
+    $('problems').querySelector('.head').replaceChildren(el('div.seg', { role: 'tablist' }, t('notes', `Замечания ${notes.length || ''}`, 'warn'), t('speed', `Скорость ${perf?.list.length || ''}`, 'bolt'), t('run', 'Запуск', 'play'), t('dbg', 'Отладка', 'bug'), t('data', 'Данные', 'table'), t('map', 'Схема', 'graph'), t('task', `Задача ${Steps.left()}`, 'list'), t('edits', `Изменения ${Edits.count() || ''}`, 'pencil'), t('marks', `Закладки ${Writing.list().length || ''}`, 'bookmark')),
+      ...(ptab === 'map' ? Scheme.head(refresh) : ptab === 'run' ? Runner.head() : ptab === 'dbg' ? Debug.head() : ptab === 'data' ? Shapes.head() : ptab === 'task' ? [] : ptab === 'edits' ? Edits.head() : ptab === 'marks' ? [el('small', { text: 'Alt+F2 ставит, F2 ведёт к следующей' })] : ptab === 'notes' ? [f(1, 'error', 'Ошибки'), f(2, 'warn', 'Предупреждения'), f(3, 'info', 'Советы')] : [el('small', { text: 'Оценка по коду, без замера времени' })]), el('span.grow'),
       ptab === 'speed' && perf?.list.length > 0 && el('button.small.primary', { disabled: locked() || hunks.length > 0 || S.running, onclick: () => faster(null) }, icon('bolt', 14), 'Ускорить с AI') || '',
       sizeBtn(whole, () => { whole = !whole; refresh(); }),
       el('button.tool', { title: 'Свернуть панель', 'aria-label': 'Свернуть панель', onclick: () => { whole = false; toggle(ptab); } }, icon('down', 16)));
@@ -542,6 +565,8 @@ const Code = (() => {
     if (ptab === 'data') return drawData();
     if (ptab === 'dbg') { const box = $('problems').querySelector('.rows'); box.dataset.of = 'dbg'; return Debug.mount(box); }
     if (ptab === 'map') return drawMap();
+    if (ptab === 'task') return fixed('task', Steps.sign() + S.running, Steps.body);
+    if (ptab === 'edits') { Edits.seek(); return fixed('edits', Edits.sign(), Edits.body); }
     if (ptab === 'marks') { $('problems').querySelector('.rows').dataset.of = 'marks'; return $('problems').querySelector('.rows').replaceChildren(...Writing.rows()); }
     if (ptab === 'speed') { $('problems').querySelector('.rows').dataset.of = 'speed'; return $('problems').querySelector('.rows').replaceChildren(...slow()); }
     const icons = ['', 'error', 'warn', 'info'];
@@ -565,6 +590,16 @@ const Code = (() => {
     drawn = now;
     box.dataset.of = 'data';
     box.replaceChildren(...Shapes.body().filter(Boolean));
+  }
+  // Здесь есть поля ввода: перерисовываем, только когда что-то изменилось.
+  function fixed(id, sign, body) {
+    const box = $('problems').querySelector('.rows');
+    if (box.dataset.of === id && drawn === sign) return;
+    const top = box.dataset.of === id ? box.scrollTop : 0;
+    drawn = sign;
+    box.dataset.of = id;
+    box.replaceChildren(...body().filter(Boolean));
+    box.scrollTop = top;
   }
   function drawMap() {
     const box = $('problems').querySelector('.rows');
@@ -609,7 +644,7 @@ const Code = (() => {
     automaticLayout: true, tabSize: 4, insertSpaces: false, detectIndentation: false, fontFamily: "'Cascadia Code', 'JetBrains Mono', Consolas, monospace", fontLigatures: false, lineHeight: 1.5, selectOnLineNumbers: false, fontSize: S.fonts?.[1] || 14, minimap: { enabled: false }, scrollBeyondLastLine: false, renderWhitespace: 'none',
     unicodeHighlight: { ambiguousCharacters: false, invisibleCharacters: true }, wordBasedSuggestions: S.lite ? 'off' : 'currentDocument', occurrencesHighlight: S.lite ? 'off' : 'singleFile', selectionHighlight: !S.lite, links: !S.lite, fixedOverflowWidgets: true, folding: true, lineNumbersMinChars: 4,
     stickyScroll: { enabled: !S.lite, maxLineCount: 3 }, smoothScrolling: !calm.matches, cursorSmoothCaretAnimation: calm.matches ? 'off' : 'on', padding: { top: 10, bottom: 10 }, roundedSelection: true, cursorWidth: 2, acceptSuggestionOnEnter: 'smart',
-    bracketPairColorization: { enabled: false }, quickSuggestions: { other: true, comments: false, strings: true }, inlineSuggest: { enabled: true }, suggest: { showStatusBar: false, preview: false }, parameterHints: { enabled: true }, guides: { indentation: true, highlightActiveIndentation: true }, renderLineHighlight: 'all', scrollbar: { verticalScrollbarSize: 10, horizontalScrollbarSize: 10 },
+    ...Hints.look(), bracketPairColorization: { enabled: false }, quickSuggestions: { other: true, comments: false, strings: true }, inlineSuggest: { enabled: true }, suggest: { showStatusBar: false, preview: false }, parameterHints: { enabled: true }, guides: { indentation: true, highlightActiveIndentation: true }, renderLineHighlight: 'all', scrollbar: { verticalScrollbarSize: 10, horizontalScrollbarSize: 10 },
   });
   function load() {
     if (load.done) return;
@@ -716,7 +751,7 @@ const Code = (() => {
   $('counts').onclick = () => toggle('notes');
   $('speed').onclick = () => toggle('speed');
   $('reset').prepend(icon('undo', 15));
-  $('reset').onclick = () => { setText(base); check(); refresh(); };
+  $('reset').onclick = () => { Keep.add('До возврата исходного', text()); setText(base); check(); refresh(); };
   $('save').onclick = () => {
     if (draft) return insert($('save'));
     if (!writable) { send({ type: 'copy', text: text() }); return say('Скопировано'); }
@@ -752,7 +787,16 @@ const Code = (() => {
     },
     focus: () => editor?.focus(), caret: () => { const p = editor?.getPosition(); return p ? [model.getLineContent(p.lineNumber), p.column - 1] : ['', 0]; },
     go: line => go(line, 1),
-    refuse: () => [...hunks].reverse().forEach(reject),
+    refuse: () => [...hunks].reverse().forEach(reject), accept() { [...hunks].forEach(drop); taken(); refresh(); },
+    me: () => me, label, rework, busy: () => busy || saving, lines: () => model.getLineCount(), stuck: () => locked() || hunks.length > 0,
+    // Код вкладки: без предложений, с ними и такой, каким его открыли.
+    state(t) { if (t === me) { const p = plain(); return { base, under: p.text, full: text(), offers: p.list }; } const u = t.model.getValue(1); return { base: t.base, under: u, full: put1(u, t.offers), offers: t.offers }; },
+    offer(list) { if (!open || locked() || hunks.length) return say('Сначала примите или отклоните правки', true), false; showTab('code'); propose(list); return true; },
+    // Изменить код сразу, без вопроса. Отмена обычная, Ctrl+Z.
+    apply(list) { const now = put1(text(), list); editor.pushUndoStop(); editor.executeEdits('ai1c', [{ range: model.getFullModelRange(), text: now }]); editor.pushUndoStop(); },
+    // Решение по одной правке: at это строка текста без предложений.
+    settle(at, yes) { if (busy || saving) return; const p = plain(), i = p.list.findIndex(h => at >= h.at && at <= h.at + h.old.length); if (i < 0) return; if (yes) { drop(p.of[i]); taken(); refresh(); } else reject(p.of[i]); Edits.seek(); },
+    edits() { if (open) refresh(); }, steps() { if (open) refresh(); },
     // Облегчённый режим включили или выключили.
     lite() { if (monaco) { [...monaco.editor.getEditors()].forEach(e => { const { wordBasedSuggestions, occurrencesHighlight, selectionHighlight, links, stickyScroll, smoothScrolling, cursorSmoothCaretAnimation } = options(); e.updateOptions({ wordBasedSuggestions, occurrencesHighlight, selectionHighlight, links, stickyScroll, smoothScrolling, cursorSmoothCaretAnimation }); }); Writing.fit(); } },
     fonts() {
@@ -819,12 +863,19 @@ const Code = (() => {
       busy = false;
       unplace();
       editor?.updateOptions({ readOnly: !writable });
-      if (m.hunks.length && open) propose(m.hunks);
+      if (m.ok && open) {
+        // Ответ посчитан от текста без прошлых предложений: новые их заменяют.
+        const was = hunks.length ? (unpropose(), true) : false;
+        if (m.hunks.length) { if (!was) Keep.add('До правки AI', text()); propose(m.hunks); } else check();
+      }
       say('');
+      Steps.answered(m.ok ? m.hunks.length : 0);
       refresh();
+      Edits.seek();
     },
     saved(m) {
       saving = false;
+      if (m.text !== null && !m.error) { const was = base, name = label(me); Keep.add('Записано в модуль', m.text); Edits.written(name, was, m.text, 'Записано в модуль'); }
       if (m.text !== null) { base = m.text; if (me) me.base = base; setMode('edit'); const at = editor.getPosition(); setText(m.text); editor.setPosition(at); check(); }
       say(m.error || 'Код записан в модуль', Boolean(m.error));
       refresh();

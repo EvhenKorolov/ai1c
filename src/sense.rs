@@ -532,7 +532,7 @@ pub fn listing(root: &Path, question: &str, only: &str, max: usize) -> Result<St
     if list.is_empty() {
         return Ok("Ничего похожего не найдено".into());
     }
-    Ok(list.iter().map(|h| format!("{}:{}: {}{}{}", h.path, h.line + 1, h.name, if h.export { " (экспорт)" } else { "" }, if h.about.is_empty() { String::new() } else { format!(": {}", h.about) })).collect::<Vec<_>>().join("\n"))
+    Ok(list.iter().filter(|h| crate::sent::barred_path(&h.path).is_none()).map(|h| format!("{}:{}: {}{}{}", h.path, h.line + 1, h.name, if h.export { " (экспорт)" } else { "" }, if h.about.is_empty() { String::new() } else { format!(": {}", h.about) })).collect::<Vec<_>>().join("\n"))
 }
 
 /// Вопрос модели: выбрать из найденного подходящее.

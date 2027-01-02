@@ -1582,7 +1582,7 @@ impl<'a> Scope<'a> {
     }
 
     /// Метод, имя которого стоит в лексеме `i`.
-    fn called(&self, i: usize) -> Option<Member> {
+    pub fn called(&self, i: usize) -> Option<Member> {
         let low = &self.toks[i].low;
         let from_export = |e: Export| Member {
             name: e.name.clone(),

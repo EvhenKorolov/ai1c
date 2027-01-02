@@ -326,7 +326,17 @@ impl Link {
     }
 
     /// Потоковый запрос. `on` получает каждое событие и возвращает false, чтобы остановить генерацию.
-    pub async fn stream(&self, path: &str, body: &Value, mut on: impl FnMut(&Value) -> bool) -> Result<(), String> {
+    pub async fn stream(&self, path: &str, body: &Value, on: impl FnMut(&Value) -> bool) -> Result<(), String> {
+        // Прогрев ничего не спрашивает.
+        if body["n_predict"] == 0 {
+            return self.flow(path, body, on).await;
+        }
+        let place = if self.model.is_some() && !server::near(&self.base) { server::origin(&self.base) } else { String::new() };
+        let pass = crate::sent::open(if path == "/completion" { "Дополнение кода" } else { "" }, &place, self.model.as_deref().unwrap_or(""), body)?;
+        pass.done(self.flow(path, body, on).await)
+    }
+
+    async fn flow(&self, path: &str, body: &Value, mut on: impl FnMut(&Value) -> bool) -> Result<(), String> {
         let mut r = self.send(path, body).await?;
         let mut buf: Vec<u8> = vec![];
         let mut quiet = self.model.as_ref().map(|_| server::Quiet::default());

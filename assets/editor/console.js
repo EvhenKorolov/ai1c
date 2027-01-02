@@ -205,6 +205,7 @@ const Runner = (() => {
     clearInterval(tick);
     state = 'idle';
     hot = true;
+    if (!halted) { const t = Code.tabof(ran.model), ok = !result.error; if (t && t === Code.me()) { if (!Code.offers()) Keep.add(ok ? 'Запуск без ошибок' : 'Запуск с ошибкой', Code.now().text); Steps.ran(ok, result.error?.text); } }
     if (result.held) Values.refresh();
     if (dbg) Debug.ended();
     if (task) await task.after(result, c).catch(e => Code.say(e.message, true));

@@ -99,6 +99,14 @@ struct Desk {
 /// Для чего пишут код: заголовок с объектом и прочитанный внешний файл.
 type Near = (String, String);
 
+/// Куда код уходит с этого компьютера. None: никуда, модель здесь.
+fn outside(c: &Config) -> Option<String> {
+    match c.backend {
+        Backend::Claude => Some("Claude API".into()),
+        _ => Some(crate::server::place(c)).filter(|p| !p.is_empty()),
+    }
+}
+
 /// Подсказки у каретки просим у сервера, только если своей модели для них нет.
 fn by_chat(c: &Config) -> bool {
     c.backend == Backend::Server && !crate::engine::models().contains(&c.local_completion)
@@ -207,6 +215,8 @@ pub struct Shared {
     pub keys: Mutex<[String; 2]>,
     /// Дополнение в редакторе панели.
     ghost: Mutex<Option<AbortHandle>>,
+    /// Поручение модели без чата: план задачи, описание доработки.
+    errand: Mutex<Option<AbortHandle>>,
     engine: Engine,
     checker: Checker,
     /// Идёт проверка обновлений.
@@ -226,6 +236,7 @@ impl Shared {
             console: Default::default(),
             keys: Default::default(),
             ghost: Mutex::new(None),
+            errand: Mutex::new(None),
             engine: Engine::new(),
             checker: Checker::default(),
             updating: Default::default(),
@@ -1034,6 +1045,11 @@ impl App {
                 }
             },
         };
+        if let Some(why) = self.withheld(&self.attached.iter().map(|a| a.title.as_str()).collect::<Vec<_>>()) {
+            self.notice = Some(why);
+            return;
+        }
+        crate::sent::doing(title.unwrap_or(&text));
         let mut question = String::new();
         let mut names = vec![];
         let rules = crate::rules::text(&cfg, client.is_none());
@@ -1161,6 +1177,11 @@ impl App {
                 }
             },
         };
+        if let Some(why) = self.withheld(&self.attached.iter().map(|a| a.title.as_str()).collect::<Vec<_>>()) {
+            self.notice = Some(why);
+            return;
+        }
+        crate::sent::doing(&text);
         let (mut request, mut names) = (text.clone(), vec![]);
         let again = history::Again {
             at: Some(self.history.len()),
@@ -1233,6 +1254,12 @@ impl App {
                 }
             },
         };
+        if let Some(why) = self.withheld(&[&code.title]) {
+            self.notice = Some(why);
+            self.attached.push(code);
+            return;
+        }
+        crate::sent::doing(title.unwrap_or(&text));
         let again = history::Again { at: Some(self.history.len()), how: history::How::Edit, prompt: text.clone(), codes: vec![(code.title.clone(), code.text.clone())], ..Default::default() };
         self.msgs.push(Msg::User { text: title.map_or(text.clone(), str::to_owned), attached: format!("{}, строк: {}", code.title, code.text.lines().count()), again: Some(Box::new(again)) });
         self.status = "Думаю".into();

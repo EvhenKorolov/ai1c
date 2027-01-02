@@ -68,7 +68,7 @@ function el(spec, props, ...kids) {
   const [tag, ...cls] = spec.split('.'), e = document.createElement(tag || 'div');
   if (cls.length) e.className = cls.join(' ');
   for (const [k, v] of Object.entries(props || {})) {
-    if (k in e && typeof v !== 'string') e[k] = v; else if (k === 'text') e.textContent = v; else e.setAttribute(k, v);
+    if (k in e && (typeof v !== 'string' || k === 'value' && tag === 'textarea')) e[k] = v; else if (k === 'text') e.textContent = v; else e.setAttribute(k, v);
   }
   if (tag === 'button') e.type = props?.type || 'button';
   e.append(...kids.filter(k => k !== null && k !== undefined && k !== false));

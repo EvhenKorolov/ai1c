@@ -47,7 +47,10 @@ const Store = (() => {
     return !why;
   }
   async function save(show) {
+    const was = await call('epf.text', { ...near, text: code }).catch(() => null);
     if (!await work('Записываю, 1С проверяет файл', () => call('epf.save', { ...near, text: code, whole }))) return;
+    Keep.add('Записано в обработку', code);
+    if (was) call('epf.text', { ...near, text: code }).then(v => Edits.written(`${info.name}: ${info.part}`, was.text, v.text, 'Записано в обработку')).catch(() => {});
     Sheet.shut();
     Code.say(`Записано: ${info.name}, ${info.part.toLowerCase()}`);
     if (show) Fill.start(true);

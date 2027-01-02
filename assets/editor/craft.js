@@ -336,12 +336,15 @@ const Craft = (() => {
 
   const items = () => [
     ['regex', 'Регулярное выражение', 'По описанию или своё, с проверкой', () => Regex.show()], ['braces', 'Данные в код', 'JSON, таблица Excel, список, текст', () => convert()],
+    ['insert', 'Свои шаблоны', 'С полями, из файла .st или с нуля', () => Own.start()],
   ];
   const deeds = () => [
     ['wrap', 'Окружить', 'Ctrl+Alt+T: Попытка, Если, Транзакция', () => setTimeout(surround, 60)], ['extract', 'Вынести в метод', 'Ctrl+Alt+M', toMethod], ['rename', 'Переименовать', 'Shift+F6, в этом модуле', newName], ['align', 'Выровнять по «=»', 'Ctrl+Alt+=', line],
+    ['arrows', 'Изменить параметры метода', 'И показать все вызовы, которые сломаются', () => Reach.start()], ...Reach.left() ? [['tree', 'Вызовы в других модулях', `Из прошлой замены: ${Reach.left()}`, () => Reach.again()]] : [],
+    ['save', 'Выделенное в шаблон', 'Свой шаблон с полями', () => Own.fromCode()],
   ];
   return {
-    core: { mask, methods, extract, rename, align, turn: TURN, after, around, AROUND }, after, surround, convert,
+    core: { mask, methods, names, extract, rename, align, turn: TURN, after, around, AROUND }, after, surround, convert,
     askName,
     menu: btn => openMenu(btn, ['Изменить код', ...deeds(), 'Создать', ...items()]),
     // Для палитры: правки доступны, только когда код открыт.
@@ -353,6 +356,8 @@ const Craft = (() => {
       act('ai1c.extract', 'Вынести в метод', [K.CtrlCmd | K.Alt | C.KeyM], toMethod, 2);
       act('ai1c.rename', 'Переименовать', [K.Shift | C.F6], newName, 3);
       act('ai1c.align', 'Выровнять по «=»', [K.CtrlCmd | K.Alt | C.Equal], line, 4);
+      act('ai1c.reach', 'Изменить параметры метода…', [K.CtrlCmd | C.F6], () => Reach.start(), 5);
+      act('ai1c.own', 'Выделенное в шаблон', [], () => Own.fromCode(), 6);
       act('ai1c.regex', 'Регулярное выражение…', [], () => Regex.fromCode(), 5);
     },
   };
@@ -362,8 +367,9 @@ const Craft = (() => {
 const Sheet = (() => {
   let over = null, back = null;
   const boxes = {};
-  function shut() { if (over) over.hidden = true; back?.isConnected && back.focus(); back = null; }
-  function make(id, title) {
+  function shut() { if (over) over.hidden = true; const f = free; free = null; f?.(); back?.isConnected && back.focus(); back = null; }
+  let free = null;
+  function make(id, title, ic) {
     if (!over) {
       over = el('div', { id: 'craft', hidden: true });
       over.addEventListener('pointerdown', e => { if (e.target === over) shut(); });
@@ -376,9 +382,10 @@ const Sheet = (() => {
       document.body.append(over);
     }
     const body = el('div.body');
-    boxes[id] = el('section', { role: 'dialog', 'aria-modal': 'true', 'aria-label': title }, el('header', {}, icon({ turn: 'braces', store: 'form', deliver: 'check' }[id] || 'regex', 18), el('h2', { text: title }), el('span.grow'), el('button.tool', { title: 'Закрыть (Esc)', 'aria-label': 'Закрыть', onclick: shut }, icon('close', 17))), body);
+    boxes[id] = el('section', { role: 'dialog', 'aria-modal': 'true', 'aria-label': title }, el('header', {}, icon(ic || { turn: 'braces', store: 'form', deliver: 'check' }[id] || 'regex', 18), el('h2', { text: title }), el('span.grow'), el('button.tool', { title: 'Закрыть (Esc)', 'aria-label': 'Закрыть', onclick: shut }, icon('close', 17))), body);
     return body;
   }
-  function show(id, focus) { if (over.hidden) back = document.activeElement; over.replaceChildren(boxes[id]); over.hidden = false; focus?.focus(); }
+  // gone вызывают, когда окно закрылось.
+  function show(id, focus, gone = null) { const f = free; free = gone; f?.(); if (over.hidden) back = document.activeElement; over.replaceChildren(boxes[id]); over.hidden = false; focus?.focus(); }
   return { make, show, shut };
 })();

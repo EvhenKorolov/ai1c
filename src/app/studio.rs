@@ -67,9 +67,10 @@ impl Shared {
                 let (title, file) = (text("title"), text("file"));
                 let root = project_dir(&self.cfg.lock().unwrap());
                 let task = self.rt.spawn(async move {
+                    let whose = title.clone();
                     ctx.about = tokio::task::spawn_blocking(move || crate::around::facts(&title, &file, root.as_deref(), 1500)).await.unwrap_or_default();
                     ctx.about += &crate::shape::told(&ctx.prefix);
-                    reply(me.ghost(ctx).await.map(Value::from))
+                    reply(me.ghost(ctx, &whose).await.map(Value::from))
                 });
                 // Прошлая подсказка уже не нужна, модель освобождаем сразу.
                 if let Some(old) = self.ghost.lock().unwrap().replace(task.abort_handle()) {
@@ -157,6 +158,57 @@ impl Shared {
                     };
                     let asker = Asker { sh: me, cfg, client, id: u64::MAX, status: Default::default(), code: Default::default(), near: None };
                     reply(asker.ask(q).await.and_then(|a| crate::regexp::parse(&a)));
+                });
+            }
+            // План задачи и описание сделанного: одно поручение модели, чат в нём не участвует.
+            "steps.plan" | "changes.tell" => {
+                let cfg = self.cfg.lock().unwrap().clone();
+                let (task, code, title, file) = (text("text"), text("doc"), text("title"), text("file"));
+                if outside(&cfg).is_some() && let Some(n) = crate::sent::barred(&title) {
+                    return reply(Err(crate::sent::refusal(&n)));
+                }
+                crate::sent::doing(if what == "steps.plan" { "План задачи" } else { "Описание доработки" });
+                let job = self.rt.spawn(async move {
+                    let small = cfg.backend == Backend::Local;
+                    let q = if what == "steps.plan" {
+                        let (root, near, ask) = (project_dir(&cfg), title.clone(), format!("{task}\n{code}"));
+                        let limit = if small { 2500 } else { 15_000 };
+                        let facts = tokio::task::spawn_blocking(move || {
+                            let own = crate::around::facts(&title, &file, root.as_deref(), limit);
+                            own + &root.map(|r| project::related(&r, &ask, limit).1).unwrap_or_default()
+                        }).await.unwrap_or_default();
+                        crate::steps::query(&task, &code, &near, &if facts.is_empty() { facts } else { format!("Сведения из конфигурации:\n{facts}\n\n") }, small)
+                    } else {
+                        crate::steps::story(&task, if small { 9000 } else { 120_000 })
+                    };
+                    let client = match if cfg.backend == Backend::Claude { ai::client().map(Some) } else { Ok(None) } {
+                        Ok(c) => c,
+                        Err(e) => return reply(Err(e)),
+                    };
+                    let asker = Asker { sh: me, cfg, client, id: u64::MAX, status: Default::default(), code: Default::default(), near: None };
+                    let r = asker.ask(q).await;
+                    reply(if what == "steps.plan" { r.and_then(|a| crate::steps::parse(&a)) } else { r.map(|a| json!(a.trim())) });
+                });
+                // Новая просьба заменяет прошлую, «Отменить» останавливает её.
+                if let Some(old) = self.errand.lock().unwrap().replace(job.abort_handle()) {
+                    old.abort();
+                }
+            }
+            "errand.stop" => {
+                if let Some(t) = self.errand.lock().unwrap().take() {
+                    t.abort();
+                }
+                reply(Ok(Value::Null));
+            }
+            "steps.ask" => {
+                let all: Vec<crate::steps::Step> = serde_json::from_value(arg["steps"].clone()).unwrap_or_default();
+                let n = arg["line"].as_u64().unwrap_or(0) as usize;
+                reply(if n < all.len() { Ok(json!(crate::steps::request(&text("text"), &all, n))) } else { Err("Такого шага в плане нет".into()) });
+            }
+            "own.load" => {
+                std::thread::spawn(move || {
+                    let files = rfd::FileDialog::new().set_title("Файлы шаблонов конфигуратора").add_filter("Шаблоны 1С", &["st"]).pick_files().unwrap_or_default();
+                    reply(if files.is_empty() { Ok(Value::Null) } else { crate::st::load(&files) });
                 });
             }
             "bases" => drop(self.rt.spawn_blocking(move || reply(Ok(crate::start::list())))),
@@ -518,8 +570,11 @@ impl Shared {
     }
 
     /// Продолжение кода у каретки редактора панели.
-    async fn ghost(&self, ctx: editor::Context) -> Result<String, String> {
+    async fn ghost(&self, ctx: editor::Context, title: &str) -> Result<String, String> {
         let cfg = self.cfg.lock().unwrap().clone();
+        if outside(&cfg).is_some() && let Some(n) = crate::sent::barred(title) {
+            return Err(crate::sent::refusal(&n));
+        }
         if cfg.backend == Backend::Claude {
             return ai::complete(ai::client()?, cfg.completion_model, self.dock.host().and_then(win::platform_version), ctx).await;
         }
@@ -572,6 +627,18 @@ impl App {
         let task = self.sh.rt.spawn(async move {
             asker.show(Progress::Place(code.at, code.at + 1));
             let r = asker.write(&request, &code, version).await.map(|(new, note)| (code.text.clone(), insert_after(&code.text, code.at, &new), note));
+            sh.send(Ev::Desk(id, r));
+        });
+        self.running = Some((id, task.abort_handle()));
+    }
+
+    /// Первый шаг задачи в пустом листе.
+    pub(super) fn desk_fresh(&mut self, request: String, name: &str) {
+        let Some((id, asker)) = self.begin(name.to_owned(), DRAFT.into()) else { return };
+        let (sh, version) = (self.sh.clone(), self.version.clone());
+        let code = Code { text: String::new(), from: 0, to: 0, at: 0 };
+        let task = self.sh.rt.spawn(async move {
+            let r = asker.write(&request, &code, version).await.map(|(new, note)| (String::new(), new, note));
             sh.send(Ev::Desk(id, r));
         });
         self.running = Some((id, task.abort_handle()));
@@ -853,7 +920,7 @@ mod tests {
                 }
             }
             if job.is_empty() || job == "ghost" {
-                let g = sh.ghost(editor::Context { prefix: "Функция ПолучитьОстаток(Номенклатура, Склад)\n\n\tЗапрос = Новый Запрос;\n\t".into(), suffix: "\n\nКонецФункции".into(), about: String::new() }).await;
+                let g = sh.ghost(editor::Context { prefix: "Функция ПолучитьОстаток(Номенклатура, Склад)\n\n\tЗапрос = Новый Запрос;\n\t".into(), suffix: "\n\nКонецФункции".into(), about: String::new() }, "").await;
                 println!("--- ghost {:?}\n{g:?}", t.elapsed());
             }
             sh.engine.stop().await;

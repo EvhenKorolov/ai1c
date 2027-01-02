@@ -70,6 +70,9 @@ pub fn search(root: &Path, q: &SearchInput) -> Result<String, String> {
         if !rel.to_lowercase().contains(&filter) {
             continue;
         }
+        if crate::sent::barred_path(&rel).is_some() {
+            continue;
+        }
         let Ok(text) = read(e.path()) else { continue };
         for (i, line) in text.lines().enumerate().filter(|(_, l)| re.is_match(l)) {
             if hits == MAX_HITS {
@@ -85,7 +88,13 @@ pub fn search(root: &Path, q: &SearchInput) -> Result<String, String> {
 }
 
 pub fn read_lines(root: &Path, q: &ReadInput) -> Result<String, String> {
-    let text = read(&resolve(root, &q.path)?)?;
+    let at = resolve(root, &q.path)?;
+    // Путь могли написать по-разному: сверяем тот, что получился.
+    let rel = at.strip_prefix(resolve(root, "")?).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
+    if let Some(n) = crate::sent::barred_path(&rel) {
+        return Err(format!("Человек запретил читать код «{n}». Обойдись без него и скажи об этом в ответе"));
+    }
+    let text = read(&at)?;
     let total = text.lines().count();
     let start = q.start_line.max(1);
     let end = if q.end_line == 0 { total } else { q.end_line.min(total) }.min(start + MAX_LINES - 1);

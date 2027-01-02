@@ -108,9 +108,11 @@ function signatureOf(v) {
 }
 
 function hints(monaco, names) {
-  const L = monaco.languages, arg = (model, pos) => ({ text: model.getValue(1), title: Outer.title(model) ?? Code.context(), file: !Outer.title(model) || /^Внешн/.test(Outer.title(model)) ? Code.nearfile() : '', line: pos.lineNumber - 1, col: pos.column - 1 });
+  const L = monaco.languages, arg = (model, pos) => { const t = Outer.title(model), w = t === null && Twin.whose(model); return { text: model.getValue(1), title: t ?? (w ? w.title : Code.context()), file: w ? w.file : !t || /^Внешн/.test(t) ? Code.nearfile() : '', line: pos.lineNumber - 1, col: pos.column - 1 }; };
   const ask = (what, model, pos) => call(what, arg(model, pos)).catch(() => null);
   const mine = model => model.getLanguageId() === 'bsl';
+  // Оценки и состав таблиц известны только для открытого кода.
+  const front = model => model === Code.editor()?.getModel();
   L.registerCompletionItemProvider('bsl', {
     triggerCharacters: ['.', '&', '"'],
     async provideCompletionItems(model, pos) {
@@ -133,11 +135,13 @@ function hints(monaco, names) {
       if (!dot && !r?.query) {
         const have = new Set(list.map(i => i.label.label.toLowerCase()));
         list.push(...BSL.show.filter(w => !have.has(w.toLowerCase())).map(w => ({ label: w, kind: K.Keyword, insertText: w, range, sortText: '2' + w })));
+        list.push(...Own.items(monaco, range));
         list.push(...SNIPPETS.map(([label, detail, insertText]) => ({ label: { label, description: detail }, kind: K.Snippet, insertText, insertTextRules: L.CompletionItemInsertTextRule.InsertAsSnippet, range, sortText: '3' + label })));
       }
       return { suggestions: list };
     },
   });
+  Hints.setup(monaco, arg);
   L.registerSignatureHelpProvider('bsl', { signatureHelpTriggerCharacters: ['(', ','], provideSignatureHelp: async (model, pos) => signatureOf(await ask('signature', model, pos)) });
   L.registerHoverProvider('bsl', {
     async provideHover(model, pos) {
@@ -221,7 +225,7 @@ function hints(monaco, names) {
   });
   L.registerCodeLensProvider('bsl', {
     onDidChange: changed.event,
-    provideCodeLenses: model => ({ lenses: (Outer.title(model) === null ? Shapes.lenses() : []).map(w => ({ range: new monaco.Range(w.line + 1, 1, w.line + 1, 1), command: { id: w.look ? 'ai1c.data' : w.fill ? 'ai1c.fill' : 'ai1c.shape', title: w.title, arguments: [w.key] } })).concat((Outer.title(model) === null ? Code.costs() : []).map(c => ({ range: new monaco.Range(c.line + 1, 1, c.line + 1, 1), command: { id: 'ai1c.speed', title: `Обращений к базе: ${c.formula}, оценка ${c.score}` } }))), dispose() {} }),
+    provideCodeLenses: model => ({ lenses: (front(model) ? Shapes.lenses() : []).map(w => ({ range: new monaco.Range(w.line + 1, 1, w.line + 1, 1), command: { id: w.look ? 'ai1c.data' : w.fill ? 'ai1c.fill' : 'ai1c.shape', title: w.title, arguments: [w.key] } })).concat((front(model) ? Code.costs() : []).map(c => ({ range: new monaco.Range(c.line + 1, 1, c.line + 1, 1), command: { id: 'ai1c.speed', title: `Обращений к базе: ${c.formula}, оценка ${c.score}` } }))), dispose() {} }),
   });
   L.registerCodeActionProvider('bsl', {
     provideCodeActions(model, range, ctx) {

@@ -56,6 +56,28 @@ pub fn call(what: &str, a: &Arg, root: Option<&Path>, help: &Help) -> Result<Val
             crate::held::clear(&scope());
             Value::Null
         }
+        "kept.add" => crate::versions::add(&crate::versions::folder(), &a.name, &a.text, &a.what)?,
+        "kept.list" => crate::versions::list(&crate::versions::folder(), &a.name),
+        "kept.look" => crate::versions::compare(&crate::versions::folder(), &a.name, a.line as u64, &a.text)?,
+        "kept.back" => crate::versions::restore(&crate::versions::folder(), &a.name, a.line as u64, &a.text, &a.what)?,
+        "kept.clear" => crate::versions::clear(&crate::versions::folder(), &a.name).map(|_| Value::Null)?,
+        "changes" => crate::versions::changes(&a.doc, &a.text),
+        // what: до шага, doc: после него, text: код сейчас.
+        "undo.step" => crate::window::hunks(&crate::patch::diff(&a.text, &crate::versions::without(&a.what, &a.doc, &a.text)?)),
+        "sent.list" => crate::sent::page(),
+        "sent.text" => crate::sent::text(a.line as u64)?,
+        "sent.clear" => {
+            crate::sent::clear();
+            Value::Null
+        }
+        "sent.bar" => crate::sent::bar(&a.name, &a.text, root, a.kind != "off").map(|_| Value::Null)?,
+        "calls.head" => crate::calls::head(&a.text, a.line)?,
+        "calls.look" => crate::calls::look(&a.text, &a.title, a.line, &a.doc, root)?,
+        "hints" => json!(crate::hints::all(&scope(), a.line, a.col)),
+        "own.list" => json!(crate::st::list(&crate::st::file())?),
+        "own.save" => crate::st::save(&crate::st::file(), &a.text).map(|_| Value::Null)?,
+        "twin.list" => crate::twin::list(&a.title, &a.file, root),
+        "twin.open" => crate::twin::open(&a.name, &a.file, root)?,
         "deliver" => json!(crate::deliver::report(&scope())),
         "outer.list" => json!(around::list(&around::folder())),
         "outer.remove" => around::remove(&around::folder(), &a.file).map(|_| Value::Null)?,

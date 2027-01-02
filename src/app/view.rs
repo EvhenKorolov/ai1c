@@ -303,6 +303,23 @@ impl App {
         if self.running.is_some() {
             return None;
         }
+        let open = [self.desk.as_ref().map(|d| d.title.as_str()), self.near.as_ref().map(|n| n.0.as_str())];
+        if let Some(why) = self.withheld(&open.into_iter().flatten().collect::<Vec<_>>()) {
+            self.notice = Some(why);
+            self.tell(json!({"type": "answer", "hunks": []}));
+            return None;
+        }
+        self.start(text, attached)
+    }
+
+    /// Запрещено ли отправлять открытый код или приложенный. Модель на этом компьютере видит всё.
+    pub(super) fn withheld(&self, titles: &[&str]) -> Option<String> {
+        outside(&self.sh.cfg.lock().unwrap())?;
+        titles.iter().find_map(|t| crate::sent::barred(t)).map(|n| crate::sent::refusal(&n))
+    }
+
+    fn start(&mut self, text: String, attached: String) -> Option<(u64, Asker)> {
+        crate::sent::doing(&text);
         let cfg = self.sh.cfg.lock().unwrap().clone();
         let client = match cfg.backend {
             Backend::Local | Backend::Server => None,
@@ -329,6 +346,11 @@ impl App {
 
     /// Изменить код редактора по просьбе: выделенные строки или весь текст.
     pub(super) fn desk_edit(&mut self, request: String, title: Option<&str>, code: Code) {
+        self.desk_rework(request, title, code, None);
+    }
+
+    /// То же, но правки показать относительно другого текста: в нём ещё нет прошлых предложений.
+    pub(super) fn desk_rework(&mut self, request: String, title: Option<&str>, code: Code, base: Option<String>) {
         let whole = code.to <= code.from;
         let lines = if whole { code.text.lines().count() } else { code.to - code.from };
         let about = format!("{}, строк: {lines}", if whole { self.desk_title() } else { "выделение".into() });
@@ -348,7 +370,7 @@ impl App {
                     let all: Vec<&str> = text.split('\n').collect();
                     [&all[..from], &new.split('\n').collect::<Vec<_>>(), &all[to.min(all.len())..]].concat().join("\n")
                 };
-                (text, new, note)
+                (base.unwrap_or(text), new, note)
             });
             sh.send(Ev::Desk(id, r));
         });
@@ -363,7 +385,8 @@ impl App {
             self.notice = Some("Рядом с программой нет BSL Language Server, без него это не сделать".into());
             return;
         }
-        let Some((id, asker)) = self.begin(request, about) else { return };
+        // Форматирует сервер проверки на этом компьютере, модели код не нужен.
+        let Some((id, asker)) = (if what == "format" { self.start(request, about) } else { self.begin(request, about) }) else { return };
         let (sh, partial, what) = (self.sh.clone(), self.partial.clone(), what.to_owned());
         *partial.lock().unwrap() = None;
         let task = self.sh.rt.spawn(async move {
@@ -401,7 +424,7 @@ impl App {
                 let at = if matches!(self.msgs.last(), Some(Msg::Check(..))) { self.msgs.len() - 1 } else { self.msgs.len() };
                 let marks = if h.is_empty() { String::new() } else { format!("Правок в редакторе: {}. Примите их по одной или все сразу.", h.len()) };
                 self.msgs.insert(at, Msg::Bot([note, marks].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("\n\n")));
-                self.tell(json!({"type": "answer", "hunks": window::hunks(&h)}));
+                self.tell(json!({"type": "answer", "hunks": window::hunks(&h), "ok": true}));
                 if !h.is_empty() && !self.wide() {
                     self.set_view(View::Split);
                 }
@@ -747,6 +770,16 @@ impl App {
                 }
             }
             From::Draft => self.open_draft(),
+            From::Rework { text, base, from, to, about, name } => {
+                if self.running.is_some() {
+                    return self.tell(json!({"type": "answer", "hunks": []}));
+                }
+                // В пустом листе править нечего: пишем новый код по той же просьбе.
+                if text.trim().is_empty() {
+                    return self.desk_fresh(about, &name);
+                }
+                self.desk_rework(about, Some(&name), Code { text, from, to, at: 0 }, Some(base));
+            }
             From::Faster { text, line } => self.desk_faster(text, line),
             From::Repair { text, line, about, facts } => self.desk_repair(text, line, about, facts),
             From::Query { n, what, text, about, to } => self.query_job(n, what, text, about, to),

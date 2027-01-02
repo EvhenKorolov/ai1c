@@ -111,6 +111,8 @@ pub enum From {
         #[serde(default)]
         facts: String,
     },
+    /// Переделать часть кода по замечанию или сделать шаг задачи. Правки считаются от `base`, строки [from, to) в `text`.
+    Rework { text: String, base: String, from: usize, to: usize, about: String, name: String },
     /// На странице что-то не получилось: об этом можно сказать голосом.
     Trouble { text: String, kind: String },
     /// Поручение модели из редактора запросов: translate, faster, write.
@@ -145,6 +147,10 @@ pub fn file(path: &str) -> Option<(&'static str, &'static [u8])> {
     Some(match path {
         "/" => f!("text/html; charset=utf-8", "editor/index.html"),
         "/past.js" => f!("text/javascript; charset=utf-8", "editor/past.js"),
+        "/keep.js" => f!("text/javascript; charset=utf-8", "editor/keep.js"),
+        "/steps.js" => f!("text/javascript; charset=utf-8", "editor/steps.js"),
+        "/reach.js" => f!("text/javascript; charset=utf-8", "editor/reach.js"),
+        "/twin.js" => f!("text/javascript; charset=utf-8", "editor/twin.js"),
         "/hand.js" => f!("text/javascript; charset=utf-8", "editor/hand.js"),
         "/merge.js" => f!("text/javascript; charset=utf-8", "editor/merge.js"),
         "/journal.js" => f!("text/javascript; charset=utf-8", "editor/journal.js"),
@@ -278,7 +284,7 @@ mod tests {
     #[test]
     fn page_sends_known_types() {
         let known = include_str!("window.rs").to_lowercase();
-        for js in ["/chat.js", "/code.js", "/bsl.js", "/query.js", "/console.js", "/scheme.js", "/tools.js", "/past.js", "/audit.js", "/merge.js", "/journal.js", "/themes.js", "/palette.js", "/find.js", "/slash.js", "/writing.js", "/near.js", "/shape.js", "/fill.js", "/debug.js", "/trace.js", "/probe.js", "/hand.js", "/craft.js", "/regex.js"] {
+        for js in ["/chat.js", "/code.js", "/bsl.js", "/query.js", "/console.js", "/scheme.js", "/tools.js", "/past.js", "/audit.js", "/merge.js", "/journal.js", "/themes.js", "/palette.js", "/find.js", "/slash.js", "/writing.js", "/near.js", "/shape.js", "/fill.js", "/debug.js", "/trace.js", "/probe.js", "/hand.js", "/craft.js", "/regex.js", "/keep.js", "/steps.js", "/reach.js", "/twin.js"] {
             let text = String::from_utf8_lossy(file(js).unwrap().1).into_owned();
             for m in regex::Regex::new(r"send\(\{ type: '([a-z]+)'").unwrap().captures_iter(&text) {
                 assert!(regex::Regex::new(&format!(r"(?m)^    {}(,| \{{)", &m[1])).unwrap().is_match(&known), "{js}: {}", &m[1]);
