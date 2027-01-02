@@ -31,9 +31,13 @@ pub struct Link {
     /// Метка запуска агента: не меняется, когда RDP переподключается.
     pub run: String,
     pub computer: String,
+    /// Агент умеет открывать базы и читать файлы.
+    can: bool,
     cable: Cable,
     n: AtomicU64,
     waiting: Mutex<HashMap<u64, Sender<Res<Value>>>>,
+    /// Сколько просьб сейчас нажимают клавиши в Конфигураторе.
+    typing: AtomicU64,
     windows: Mutex<Vec<Window>>,
 }
 
@@ -75,7 +79,7 @@ fn serve(c: Cable, changed: &(impl Fn(Option<String>) + Send + Sync + Clone + 's
         return changed(Some(format!("Агент на сервере {computer} другой версии. Скопируйте туда ai1c-agent.exe из этой версии помощника")));
     }
     let run: String = label(&hello["run"]).chars().filter(char::is_ascii_alphanumeric).collect();
-    let link = Arc::new(Link { run, computer, cable: c, n: AtomicU64::new(0), waiting: Default::default(), windows: Mutex::new(windows(&hello["hosts"])) });
+    let link = Arc::new(Link { run, computer, can: hello["can"].as_array().is_some_and(|l| l.iter().any(|x| x == "bases")), cable: c, n: AtomicU64::new(0), waiting: Default::default(), typing: AtomicU64::new(0), windows: Mutex::new(windows(&hello["hosts"])) });
     {
         let mut links = LINKS.lock().unwrap();
         if !ON.load(SeqCst) {
@@ -94,7 +98,7 @@ fn serve(c: Cable, changed: &(impl Fn(Option<String>) + Send + Sync + Clone + 's
         loop {
             std::thread::sleep(Duration::from_secs(3));
             let Some(l) = weak.upgrade().filter(|l| !l.cable.closed()) else { return };
-            if !l.waiting.lock().unwrap().is_empty() {
+            if l.typing.load(SeqCst) > 0 {
                 continue;
             }
             if let Ok(v) = l.ask(json!({"op": "hosts"}), Duration::from_secs(20)) {
@@ -153,6 +157,50 @@ pub fn state() -> (Vec<String>, Option<String>) {
     (LINKS.lock().unwrap().iter().map(|l| l.computer.clone()).collect(), STATE.get().and_then(|s| s.lock().unwrap().clone()))
 }
 
+/// Сервер, с базами и файлами которого работаем. Помним его и без связи: она вернётся.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Server {
+    run: String,
+    pub computer: String,
+}
+
+/// Начало отказа, когда сервера отладки на той стороне больше нет.
+pub const NO_DEBUG: &str = "Отладка на сервере закончилась";
+
+/// Связь для строки состояния: имя сервера и понимает ли его агент базы и файлы.
+pub fn links() -> Vec<(String, bool)> {
+    LINKS.lock().unwrap().iter().map(|l| (l.computer.clone(), l.can)).collect()
+}
+
+/// Серверы на связи.
+pub fn servers() -> Vec<Server> {
+    LINKS.lock().unwrap().iter().map(|l| Server { run: l.run.clone(), computer: l.computer.clone() }).collect()
+}
+
+impl Server {
+    pub fn find(run: &str) -> Res<Self> {
+        servers().into_iter().find(|s| s.run == run).ok_or_else(|| "Этот сервер уже не на связи. Подключитесь к нему снова".into())
+    }
+    pub fn named(computer: &str) -> Option<Self> {
+        servers().into_iter().find(|s| s.computer == computer)
+    }
+    pub fn run(&self) -> &str {
+        &self.run
+    }
+    /// Просьба о базе или файле. Агента могли перезапустить: папки обмена на сервере остались, подойдёт и новый.
+    pub fn desk(&self, q: Value, limit: Duration) -> Res<Value> {
+        let link = {
+            let all = LINKS.lock().unwrap();
+            all.iter().find(|l| l.run == self.run).or_else(|| all.iter().find(|l| l.computer == self.computer)).cloned()
+        };
+        let link = link.ok_or_else(|| format!("Сервер {} не на связи. Подключитесь к нему снова и запустите там агент", self.computer))?;
+        if !link.can {
+            return Err(format!("Агент на сервере {} старой версии: базы и файлы он не читает. Закройте его и запустите там ai1c-agent.exe из этой версии помощника", self.computer));
+        }
+        link.ask(q, limit)
+    }
+}
+
 /// Окна на всех серверах: метка агента, сервер, окно.
 pub fn all() -> Vec<(String, String, Window)> {
     LINKS.lock().unwrap().iter().flat_map(|l| l.windows.lock().unwrap().iter().map(|w| (l.run.clone(), l.computer.clone(), w.clone())).collect::<Vec<_>>()).collect()
@@ -199,7 +247,10 @@ impl Host {
     fn far_ask(l: &Link, host: i64, op: &str, mut rest: Value) -> Res<Value> {
         rest["op"] = op.into();
         rest["host"] = host.into();
-        l.ask(rest, Duration::from_secs(90))
+        l.typing.fetch_add(1, SeqCst);
+        let r = l.ask(rest, Duration::from_secs(90));
+        l.typing.fetch_sub(1, SeqCst);
+        r
     }
 
     pub fn selection(&self) -> Res<Option<String>> {
@@ -279,6 +330,11 @@ pub fn kit() -> Option<PathBuf> {
 
 /// Подключить модуль к клиентам RDP этого пользователя или убрать. Действует с нового подключения.
 pub fn set_client(on: bool) -> Res<()> {
+    // Пробная копия с отдельным каналом не должна менять то, чем пользуется рабочая.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("AI1C_RDP_PIPE").is_some() {
+        return Ok(());
+    }
     if !on {
         let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, ADDIN) };
         return Ok(());

@@ -53,6 +53,7 @@ body.free #top { cursor:move; }
 @keyframes beat { to { box-shadow:0 0 0 5px var(--glow); } }
 /* Значкам свечение не подходит: тень рисуется по их квадратной рамке. */
 @keyframes wink { to { opacity:.45; transform:scale(.82); } }
+#signs { display:flex; gap:6px; min-width:0; } #signs .chip { min-width:0; } #bsl { flex:none; } #mode span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } #mode svg { flex:none; }
 #views, .seg { position:relative; display:flex; background:var(--raised); border-radius:10px; padding:3px; }
 #views button, .seg button { background:transparent; border-radius:8px; padding:0; color:var(--muted); z-index:1; }
 #views button { width:36px; height:26px; }
@@ -234,9 +235,11 @@ table { width:100%; border-collapse:collapse; font-size:13px; margin-top:5px; } 
 .var { padding:4px 10px; font-size:13px; border-radius:8px; } div.var, .var > summary { display:flex; gap:9px; align-items:baseline; } .var > summary { cursor:pointer; list-style:none; } .var > summary::before { content:"▸"; color:var(--muted); width:9px; } .var[open] > summary::before { content:"▾"; } div.var { padding-left:28px; } .var b { font-weight:600; flex:none; max-width:45%; overflow:hidden; text-overflow:ellipsis; } .var small { color:var(--muted); flex:none; max-width:34% !important; } .var .val { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; user-select:text; }
 .gridwrap { margin:5px 0 7px; border:1px solid var(--line); border-radius:9px; background:var(--surface); overflow:hidden; } .gridhead { display:flex; gap:7px; padding:6px; border-bottom:1px solid var(--line); } .find { flex:1; min-width:60px; background:var(--pane); color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:4px 9px; outline:0; }
 .gridbox { max-height:420px; overflow:auto; } table.grid { width:max-content; min-width:100%; margin:0; border-collapse:separate; border-spacing:0; font-size:12.5px; } .grid th, .grid td { width:auto !important; max-width:340px; padding:4px 9px; border-bottom:1px solid var(--line); text-align:left; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--ink) !important; user-select:text; } .grid thead th { position:sticky; top:0; z-index:1; background:var(--raised); padding:0; } .grid th button { background:transparent; padding:5px 9px; font-weight:600; font-size:12.5px; border-radius:0; width:100%; justify-content:flex-start; } .grid .n { color:var(--muted) !important; text-align:right; padding:4px 7px; font-variant-numeric:tabular-nums; } .grid .num { text-align:right; font-variant-numeric:tabular-nums; } .grid .nil { color:var(--muted) !important; font-style:italic; } .grid tbody tr:hover td { background:var(--raised); } .grid .sum td { font-weight:600; } .grid tfoot td { position:sticky; bottom:0; background:var(--raised); font-weight:600; border-bottom:0; } .gridfoot { display:flex; align-items:center; gap:10px; padding:5px 10px; font-size:12.5px; color:var(--muted); }
+/* рядом с кнопками двум значкам тесно: друг под другом */
+@media (width < 760px) { #signs { flex-direction:column; gap:3px; align-items:start; } #signs .chip { max-width:100%; padding:0 8px; min-height:0; height:19px; font-size:11.5px; gap:6px; } #mode svg { display:none; } #bsl span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } }
 /* узкое окно: ничего не должно обрезаться */
 @media (width < 480px) {
-  #top { grid-template-columns:auto auto 1fr; gap:6px; padding:7px 6px; } #bsl span { display:none; } #bsl { padding:9px; }
+  #top { grid-template-columns:auto auto 1fr; gap:6px; padding:7px 6px; } #signs span { display:none; } #signs .chip { padding:0 11px; }
   #views button, #views .thumb { width:30px; } #views[data-at=chat] .thumb { transform:translateX(30px); } #views[data-at=split] .thumb { transform:translateX(60px); } #views[data-at=code] .thumb { transform:translateX(90px); }
   #tools button.tool { width:26px; }
 }

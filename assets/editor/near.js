@@ -71,28 +71,30 @@ const Near = (() => {
     if (v.new.length) { news.push('Состав обновлён из базы: ' + v.new.join(', ')); Code.recheck(); load(); }
     if (v.unapplied && !told.unapplied) news.push('В конфигураторе есть изменения, которых ещё нет в базе. Закройте окно 1С с этой базой, обновите её (F7) и подключите снова, или обновите выгрузку');
     if (v.old && !told.old) news.push('База обновлена после подключения. Откройте её заново через кнопку «Контекст», и новый состав появится');
-    if (v.alien && !told.alien) news.push(`Подключена база «${v.alien}», а выгрузка от другой конфигурации: состав берётся из выгрузки`);
+    if (v.alien && !told.alien) news.push(Base.server1() ? `Состав берётся из базы «${v.alien}» на сервере: выгрузка на этом компьютере от другой конфигурации` : `Подключена база «${v.alien}», а выгрузка от другой конфигурации: состав берётся из выгрузки`);
     if (news.length) Code.say(news.join('. '));
     told = v;
     draw();
   }
-  async function outer() {
+  async function outer(far, pc) {
     busy = true;
     draw();
     let id = null;
-    try { id = await call('outer.open'); } catch (e) { Code.say(e.message, true); }
+    if (far) Code.say(`Выберите файл в окне на сервере ${pc}. Потом помощник прочитает его состав, в первый раз это до минуты`);
+    try { id = await call(far ? 'outer.far' : 'outer.open', { far }); } catch (e) { Code.say(e.message, true); }
     busy = false;
     draw();
     if (id) { const o = (await call('outer.list').catch(() => [])).find(o => o.id === id); if (o) put({ title: kindName(o), file: id }); }
   }
   const object = () => Palette.pick('Справочник, документ, обработка или другой объект конфигурации', (k, name) => put({ title: `${k} ${name}`, file: '' }));
   async function menu() {
-    const c = chosen(), list = await call('outer.list').catch(() => []), items = [];
+    const c = chosen(), [list, servers] = await Promise.all([call('outer.list').catch(() => []), call('far.servers').catch(() => [])]), items = [];
+    const there = servers.map(([id, pc]) => ['swap', 'Обработка или отчёт с сервера', `Файл .epf или .erf на ${pc}`, () => outer(id, pc)]), here = ['folder', servers.length ? 'Обработка или отчёт с этого компьютера' : 'Внешняя обработка или отчёт', 'Файл .epf или .erf', () => outer()];
     if (c && about?.found) {
       const p = part(c.title), at = t => () => put({ title: head(c.title) + (t && ': ' + t), file: c.file }), set = about.kind.startsWith('Регистр') ? 'Модуль набора записей' : 'Модуль объекта';
       items.push(kindName(about), ['spark', 'Определить по коду', 'Модуль объекта или формы', at(''), !p], ['code', set, 'Реквизиты без «Объект.»', at(set), p === set], ...about.forms.slice(0, 14).map(f => ['form', `Форма ${f}`, '', at(`Форма ${f}`), p === `Форма ${f}`]));
     }
-    items.push('Выбрать', ['folder', 'Внешняя обработка или отчёт', 'Файл .epf или .erf', outer], ['tree', 'Объект конфигурации', 'Справочник, документ, отчёт, обработка', () => setTimeout(object, 60)]);
+    items.push('Выбрать', ...(S.far ? [...there, here] : [here, ...there]), ['tree', 'Объект конфигурации', 'Справочник, документ, отчёт, обработка', () => setTimeout(object, 60)]);
     const others = list.filter(o => o.id !== c?.file).slice(0, 6);
     if (others.length) items.push('Недавние', ...others.map(o => ['doc', o.name, o.file, () => put({ title: kindName(o), file: o.id })]));
     if (c && about?.found) items.push(['form', Fill.opens() ? 'Открыть форму в базе' : 'Взять значения с формы', 'Введённое увидите при наведении на реквизит', () => Fill.start()]);

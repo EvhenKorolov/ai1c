@@ -251,7 +251,7 @@ impl App {
             "models": if local { self.models.iter().map(|m| json!([m, look::model_name(m)])).collect::<Vec<_>>() } else { vec![] },
             "host": far.as_ref().map(|c| format!("{} · {}", short(&c.window.title), c.computer)).or_else(|| self.host_title.as_deref().map(|t| short(t))),
             "hostId": far.as_ref().map(|c| format!("{}:{}", c.run, c.window.id)).or_else(|| self.sh.dock.host().map(|h| h.0.to_string())),
-            "platform": far.as_ref().map(|c| c.window.version.clone()).or_else(|| self.version.clone()), "far": far.as_ref().map(|c| json!({"name": c.computer, "on": c.now().is_some()})),
+            "platform": far.as_ref().map(|c| c.window.version.clone()).or_else(|| self.version.clone()), "far": far.as_ref().map(|c| json!({"name": c.computer, "on": c.now().is_some()})), "rdp": c.rdp.then(crate::far::links),
             "hosts": self.hosts.iter().map(|h| json!([h.0.to_string(), short(&h.title()), ""])).chain(crate::far::all().into_iter().map(|(l, pc, w)| json!([format!("{l}:{}", w.id), short(&w.title), pc]))).collect::<Vec<_>>(),
             "running": self.running.is_some(), "status": self.status, "applying": self.applying, "loading": self.loading,
             "notice": self.notice, "update": if let State::Ready(s) = &self.update { Some(&s.version) } else { None },

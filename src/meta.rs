@@ -229,6 +229,40 @@ static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 /// Состав, прочитанный из подключённой базы. Он новее выгрузки, пока её не обновят.
 static LIVE: Mutex<Option<HashMap<String, Arc<Object>>>> = Mutex::new(None);
 
+/// Подключена база на сервере другой конфигурации, чем выгрузка: выгрузка к ней не относится.
+static FOREIGN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn foreign() -> bool {
+    FOREIGN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Имена всех объектов подключённой базы: вид, имя, синоним. Нужны, когда выгрузки нет.
+static NAMES: Mutex<Option<Arc<Vec<[String; 3]>>>> = Mutex::new(None);
+
+pub fn names() -> Option<Arc<Vec<[String; 3]>>> {
+    NAMES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Код для консоли: имена всех объектов.
+pub fn ask_names() -> String {
+    const LISTS: [(&str, &str); 19] = [("Справочники", "Справочник"), ("Документы", "Документ"), ("Перечисления", "Перечисление"), ("РегистрыСведений", "РегистрСведений"), ("РегистрыНакопления", "РегистрНакопления"), ("РегистрыБухгалтерии", "РегистрБухгалтерии"), ("РегистрыРасчета", "РегистрРасчета"), ("Отчеты", "Отчет"), ("Обработки", "Обработка"), ("ОбщиеМодули", "ОбщийМодуль"), ("Константы", "Константа"), ("ПланыВидовХарактеристик", "ПланВидовХарактеристик"), ("ПланыСчетов", "ПланСчетов"), ("ПланыВидовРасчета", "ПланВидовРасчета"), ("ПланыОбмена", "ПланОбмена"), ("БизнесПроцессы", "БизнесПроцесс"), ("Задачи", "Задача"), ("ЖурналыДокументов", "ЖурналДокументов"), ("ОбщиеФормы", "ОбщаяФорма")];
+    let body: String = LISTS.iter().map(|(l, k)| format!("Для Каждого О Из Метаданные.{l} Цикл\nСтроки.Добавить(\"{k}\" + Символы.Таб + О.Имя + Символы.Таб + СтрЗаменить(О.Синоним, Символы.ПС, \" \"));\nКонецЦикла;\n")).collect();
+    format!("Строки = Новый Массив;\n{body}Сообщить(СтрСоединить(Строки, Символы.ПС));")
+}
+
+pub fn learn_names(said: &str) {
+    let all: Vec<[String; 3]> = said.lines().filter_map(|l| { let mut p = l.split('\t').map(str::to_owned); Some([p.next()?, p.next()?, p.next().unwrap_or_default()]) }).collect();
+    *NAMES.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(all)).filter(|a| !a.is_empty());
+}
+
+/// Подключают или отключают базу: имена и чужой состав от прежней не годятся.
+pub fn another() {
+    *NAMES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if FOREIGN.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        forget();
+    }
+}
+
 pub fn live(kind: &str, name: &str) -> Option<Arc<Object>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&format!("{kind}.{name}").to_lowercase()).cloned()
 }
@@ -264,6 +298,7 @@ fn ask_one(kind: &str, name: &str) -> Option<String> {
             _ => row("О.Реквизиты", "А", ""),
         };
     }
+    code += "Для Каждого Ф Из О.Формы Цикл\nРезультат = Результат + \"Ф\" + Символы.Таб + Ф.Имя + Символы.ПС;\nКонецЦикла;\n";
     Some(code + "КонецЕсли;\n")
 }
 
@@ -281,7 +316,8 @@ pub struct Told {
 }
 
 /// Принять ответ базы на вопрос из `ask`.
-pub fn learn(root: Option<&Path>, said: &str) -> Result<Told, String> {
+/// `server`: база на сервере. Её выбрали намеренно, поэтому верим ей, а не выгрузке.
+pub fn learn(root: Option<&Path>, said: &str, server: bool) -> Result<Told, String> {
     const BAD: &str = "База ответила не то, что ожидалось";
     let mut lines = said.lines().map(|l| l.split('\t').collect::<Vec<_>>());
     let head = lines.next().filter(|l| l.len() == 4 && l[0] == "К").ok_or(BAD)?;
@@ -290,8 +326,15 @@ pub fn learn(root: Option<&Path>, said: &str) -> Result<Told, String> {
     let own = root.and_then(|r| project::read(&r.join("Configuration.xml")).ok()).and_then(|x| Some(x.split_once("<Name>")?.1.split_once("</Name>")?.0.to_owned()));
     if own.is_some_and(|n| n.to_lowercase() != head[1].to_lowercase()) {
         told.alien = Some(head[1].to_owned());
-        return Ok(told);
+        if !server {
+            return Ok(told);
+        }
+        if !foreign() {
+            forget();
+            FOREIGN.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
+    let root = root.filter(|_| !foreign());
     let mut found: Vec<Object> = vec![];
     for l in lines {
         let get = |i: usize| l.get(i).copied().unwrap_or("").to_owned();
@@ -307,6 +350,7 @@ pub fn learn(root: Option<&Path>, said: &str) -> Result<Told, String> {
         let attr = Attr { name: get(1), title: get(2), types: types.collect() };
         let Some(o) = found.last_mut() else { continue };
         match l[0] {
+            "Ф" => o.forms.push(get(1)),
             "И" => o.dims.push(attr),
             "Р" => o.res.push(attr),
             "А" => o.attrs.push(attr),
@@ -332,7 +376,8 @@ pub fn learn(root: Option<&Path>, said: &str) -> Result<Told, String> {
         }
         told.new.push(format!("{} {}", new.kind, new.name));
         // Формы, движения и предопределённые остаются из выгрузки.
-        let o = Object { dims: new.dims, res: new.res, attrs: new.attrs, sections: new.sections, kind: new.kind, name: new.name, title: new.title, ..was.as_deref().cloned().unwrap_or_default() };
+        let forms = if new.forms.is_empty() { was.as_ref().map(|w| w.forms.clone()).unwrap_or_default() } else { new.forms };
+        let o = Object { forms, dims: new.dims, res: new.res, attrs: new.attrs, sections: new.sections, kind: new.kind, name: new.name, title: new.title, ..was.as_deref().cloned().unwrap_or_default() };
         LIVE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(format!("{}.{}", o.kind, o.name).to_lowercase(), Arc::new(o));
     }
     Ok(told)
@@ -589,14 +634,25 @@ pub mod tests {
         let one = |k: &str, n: &str| ask(&[(k.to_owned(), n.to_owned())]);
         assert!(one("Справочник", "Склады").contains("Справочник.Склады") && !one("Справочник", "А\");Удалить(").contains("Удалить") && !one("Перечисление", "Статусы").contains("Статусы"));
         let said = "К\tТорговля\tда\tнет\nО\tНоменклатура\tТовары\tСправочник\nА\tАртикул\tАртикул (син)\tСтрока,\nА\tПоставщик\t\tСправочник.Контрагенты,\n";
-        assert_eq!(learn(Some(&root), said).unwrap(), Told { unapplied: true, ..Default::default() });
+        assert_eq!(learn(Some(&root), said, false).unwrap(), Told { unapplied: true, ..Default::default() });
         let more = format!("{said}А\tБренд\tБренд\tСтрока,Справочник.Склады,\nЧ\tШтрихкоды\tШтрихкоды\nТ\tКод\t\tЧисло,\n");
-        assert_eq!(learn(Some(&root), &more).unwrap().new, ["Справочник Номенклатура"]);
-        assert!(learn(Some(&root), &more).unwrap().new.is_empty());
+        assert_eq!(learn(Some(&root), &more, false).unwrap().new, ["Справочник Номенклатура"]);
+        assert!(learn(Some(&root), &more, false).unwrap().new.is_empty());
         let o = object(&root, "Справочник", "номенклатура").unwrap();
         assert_eq!((o.attrs[2].types.join("|"), o.sections[0].attrs[0].name.as_str()), ("Строка|СправочникСсылка.Склады".into(), "Код"));
-        assert_eq!(learn(Some(&root), "К\tДругая\tнет\tда\nО\tНоменклатура\t\tСправочник").unwrap(), Told { alien: Some("Другая".into()), old: true, ..Default::default() });
-        assert!(learn(Some(&root), "ошибка").is_err());
+        assert_eq!(learn(Some(&root), "К\tДругая\tнет\tда\nО\tНоменклатура\t\tСправочник", false).unwrap(), Told { alien: Some("Другая".into()), old: true, ..Default::default() });
+        assert!(learn(Some(&root), "ошибка", false).is_err());
+        // База на сервере другой конфигурации: верим ей, выгрузку не смешиваем.
+        let far = learn(Some(&root), "К\tДругая\tнет\tнет\nО\tНоменклатура\t\tСправочник\nА\tВес\t\tЧисло,\nФ\tФормаЭлемента", true).unwrap();
+        assert!(far.alien.is_some() && far.new == ["Справочник Номенклатура"] && foreign());
+        let o = live("Справочник", "Номенклатура").unwrap();
+        assert_eq!((o.attrs.len(), o.forms.join(",")), (1, "ФормаЭлемента".into()));
+        another();
+        assert!(!foreign() && live("Справочник", "Номенклатура").is_none());
+        learn_names("Справочник\tСклады\tСклады\nДокумент\tЗаказ\t");
+        assert_eq!(names().unwrap()[1][1], "Заказ");
+        another();
+        assert!(names().is_none());
         // Новая выгрузка главнее.
         forget();
         assert_eq!(object(&root, "Справочник", "Номенклатура").unwrap().attrs.len(), 2);

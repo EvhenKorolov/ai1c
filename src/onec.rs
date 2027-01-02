@@ -439,6 +439,7 @@ fn run(exe: &Path, args: &str, log: &Path) -> Result<(), String> {
     Err(if lines.is_empty() { format!("1С завершилась с ошибкой {code}") } else { lines.join("\n") })
 }
 
+#[allow(unused_imports)]
 pub use crate::platform::find as platform;
 
 static BUSY: Mutex<()> = Mutex::new(());
@@ -468,6 +469,19 @@ impl<'a> Workshop<'a> {
     }
 }
 
+/// Версия формата, в котором эта платформа выгружает файлы.
+fn format_in(shop: &Workshop) -> Result<String, String> {
+    let root = std::fs::read_to_string(shop.dir.join("empty/Configuration.xml")).map_err(|e| e.to_string())?;
+    let found = regex::Regex::new(r#"<MetaDataObject[^>]*\sversion="([^"]+)""#).unwrap().captures(&root).map(|c| c[1].to_owned());
+    found.ok_or_else(|| "Неизвестный формат выгрузки этой версии 1С".into())
+}
+
+#[allow(dead_code)]
+pub fn format(exe: &Path, work: &Path) -> Result<String, String> {
+    let _g = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+    format_in(&Workshop::open(exe, work)?)
+}
+
 /// Разложить внешний отчёт или обработку на описание, формы и модули. `to`: путь будущего .xml.
 pub fn dump(exe: &Path, work: &Path, file: &Path, to: &Path) -> Result<(), String> {
     let _g = BUSY.lock().unwrap_or_else(|e| e.into_inner());
@@ -487,8 +501,7 @@ pub fn assemble(exe: &Path, work: &Path, name: &str, refs: &[(&'static crate::sp
     let (empty, cfg, src) = (shop.dir.join("empty"), shop.dir.join("cfg"), shop.dir.join("src"));
     let designer = |a: &str| shop.designer(a);
     let root = std::fs::read_to_string(empty.join("Configuration.xml")).map_err(|e| e.to_string())?;
-    let find = |re: &str| regex::Regex::new(re).unwrap().captures(&root).map(|c| c[1].to_owned());
-    let version = find(r#"<MetaDataObject[^>]*\sversion="([^"]+)""#).ok_or("Неизвестный формат выгрузки этой версии 1С")?;
+    let version = format_in(&shop)?;
     if !refs.is_empty() {
         let _ = std::fs::remove_dir_all(&cfg);
         let mut list = String::new();

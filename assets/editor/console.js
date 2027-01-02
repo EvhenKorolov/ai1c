@@ -1,7 +1,7 @@
 // Консоль: подключение к базе, выполнение кода и запросов, таблица результата.
 'use strict';
 const Base = (() => {
-  let now = { state: 'none' }, timer = null, then = null, limit = Number(localStorage.getItem('limit')) || 1000, keep = false, asking = false, turn = 0, debug = false, help = null;
+  let now = { state: 'none' }, timer = null, then = null, limit = Number(localStorage.getItem('limit')) || 1000, keep = false, asking = false, turn = 0, debug = false, help = null, away = null;
   const heard = [];
   const tell = () => heard.forEach(f => f());
   async function poll() {
@@ -19,7 +19,8 @@ const Base = (() => {
     if (now.state !== 'none') timer = setTimeout(poll, now.state === 'wait' || help ? 700 : document.hidden ? 10000 : S.lite ? 5000 : 2500);
   }
   // url: чужой сервер отладки, если подключаются к нему. win: окно 1С, где база уже открыта. another: открыть именно новое окно.
-  async function open(name, after, dbg, url = '', win = 0, another = false) {
+  async function open(name, after, dbg, url = '', win = 0, another = false, far = null) {
+    away = far;
     keep = asking = false;
     help = null;
     debug = Boolean(dbg);
@@ -27,7 +28,7 @@ const Base = (() => {
     const my = ++turn;
     now = { state: 'wait', base: name, seconds: 0 };
     tell();
-    try { await call('con.open', { name, debug, server: url, window: win, another }); if (my === turn) poll(); } catch (e) { if (my !== turn) return; now = { state: 'none', error: e.message }; then = null; tell(); alarm(`Не удалось подключить базу «${short(name)}»: ${e.message}`); }
+    try { await call('con.open', { name, debug, server: url, window: win, another, far: far?.id || '', pid: far?.pid || 0 }); if (my === turn) poll(); } catch (e) { if (my !== turn) return; now = { state: 'none', error: e.message }; then = null; tell(); alarm(`Не удалось подключить базу «${short(name)}»: ${e.message}`); }
   }
   async function drop() {
     clearTimeout(timer);
@@ -45,19 +46,20 @@ const Base = (() => {
     poll();
   }
   const quit = () => { then = help = null; tell(); };
-  const guide = () => help?.url && el('div.warnbox.setup', {}, icon('bug', 17), el('span', {}, el('b', { text: 'Включите отладку в этом окне 1С, один раз' }), el('ol', {},
+  const guide = () => help?.url && el('div.warnbox.setup', {}, icon('bug', 17), el('span', {}, el('b', { text: `Включите отладку в этом окне 1С${where()}, один раз` }), el('ol', {},
     el('li', { text: 'В окне 1С справа вверху откройте меню, там «Настройки», «Параметры».' }),
     el('li', { text: '«Отладка в текущем сеансе»: «Разрешена (протокол HTTP)».' }),
     el('li', {}, '«Сервер отладки»: ', el('code', { text: help.url }), '. Нажмите «ОК», и код запустится сам.')), el('small', { text: 'Поля серые? Значит, окно уже связано с другим отладчиком: с конфигуратором или с помощником до его перезапуска. Тогда нужно новое окно.' })),
     el('div.row1', {}, el('button.small', { onclick: () => { send({ type: 'copy', text: help.url }); call('con.bring').catch(() => {}); } }, icon('copy', 14), 'Скопировать адрес и показать 1С'),
-      now.known && el('button.small', { title: 'База откроется ещё раз, уже готовая к отладке', onclick: () => open(now.base, then, true, '', 0, true) }, icon('window', 14), 'Открыть новое окно'), el('button.small', { onclick: quit }, 'Отмена')));
-  const waits = () => now.attached ? `Подключаюсь к открытому окну «${short(now.base)}», ${now.seconds || 0} с. ` + (now.asking ? '1С спрашивает, открыть ли обработку помощника: ответьте «Да»' : (now.seconds || 0) < 15 ? 'Если 1С спросит про обработку помощника, ответьте «Да»' : 'Посмотрите в окно 1С: там может быть открыт вопрос. Если его нет, нажмите «Отменить» и откройте базу новым окном') : `Открываю «${short(now.base)}», ${now.seconds || 0} с. ` + ((now.seconds || 0) < 40 ? 'Войдите в базу в окне 1С. Помощником можно пользоваться и дальше' : 'Если 1С показала ошибку, закройте её окно и нажмите «Отменить»');
+      now.known && el('button.small', { title: 'База откроется ещё раз, уже готовая к отладке', onclick: () => open(now.base, then, true, '', 0, true, away && { id: away.id, pid: 0 }) }, icon('window', 14), 'Открыть новое окно'), el('button.small', { onclick: quit }, 'Отмена')));
+  const waits = () => now.attached ? `Подключаюсь к открытому окну «${short(now.base)}»${where()}, ${now.seconds || 0} с. ` + (now.asking ? '1С спрашивает, открыть ли обработку помощника: ответьте «Да»' : (now.seconds || 0) < 15 ? 'Если 1С спросит про обработку помощника, ответьте «Да»' : 'Посмотрите в окно 1С: там может быть открыт вопрос. Если его нет, нажмите «Отменить» и откройте базу новым окном') : `Открываю «${short(now.base)}»${where()}, ${now.seconds || 0} с. ` + ((now.seconds || 0) < 40 ? `Войдите в базу в окне 1С${now.server ? ' на сервере' : ''}. Помощником можно пользоваться и дальше` : 'Если 1С показала ошибку, закройте её окно и нажмите «Отменить»');
   const waiting = () => guide() || now.state === 'wait' && el('div.running.basewait', {}, el('i.pulse', {}), el('span', { text: waits() }), el('button.small', { onclick: drop }, icon('stop', 14), 'Отменить'));
-  const choose = (btn, after, dbg, url) => pickBase(btn, dbg ? 'Открыть базу для отладки. Входите в неё сами, пароль помощник не видит' : 'Подключить базу. Входите в неё сами, пароль помощник не видит', name => open(name, after, dbg, url), [], url ? null : (win, name) => open(name, after, dbg, '', win));
+  const choose = (btn, after, dbg, url) => pickBase(btn, dbg ? 'Открыть базу для отладки. Входите в неё сами, пароль помощник не видит' : 'Подключить базу. Входите в неё сами, пароль помощник не видит', name => open(name, after, dbg, url), [], url ? null : (win, name) => open(name, after, dbg, '', win), url ? null : (id, name, win = 0, pid = 0) => open(name, after, dbg, '', win, false, { id, pid }));
   const short = n => String(n || '').split('\\').filter(Boolean).at(-1) || '';
+  const where = () => now.server ? ` на ${now.server}` : '';
   function chip() {
     const on = now.state === 'on', wait = now.state === 'wait';
-    const b = el('button.chip.base', { title: on ? `${now.working ? '1С ещё выполняет прошлый код. Прервать его можно в окне 1С\n' : ''}${now.about.config} ${now.about.release}\nПользователь: ${now.about.user || 'без имени'}\nПлатформа ${now.about.platform}\n${now.about.base}` : wait ? 'Нажмите, чтобы отменить. В первый раз это занимает до минуты. Войдите в базу, когда откроется окно 1С. Если 1С спросит про внешнюю обработку помощника, разрешите её' : 'Код и запросы выполняются в открытой базе 1С' }, icon('plug', 14), el('span', { text: on ? short(now.base) + (now.working ? ': занята' : '') : wait ? `${now.attached ? 'Подключаюсь к' : 'Открываю'} ${short(now.base)}` : 'Подключить базу' }));
+    const b = el('button.chip.base', { title: on ? `${now.working ? '1С ещё выполняет прошлый код. Прервать его можно в окне 1С\n' : ''}${now.about.config} ${now.about.release}\nПользователь: ${now.about.user || 'без имени'}\nПлатформа ${now.about.platform}\n${now.about.base}${now.server ? `\nСервер: ${now.server}` : ''}` : wait ? 'Нажмите, чтобы отменить. В первый раз это занимает до минуты. Войдите в базу, когда откроется окно 1С. Если 1С спросит про внешнюю обработку помощника, разрешите её' : 'Код и запросы выполняются в открытой базе 1С' }, icon('plug', 14), el('span', { text: on ? short(now.base) + where() + (now.cut ? ': нет связи' : now.working ? ': занята' : '') : wait ? `${now.attached ? 'Подключаюсь к' : 'Открываю'} ${short(now.base)}` : 'Подключить базу' }));
     b.dataset.state = on && now.working ? 'busy' : now.state;
     if (wait) b.append(icon('close', 13));
     b.onclick = () => wait ? drop() : now.state === 'none' ? choose(b) : openMenu(b, [`${now.about.config}, ${now.about.user || 'без имени'}`, ['arrows', 'Другая база', 'Эта отключится', () => setTimeout(() => choose(b), 150)], ['close', 'Отключить', 'Сама 1С останется открытой', drop]]);
@@ -82,9 +84,9 @@ const Base = (() => {
     el('button.tool', { title: 'Открыть файл', 'aria-label': 'Открыть файл', onclick: () => call('load').then(t => { if (t !== null) put(t); }).catch(e => say(e.message, true)) }, icon('folder', 17)),
     el('button.tool', { title: 'Сохранить в файл', 'aria-label': 'Сохранить в файл', onclick: () => call('save', { text: get(), name: kind === 'code' ? 'Код.bsl' : 'Запрос.sdbl' }).then(n => { if (n) say('Сохранено: ' + n); }).catch(e => say(e.message, true)) }, icon('save', 17))];
   return {
-    server, chip, guard, question, waiting, lim, past, files, remember, choose, on: () => now.state === 'on', opening: () => now.state === 'wait' && waits(), drop, working: () => now.state === 'on' && now.working, name: () => short(now.base), error: () => now.error, keep: () => keep, limit: () => limit,
+    server, server1: () => now.state === 'on' && now.server, chip, guard, question, waiting, lim, past, files, remember, choose, on: () => now.state === 'on', opening: () => now.state === 'wait' && waits(), drop, working: () => now.state === 'on' && now.working, name: () => short(now.base), error: () => now.error, keep: () => keep, limit: () => limit,
     heard: f => heard.push(f),
-    again: () => now.base && open(now.base, null, debug, '', 0, true), debug: () => now.state === 'on' && now.debug === true,
+    again: () => now.base && open(now.base, null, debug, '', 0, true, away && { id: away.id, pid: 0 }), debug: () => now.state === 'on' && now.debug === true,
     // Выполнить, когда база подключена. Если нет, сначала предложить её выбрать.
     // dbg: база должна быть открыта для отладки.
     need(btn, f, dbg) {

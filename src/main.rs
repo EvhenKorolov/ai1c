@@ -3,13 +3,20 @@
 mod ai;
 mod app;
 mod around;
+mod away;
 mod audit;
+mod bases;
 mod bsl;
 mod calls;
 mod config;
 mod console;
+mod dbgs;
 mod debug;
 mod deliver;
+// Сам модуль работает в агенте, здесь только его проверки.
+#[cfg(test)]
+#[allow(dead_code)]
+mod desk;
 mod edit;
 mod editor;
 mod engine;
@@ -21,6 +28,7 @@ mod held;
 mod help;
 mod hints;
 mod hw;
+mod join;
 mod journal;
 mod lint;
 mod local;

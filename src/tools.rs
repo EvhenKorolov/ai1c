@@ -130,7 +130,10 @@ pub fn call(what: &str, a: &Arg, root: Option<&Path>, help: &Help) -> Result<Val
         }
         "query.signature" => Scope::new("", help, root, "").table_signature(&a.text[..at()]),
         "help" => found(help, &a.text),
-        "objects" => objects(need()?, &a.text, &a.kind, &a.name),
+        "objects" => match (root, meta::names()) {
+            (None, Some(n)) => named(&n, &a.text, &a.kind),
+            _ => objects(root.ok_or("Подключите базу или укажите в настройках папку с выгрузкой конфигурации в файлы")?, &a.text, &a.kind, &a.name),
+        },
         "subsystems" => json!(subsystems(need()?).keys().collect::<Vec<_>>()),
         "object" => object(need()?, &a.kind, &a.name),
         "usage" => usage(need()?, &a.kind, &a.name),
@@ -300,6 +303,21 @@ fn subsystems(root: &Path) -> Arc<Tree> {
     let t = Arc::new(out);
     *slot = Some((root.to_owned(), t.clone()));
     t
+}
+
+/// То же, что `objects`, по именам из подключённой базы.
+fn named(all: &[[String; 3]], q: &str, kind: &str) -> Value {
+    let q = q.trim().to_lowercase();
+    let words: Vec<&str> = q.split(|c: char| c.is_whitespace() || c == '.').filter(|w| !w.is_empty()).collect();
+    let mut list: Vec<(usize, &[String; 3])> = all.iter().filter(|o| kind.is_empty() || o[0] == kind).filter_map(|o| {
+        let (n, t) = (o[1].to_lowercase(), o[2].to_lowercase());
+        let line = format!("{} {n} {t}", o[0].to_lowercase());
+        words.iter().all(|w| line.contains(w)).then(|| (if n == q { 0 } else if n.starts_with(&q) || t.starts_with(&q) { 1 } else { 2 }, o))
+    }).collect();
+    list.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1[1].cmp(&b.1[1])));
+    let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+    all.iter().for_each(|o| *kinds.entry(&o[0]).or_default() += 1);
+    json!({"config": "", "total": list.len(), "kinds": kinds, "list": list.iter().take(300).map(|x| x.1).collect::<Vec<_>>()})
 }
 
 fn objects(root: &Path, q: &str, kind: &str, subsystem: &str) -> Value {

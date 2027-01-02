@@ -1,19 +1,34 @@
 //! Агент для сервера. Работает в сеансе RDP рядом с Конфигуратором и выполняет просьбы помощника
-//! с компьютера человека: показать окна Конфигуратора, прочитать модуль, вставить код.
-//! Больше он ничего не умеет. Прав администратора не просит, портов не открывает, файлов не пишет.
+//! с компьютера человека: показать окна Конфигуратора, прочитать модуль, вставить код, выполнить
+//! код в базе, которую человек подключил, и прочитать обработку, которую он выбрал (desk.rs).
+//! Прав администратора не просит, портов не открывает, свои файлы держит в %LOCALAPPDATA%\ai1c\server.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 // Общие с помощником файлы нужны здесь не целиком.
 #![allow(dead_code)]
+#[path = "../bases.rs"]
+mod bases;
+#[path = "../dbgs.rs"]
+mod dbgs;
+#[path = "../desk.rs"]
+mod desk;
 #[path = "../editor.rs"]
 mod editor;
+#[path = "../onec.rs"]
+mod onec;
+#[path = "../platform.rs"]
+mod platform;
 #[path = "../screens.rs"]
 mod screens;
+#[path = "../skd.rs"]
+mod skd;
+#[path = "../spec.rs"]
+mod spec;
 #[path = "../win.rs"]
 mod win;
 
 use ai1c_rdp::{CHANNEL, Cable, Frames, SPEECH};
 use serde_json::{Value, json};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use win::Win;
 use windows::Win32::Foundation::*;
@@ -67,6 +82,15 @@ fn hosts() -> Value {
     win::find_configurators().into_iter().map(|w| json!({"id": w.0, "title": w.title(), "version": win::platform_version(w)})).collect()
 }
 
+const OLD: &str = "Агент на сервере старее помощника и этого не умеет. Обновите его";
+
+fn tell(c: &Cable, n: &Value, r: Res<Value>) -> Res<()> {
+    c.say(&match r {
+        Ok(v) => json!({"n": n, "ok": v}),
+        Err(e) => json!({"n": n, "err": e}),
+    })
+}
+
 fn answer(q: &Value) -> Res<Value> {
     let text = |k: &str| q[k].as_str().map(str::to_owned).ok_or_else(|| format!("В просьбе нет {k}"));
     if q["op"] == "hosts" {
@@ -89,7 +113,7 @@ fn answer(q: &Value) -> Res<Value> {
             let (old, new) = (text("old")?, text("new")?);
             editor::rewrite(host, |now| if now == old { Ok(new.clone()) } else { Err("Модуль на сервере изменился, пока готовилась вставка. Повторите".into()) }).map(|()| Value::Null)
         }
-        _ => Err("Агент на сервере старее помощника и этого не умеет. Обновите его".into()),
+        _ => Err(OLD.into()),
     }
 }
 
@@ -100,19 +124,32 @@ fn run() -> &'static str {
     RUN.get_or_init(|| format!("{:016x}{:016x}", RandomState::new().hash_one(1), RandomState::new().hash_one(2)))
 }
 
-fn talk(c: &Cable) -> Res<()> {
+/// Вывести агент вперёд: окно выбора файла должно открыться на виду.
+fn front() {
+    if let Ok(h) = unsafe { FindWindowW(w!("ai1c-agent"), None) } {
+        let _ = unsafe { ShowWindow(h, SW_RESTORE) };
+        let _ = editor::activate(Win(h.0 as isize));
+    }
+}
+
+fn talk(c: &Arc<Cable>) -> Res<()> {
     let name = |k: &str| std::env::var(k).unwrap_or_default();
-    c.say(&json!({"hello": SPEECH, "run": run(), "version": env!("CARGO_PKG_VERSION"), "computer": name("COMPUTERNAME"), "user": name("USERNAME"), "hosts": hosts()}))?;
+    c.say(&json!({"hello": SPEECH, "run": run(), "version": env!("CARGO_PKG_VERSION"), "computer": name("COMPUTERNAME"), "user": name("USERNAME"), "hosts": hosts(), "can": ["bases", "files", "debug"]}))?;
     let mut frames = Frames::default();
     loop {
         let q = frames.next(c)?;
         // Канал открывается и без помощника. Связь есть, когда он о чём-то спросил.
         say(LINKED);
-        let a = match answer(&q) {
-            Ok(v) => json!({"n": q["n"], "ok": v}),
-            Err(e) => json!({"n": q["n"], "err": e}),
-        };
-        c.say(&a)?;
+        // База и файлы ждать клавиш Конфигуратора не должны, и наоборот.
+        let c = c.clone();
+        if q["op"].as_str().is_some_and(|o| o == "bases" || o.starts_with("con.") || o.starts_with("dbg.") || o.starts_with("file.")) {
+            std::thread::spawn(move || {
+                let r = desk::answer(&q, front).unwrap_or_else(|| Err(OLD.into()));
+                let _ = tell(&c, &q["n"], r);
+            });
+        } else {
+            tell(&c, &q["n"], answer(&q))?;
+        }
     }
 }
 
@@ -124,7 +161,7 @@ fn serve() {
         } else {
             match channel() {
                 Ok(c) => {
-                    let _ = talk(&c);
+                    let _ = talk(&Arc::new(c));
                     say(WAIT);
                 }
                 // Причина нужна, если связь так и не появится.
@@ -151,6 +188,8 @@ unsafe extern "system" fn event(h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESUL
         }
         WM_CTLCOLORSTATIC => LRESULT(unsafe { GetSysColorBrush(COLOR_WINDOW) }.0 as isize),
         WM_DESTROY => {
+            // Код, который стоит на точке останова, должен пойти дальше.
+            desk::quit();
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
@@ -176,6 +215,7 @@ fn main() -> windows::core::Result<()> {
         if let Some(p) = std::env::var("AI1C_ONLY_PID").ok().and_then(|p| p.parse().ok()) {
             let _ = win::ONLY_PID.set(p);
         }
+        std::thread::spawn(desk::tidy);
         std::thread::spawn(serve);
         let me: HINSTANCE = GetModuleHandleW(None)?.into();
         // Значок программы winresource кладёт под номером 1.

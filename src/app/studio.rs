@@ -1,4 +1,5 @@
 //! Рабочее место программиста в панели: новый код с дополнением, ускорение, запросы, инструменты.
+use std::time::Duration;
 use super::*;
 use crate::query::{self, Dialect};
 use crate::{help, optimize, perf, project, tools, translate};
@@ -212,6 +213,21 @@ impl Shared {
                 });
             }
             "bases" => drop(self.rt.spawn_blocking(move || reply(Ok(crate::start::list())))),
+            // Базы на серверах, с которыми есть связь по RDP.
+            "far.bases" => drop(self.rt.spawn_blocking(move || {
+                let asked: Vec<_> = crate::far::servers().into_iter().map(|s| std::thread::spawn(move || {
+                    let r = s.desk(json!({"op": "bases"}), Duration::from_secs(8));
+                    let (v, bad) = match r {
+                        Ok(v) => (v, String::new()),
+                        Err(e) => (Value::Null, e),
+                    };
+                    json!({"id": s.run(), "name": s.computer, "list": v["list"], "windows": v["windows"], "bad": bad})
+                })).collect();
+                reply(Ok(asked.into_iter().filter_map(|t| t.join().ok()).collect()));
+            })),
+            "rdp.ways" => reply(Ok(crate::join::ways())),
+            "rdp.join" => reply(crate::join::open(&text("how"), &text("host")).map(|()| Value::Null)),
+            "far.servers" => reply(Ok(crate::far::servers().iter().map(|s| json!([s.run(), s.computer])).collect())),
             "con.windows" => drop(self.rt.spawn_blocking(move || reply(Ok(crate::start::windows())))),
             "con.bring" => {
                 self.console.bring();
@@ -224,7 +240,7 @@ impl Shared {
                         let (exe, connect) = me.console.opened().ok_or("База не подключена")?;
                         let d = match me.console.debug() {
                             Some(d) => d,
-                            None => me.console.server(&exe, &crate::start::key_of(&connect), &crate::start::alias_of(&connect)).await?,
+                            None => me.console.server(me.console.far(), &exe, &crate::start::key_of(&connect), &crate::start::alias_of(&connect)).await?,
                         };
                         me.console.debug_with(d.clone());
                         Ok(json!(d.url))
@@ -235,8 +251,18 @@ impl Shared {
             "con.open" => {
                 let (base, debug, server) = (text("name"), arg["debug"] == true, text("server"));
                 let (window, another) = (win::Win(arg["window"].as_i64().unwrap_or(0) as isize).some(), arg["another"] == true);
+                crate::meta::another();
+                let far = text("far");
+                let on = arg["window"].as_i64().filter(|w| *w != 0).map(|w| (w, arg["pid"].as_u64().unwrap_or(0)));
                 self.rt.spawn(async move {
                     let run = async {
+                        if !far.is_empty() {
+                            if let Some(d) = me.console.debug() {
+                                d.rest().await;
+                            }
+                            let server = crate::far::Server::find(&far)?;
+                            return tokio::task::spawn_blocking(move || me.console.open_far(server, &base, on, debug)).await.map_err(|e| e.to_string())?.map(|_| Value::Null);
+                        }
                         let host = me.dock.host().and_then(win::exe);
                         let exe = crate::start::platform(&base, host).ok_or(crate::platform::NONE)?;
                         if let Some(d) = me.console.debug() {
@@ -251,7 +277,7 @@ impl Shared {
                         let alias = crate::start::alias(&base);
                         let session = match server.as_str() {
                             // Отладка понадобится позже, а окно открываем один раз. Без неё база тоже откроется.
-                            "" => match me.console.server(&exe, &crate::start::key(&base), &alias).await {
+                            "" => match me.console.server(None, &exe, &crate::start::key(&base), &alias).await {
                                 Err(e) if debug => return Err(e),
                                 d => d.ok(),
                             },
@@ -270,11 +296,14 @@ impl Shared {
                     let _in = self.rt.enter();
                     d.mine(n as u32);
                 }
+                if !v["lost"].is_null() {
+                    crate::meta::another();
+                }
                 // База открылась поверх панели и кода. Она нужна открытой, но не на виду.
                 if v["fresh"] == true && v["asked"] == true {
                     win::bring(self.dock.panel());
                 }
-                if v["fresh"] == true && v["attached"] != true {
+                if v["fresh"] == true && v["attached"] != true && v["server"].is_null() {
                     let front = win::foreground();
                     let ours = win::exe(front).and_then(|p| Some(p.file_stem()?.to_string_lossy().to_lowercase())).is_some_and(|n| n.starts_with("1cv8"));
                     if ours && Some(front) != self.dock.host() {
@@ -285,6 +314,7 @@ impl Shared {
                 reply(Ok(v));
             }
             "con.close" => {
+                crate::meta::another();
                 self.rt.spawn(async move {
                     if let Some(d) = me.console.debug() {
                         d.rest().await;
@@ -363,9 +393,27 @@ impl Shared {
                 let p = rfd::FileDialog::new().set_title("Внешняя обработка или отчёт").add_filter("Внешние обработки и отчёты", &["epf", "erf"]).pick_file();
                 reply(p.map_or(Ok(Value::Null), |p| me.read_outer(&p).map(Value::from)));
             })),
+            // То же на сервере: файл человек выбирает там, в окне Windows.
+            "outer.far" => drop(self.rt.spawn_blocking(move || {
+                let run = || {
+                    let s = crate::far::Server::find(arg["far"].as_str().unwrap_or(""))?;
+                    let p = s.desk(json!({"op": "file.pick"}), Duration::from_secs(600))?;
+                    p.as_str().map_or(Ok(Value::Null), |p| read_far(&s, p).map(Value::from))
+                };
+                reply(run());
+            })),
+            "far.folder" => drop(self.rt.spawn_blocking(move || reply(crate::far::Server::find(arg["far"].as_str().unwrap_or("")).and_then(|s| s.desk(json!({"op": "file.pick", "folder": true}), Duration::from_secs(600)))))),
             // Файл сохранили в конфигураторе: перечитываем состав.
             "outer.fresh" => drop(self.rt.spawn_blocking(move || {
                 let at = crate::around::folder();
+                if let Some((pc, path, size, when)) = crate::around::far(&at, arg["file"].as_str().unwrap_or("")) {
+                    // Без связи с сервером остаётся прежний состав.
+                    let fresh = crate::far::Server::named(&pc).and_then(|s| Some((s.desk(json!({"op": "file.look", "path": path}), Duration::from_secs(10)).ok()?, s)));
+                    return reply(match fresh {
+                        Some((v, s)) if v["calm"] == true && (v["size"] != size || v["when"] != when) => read_far(&s, &path).map(|_| json!(true)),
+                        _ => Ok(json!(false)),
+                    });
+                }
                 reply(match crate::around::stale(&at, arg["file"].as_str().unwrap_or("")) {
                     Some(p) => me.read_outer(&p).map(|_| json!(true)),
                     None => Ok(json!(false)),
@@ -395,9 +443,18 @@ impl Shared {
                     let run = async {
                         let list = tools::mentioned(arg["title"].as_str().unwrap_or(""), arg["text"].as_str().unwrap_or(""));
                         let run = crate::console::Run { own: None, text: crate::meta::ask(&list), at: 0, args: vec![], rollback: true, limit: 1, timed: false, client: Some(false), debug: None, keep: false, watch: false };
+                        let server = me.console.server_name().is_some();
+                        // Без выгрузки список объектов знает только база.
+                        let ask_names = || crate::console::Run { own: None, text: crate::meta::ask_names(), at: 0, args: vec![], rollback: true, limit: 1, timed: false, client: Some(false), debug: None, keep: false, watch: false };
                         let v = me.console.code(None, run).await?;
                         let said = v["messages"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
-                        tokio::task::spawn_blocking(move || crate::meta::learn(root.as_deref(), &said)).await.map_err(|e| e.to_string())?
+                        let told = tokio::task::spawn_blocking(move || { let t = crate::meta::learn(root.as_deref(), &said, server); (t, root.is_none() || crate::meta::foreign()) }).await.map_err(|e| e.to_string())?;
+                        let (told, alone) = told;
+                        if alone && crate::meta::names().is_none() {
+                            let v = me.console.code(None, ask_names()).await?;
+                            crate::meta::learn_names(&v["messages"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"));
+                        }
+                        told
                     };
                     reply(run.await.map(|t| json!(t)));
                 });
@@ -584,6 +641,12 @@ impl Shared {
         let link = self.engine.link(Role::Fim, &cfg.local_completion, cfg.gpu, |_| ()).await?;
         local::complete(link, project_dir(&cfg).as_deref(), ctx, |_| ()).await
     }
+}
+
+/// Прочитать обработку, которую выбрали на сервере.
+fn read_far(s: &crate::far::Server, path: &str) -> Result<String, String> {
+    let v = s.desk(json!({"op": "file.read", "path": path}), Duration::from_secs(300))?;
+    crate::around::add_far(&crate::around::folder(), &s.computer, path, &v)
 }
 
 /// Реквизиты объекта, в модуле которого стоит запускаемый код.

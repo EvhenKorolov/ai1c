@@ -67,7 +67,7 @@ fn wait_modifiers_released() -> Res<()> {
     Ok(())
 }
 
-fn activate(host: Win) -> Res<()> {
+pub fn activate(host: Win) -> Res<()> {
     if !host.alive() {
         return Err("Конфигуратор не найден".into());
     }

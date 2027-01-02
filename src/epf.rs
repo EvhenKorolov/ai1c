@@ -281,6 +281,9 @@ struct Plan {
 /// Модуль, к которому относится код: по названию контекста, а если оно общее, по самому коду.
 fn plan(s: &crate::types::Scope) -> Result<Plan, String> {
     let outer = s.outer.clone().ok_or("Выберите внешнюю обработку или отчёт кнопкой «Контекст»: без этого неизвестно, в какой файл писать")?;
+    if let Some(s) = outer.server() {
+        return Err(format!("Файл лежит на сервере {s}, записать в него отсюда пока нельзя. Вставьте код в Конфигуратор на сервере и сохраните обработку там"));
+    }
     let file = outer.file().ok_or("Файл этой обработки неизвестен. Выберите его заново кнопкой «Контекст»")?;
     let bytes = std::fs::read(&file).map_err(|e| format!("Файл {} не прочитан: {e}", file.display()))?;
     let uuid = |p: PathBuf| Some(std::fs::read_to_string(p).ok()?.split_once("<Form uuid=\"")?.1.split_once('"')?.0.to_owned());
@@ -399,6 +402,9 @@ pub fn save(s: &crate::types::Scope, whole: bool, check: impl Fn(&Path) -> Resul
 
 /// Вернуть последнюю копию. Нынешний файл тоже остаётся копией, поэтому возврат можно отменить.
 pub fn undo(at: &Path, id: &str, check: impl Fn(&Path) -> Result<(), String>) -> Result<Value, String> {
+    if around::far(at, id).is_some() {
+        return Err("Файл лежит на сервере, отсюда он не менялся".into());
+    }
     let file = around::file(at, id).ok_or("Файл этой обработки неизвестен")?;
     let now = std::fs::read(&file).map_err(|e| format!("Файл не прочитан: {e}"))?;
     let last = copies(&file).into_iter().find(|p| std::fs::read(p).is_ok_and(|b| b != now)).ok_or("Прежних копий этого файла нет")?;

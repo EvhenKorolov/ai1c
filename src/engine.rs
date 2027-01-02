@@ -4,17 +4,15 @@
 //! Процессы привязаны к Job Object: Windows завершит их вместе с помощником,
 //! даже если он упадёт.
 use crate::config::{Backend, Config};
+pub use crate::dbgs::Job;
 use crate::server;
 use serde_json::Value;
 use std::hash::{BuildHasher, Hasher};
-use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -107,35 +105,10 @@ pub struct Link {
     pub ctx: usize,
 }
 
-/// Задание Windows: при закрытии завершает все свои процессы.
-pub struct Job(HANDLE);
-unsafe impl Send for Job {}
-unsafe impl Sync for Job {}
-
 pub struct Engine {
     chat: Mutex<Option<Server>>,
     fim: Mutex<Option<Server>>,
     job: Option<Job>,
-}
-
-impl Job {
-    pub fn new() -> Option<Self> {
-        unsafe {
-            let j = CreateJobObjectW(None, None).ok()?;
-            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(j, JobObjectExtendedLimitInformation, &info as *const _ as *const _, size_of_val(&info) as u32).ok()?;
-            Some(Job(j))
-        }
-    }
-    pub fn add(&self, child: &Child) {
-        let _ = unsafe { AssignProcessToJobObject(self.0, HANDLE(child.as_raw_handle())) };
-    }
-}
-impl Drop for Job {
-    fn drop(&mut self) {
-        let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
-    }
 }
 
 fn key() -> String {

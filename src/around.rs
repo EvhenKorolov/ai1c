@@ -49,7 +49,20 @@ struct Source {
     size: u64,
     /// Время изменения файла, секунды.
     when: u64,
+    /// Файл лежит на этом сервере, здесь его копия.
+    #[serde(default)]
+    server: String,
 }
+
+impl Source {
+    /// Как назвать файл человеку.
+    fn label(&self) -> String {
+        if self.server.is_empty() { self.file.display().to_string() } else { format!("{}: {}", self.server, self.file.display()) }
+    }
+}
+
+/// Копия файла с сервера в папке обработки.
+const COPY: &str = "copy.bin";
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -62,7 +75,7 @@ pub fn folder() -> PathBuf {
 fn seen(file: &Path) -> Option<Source> {
     let m = file.metadata().ok()?;
     let when = m.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
-    Some(Source { file: file.to_owned(), size: m.len(), when })
+    Some(Source { file: file.to_owned(), size: m.len(), when, server: String::new() })
 }
 
 fn source(dir: &Path) -> Option<Source> {
@@ -82,19 +95,53 @@ pub fn add(at: &Path, exe: &Path, work: &Path, file: &Path) -> Result<String, St
     }
     let was = seen(file).ok_or_else(|| format!("Файл не найден: {}", file.display()))?;
     let bytes = std::fs::read(file).map_err(|e| format!("Файл не прочитан: {e}"))?;
-    let hash = file.to_string_lossy().to_lowercase().bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    keep(at, was, &bytes, |tmp| {
+        // Файл может быть открыт в конфигураторе, поэтому 1С читает копию.
+        let copy = tmp.join(format!("copy.{ext}"));
+        std::fs::write(&copy, &bytes).map_err(|e| e.to_string())?;
+        crate::onec::dump(exe, work, &copy, &tmp.join("obj.xml"))?;
+        std::fs::remove_file(&copy).map_err(|e| e.to_string())
+    })
+}
+
+/// То же для файла с сервера: описание уже разложила платформа там.
+pub fn add_far(at: &Path, server: &str, path: &str, v: &Value) -> Result<String, String> {
+    use base64::Engine;
+    let bad = "Сервер прислал файл не целиком. Повторите";
+    let bytes = base64::engine::general_purpose::STANDARD.decode(v["data"].as_str().ok_or(bad)?).map_err(|_| bad)?;
+    let files = v["files"].as_object().ok_or(bad)?;
+    let was = Source { file: path.into(), size: v["size"].as_u64().ok_or(bad)?, when: v["when"].as_u64().ok_or(bad)?, server: server.to_owned() };
+    keep(at, was, &bytes, |tmp| {
+        std::fs::write(tmp.join(COPY), &bytes).map_err(|e| e.to_string())?;
+        for (rel, text) in files {
+            // Имена с чужого компьютера: из своей папки не выходим.
+            if rel.is_empty() || rel.split('/').any(|p| p.is_empty() || p.starts_with('.') || p.contains(['\\', ':'])) || !(rel.ends_with(".xml") || rel.ends_with(".bsl")) {
+                continue;
+            }
+            let to = tmp.join(rel);
+            std::fs::create_dir_all(to.parent().unwrap()).and_then(|()| std::fs::write(&to, text.as_str().unwrap_or(""))).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+}
+
+/// Файл на сервере, из которого прочитана обработка: сервер, путь, размер и время.
+pub fn far(at: &Path, id: &str) -> Option<(String, String, u64, u64)> {
+    let s = source(&place(at, id)?).filter(|s| !s.server.is_empty())?;
+    Some((s.server, s.file.to_string_lossy().into_owned(), s.size, s.when))
+}
+
+fn keep(at: &Path, was: Source, bytes: &[u8], fill: impl FnOnce(&Path) -> Result<(), String>) -> Result<String, String> {
+    let file = &was.file;
+    let hash = was.label().to_lowercase().bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
     let id = format!("{}-{:08x}", file.file_stem().unwrap_or_default().to_string_lossy().trim_start_matches('.'), hash as u32);
     let (to, tmp) = (at.join(&id), at.join(format!(".{id}-{}", std::process::id())));
     let _ = std::fs::remove_dir_all(&tmp);
     let run = || -> Result<(), String> {
         let say = |e: std::io::Error| e.to_string();
         std::fs::create_dir_all(tmp.join("raw")).map_err(say)?;
-        // Файл может быть открыт в конфигураторе, поэтому 1С читает копию.
-        let copy = tmp.join(format!("copy.{ext}"));
-        std::fs::write(&copy, &bytes).map_err(say)?;
-        crate::onec::dump(exe, work, &copy, &tmp.join("obj.xml"))?;
-        std::fs::remove_file(&copy).map_err(say)?;
-        for (name, text) in texts(&bytes) {
+        fill(&tmp)?;
+        for (name, text) in texts(bytes) {
             if text.contains("\"Pattern\"") {
                 std::fs::write(tmp.join("raw").join(name.replace(['/', '\\', ':'], "_")), text).map_err(say)?;
             }
@@ -126,25 +173,36 @@ pub fn about(at: &Path, title: &str, id: &str, root: Option<&Path>) -> Value {
     let Some(o) = s.subject() else { return json!({"found": false}) };
     let all = || o.dims.iter().chain(&o.res).chain(&o.attrs).chain(o.sections.iter().flat_map(|s| &s.attrs));
     json!({"found": true, "kind": o.kind, "name": o.name, "forms": o.forms, "attrs": o.dims.len() + o.res.len() + o.attrs.len(), "sections": o.sections.iter().map(|s| &s.name).collect::<Vec<_>>(),
-        "unknown": all().filter(|a| a.types.is_empty()).count(), "live": meta::live(&o.kind, &o.name).is_some(), "file": place(at, id).and_then(|d| source(&d)).map(|s| s.file)})
+        "unknown": all().filter(|a| a.types.is_empty()).count(), "live": meta::live(&o.kind, &o.name).is_some(), "file": place(at, id).and_then(|d| source(&d)).map(|s| s.label())})
 }
 
 impl Outer {
     /// Сам файл .epf или .erf, из которого прочитано описание.
     pub fn file(&self) -> Option<PathBuf> {
         // Описание лежит в папке обработки рядом с source.json или на уровень глубже.
-        self.dir.ancestors().take(3).find_map(source).map(|s| s.file)
+        self.dir.ancestors().take(3).find_map(at_hand)
     }
+
+    /// Сервер, на котором лежит файл.
+    pub fn server(&self) -> Option<String> {
+        self.dir.ancestors().take(3).find_map(source).map(|s| s.server).filter(|s| !s.is_empty())
+    }
+}
+
+/// Где взять сам файл: для серверного это копия.
+fn at_hand(dir: &Path) -> Option<PathBuf> {
+    let s = source(dir)?;
+    Some(if s.server.is_empty() { s.file } else { dir.join(COPY) })
 }
 
 /// Файл, из которого обработку прочитали.
 pub fn file(at: &Path, id: &str) -> Option<PathBuf> {
-    source(&place(at, id)?).map(|s| s.file)
+    at_hand(&place(at, id)?)
 }
 
 /// Файл изменился после чтения: вернуть его путь.
 pub fn stale(at: &Path, id: &str) -> Option<PathBuf> {
-    let s = source(&place(at, id)?)?;
+    let s = source(&place(at, id)?).filter(|s| s.server.is_empty())?;
     let now = seen(&s.file)?;
     // Только что изменённый файл 1С может ещё дописывать.
     let calm = s.file.metadata().and_then(|m| m.modified()).ok()?.elapsed().map_or(true, |e| e.as_millis() > 1000);
@@ -167,7 +225,7 @@ pub fn list(at: &Path) -> Vec<Value> {
             let id = e.file_name().to_string_lossy().into_owned();
             let s = source(&place(at, &id)?)?;
             let o = get(at, &id, None)?;
-            Some((e.path().join("source.json").metadata().ok()?.modified().ok()?, json!({"id": id, "name": o.object.name, "kind": o.object.kind, "file": s.file})))
+            Some((e.path().join("source.json").metadata().ok()?.modified().ok()?, json!({"id": id, "name": o.object.name, "kind": o.object.kind, "file": s.label()})))
         })
         .collect();
     all.sort_by_key(|x| std::cmp::Reverse(x.0));
@@ -601,6 +659,22 @@ pub mod tests {
     }
 
     /// Настоящий файл: прочитать, пересохранить другим и прочитать заново.
+    #[test]
+    fn keeps_a_file_from_the_server() {
+        use base64::Engine;
+        let at = std::env::temp_dir().join(format!("ai1c-far-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&at);
+        let data = base64::engine::general_purpose::STANDARD.encode("файл");
+        let v = json!({"size": 8, "when": 5, "data": data, "files": {"obj.xml": "<a/>", "obj/Ext/ObjectModule.bsl": "// код", "../evil.bsl": "нет", "x.exe": "нет"}});
+        let id = add_far(&at, "СЕРВЕР", "D:\\Отчёт.epf", &v).unwrap();
+        assert_eq!(far(&at, &id), Some(("СЕРВЕР".into(), "D:\\Отчёт.epf".into(), 8, 5)));
+        assert_eq!(std::fs::read(file(&at, &id).unwrap()).unwrap(), "файл".as_bytes());
+        assert!(at.join(&id).join("obj/Ext/ObjectModule.bsl").is_file() && !at.join(&id).join("x.exe").exists() && !at.join("evil.bsl").exists());
+        // Такой же путь на другом сервере: другая обработка.
+        assert_ne!(add_far(&at, "ДРУГОЙ", "D:\\Отчёт.epf", &v).unwrap(), id);
+        let _ = std::fs::remove_dir_all(&at);
+    }
+
     #[test]
     #[ignore = "нужны 1С, AI1C_OUT=папка, AI1C_FILE=обработка, AI1C_NEXT=она же после изменения"]
     fn real_outer() {

@@ -42,6 +42,42 @@ const SERVER = {
   off: ['BSL спит', 'Сервер запустится при первой проверке. Нажмите, чтобы запустить сейчас'], disabled: ['Проверка выключена', 'Включается в настройках, раздел «Модель»'], none: ['Нет BSL LS', 'Рядом с программой нет папки bsl-language-server'],
 };
 $('bsl').onclick = () => S.bsl === 'disabled' ? send({ type: 'settings' }) : send({ type: 'bsl' });
+// Где помощник работает: с Конфигуратором этого компьютера или сервера, и есть ли связь по RDP.
+function modeOf() {
+  const links = S.rdp || [], far = S.far, old = links.filter(l => !l[1]).map(l => l[0]);
+  const note = old.length ? `\nАгент на ${old.join(', ')} старой версии: базы и файлы сервера недоступны. Скопируйте туда новый ai1c-agent.exe` : '';
+  if (far) return far.on ? ['ready', `RDP: ${far.name}`, `Работаю с Конфигуратором на сервере ${far.name}. Связь есть${note}`] : ['none', `RDP: ${far.name}, нет связи`, `Выбран Конфигуратор на сервере ${far.name}, но связи нет. Подключитесь к серверу снова и запустите там агент`];
+  const here = 'Работаю с Конфигуратором на этом компьютере';
+  if (links.length) return ['ready', `Локально, на связи ${links.length === 1 ? links[0][0] : 'серверов: ' + links.length}`, `${here}. По RDP на связи: ${links.map(l => l[0]).join(', ')}${note}`];
+  return S.rdp ? ['off', 'Локально, сервера нет', `${here}. Связь по RDP включена, но сервер не подключён. Подключитесь к нему и запустите там агент`] : ['off', 'Локально', `${here}. Работа с сервером по RDP включается в настройках, раздел «Запуск»`];
+}
+let linked = 0;
+function drawMode() {
+  if (own === JOIN && S.rdp?.length > linked) own = null;
+  linked = S.rdp?.length || 0;
+  const [state, text, title] = modeOf(), b = $('mode');
+  b.dataset.state = state;
+  b.title = b.ariaLabel = title;
+  swap(b, el('i.dot'), icon(S.far ? 'swap' : 'window', 14), el('span', { text }));
+}
+// Вход на сервер остаётся за человеком: помощник только открывает клиент RDP.
+const JOIN = 'Войдите на сервер и запустите там ai1c-agent.exe. Помощник подключится сам';
+async function join() {
+  const w = await call('rdp.ways').catch(() => ({ recent: [] }));
+  const go = (how, host = '') => call('rdp.join', { how, host }).then(() => { own = JOIN; drawTop(); }).catch(e => alarm(e.message));
+  openMenu($('mode'), ['Подключиться к серверу', w.multi && ['swap', 'MultiRDP', 'Откроется окно со списком ваших серверов', () => go('multi')],
+    ...(w.recent.length ? ['Клиент Windows, последние серверы', ...w.recent.map(h => ['window', h, '', () => go('mstsc', h)])] : []),
+    ['plus', 'Другой сервер', 'Откроется клиент Windows', () => go('mstsc')]].filter(Boolean));
+}
+$('mode').onclick = () => {
+  const links = S.rdp || [], list = pc => S.hosts.filter(h => h[2] === pc).map(([id, t]) => [pc ? 'swap' : 'window', t || 'Конфигуратор', '', () => send({ type: 'host', id }), id === S.hostId]);
+  const lost = S.far && !S.far.on && !links.some(l => l[0] === S.far.name);
+  const part = (head, l) => [head, ...(l.length ? l : ['Открытых Конфигураторов нет'])];
+  openMenu($('mode'), [...part('Локально, на этом компьютере', list('')),
+    ...links.flatMap(([pc, can]) => part(`RDP: ${pc}, связь есть${can ? '' : ', агент старой версии'}`, list(pc))),
+    ...(lost ? [`RDP: ${S.far.name}, связи нет`] : []), ...(S.rdp && !links.length && !lost ? ['RDP: сервер не подключён'] : []),
+    null, ...(S.rdp ? [['plug', 'Подключиться к серверу', 'Через MultiRDP или клиент Windows', () => setTimeout(join, 150)]] : []), ['gear', S.rdp ? 'Настройки RDP' : 'Включить работу по RDP', 'Раздел «Запуск»', () => send({ type: 'settings' })]]);
+};
 $('top').addEventListener('mousedown', e => { if (e.button === 0 && !e.target.closest('button')) send({ type: 'drag' }); });
 $('top').addEventListener('dblclick', e => { if (!e.target.closest('button') && !S.screens) send({ type: 'full', on: !S.full }); });
 
@@ -73,6 +109,7 @@ function drawTop() {
   $('bsl').dataset.state = S.bsl;
   $('bsl').querySelector('span').textContent = SERVER[S.bsl][0];
   $('bsl').title = SERVER[S.bsl][1];
+  drawMode();
   $('views').dataset.at = page();
   [...$('views').querySelectorAll('button')].forEach((b, i) => b.setAttribute('aria-checked', String(VIEWS[i][0] === page())));
   if (document.body.dataset.accent !== S.accent) { document.body.dataset.accent = S.accent; Code.theme(S.dark); }
@@ -462,13 +499,19 @@ $('intent').onclick = () => openMenu($('intent'), ['auto', 'ask', 'edit', null, 
 $('model').onclick = () => openMenu($('model'), [...S.models.map(([id, name]) => [null, name, '', () => send({ type: 'model', name: id }), id === S.modelId]), ...(S.models.length ? [null] : []), ['gear', 'Настроить модели', '', () => send({ type: 'settings' })]]);
 let wantHosts = false;
 // Базы из списка 1С. Последняя открытая стоит первой.
-// open: окна 1С, в которых базы уже открыты.
-async function pickBase(btn, note, act, extra = [], open = null) {
+// open: окна 1С, в которых базы уже открыты. far: базы на серверах, с которыми есть связь по RDP.
+async function pickBase(btn, note, act, extra = [], open = null, far = null) {
   if (owner === btn) return menu.hidePopover();
-  const last = localStorage.getItem('base'), [list, shown] = await Promise.all([call('bases').catch(() => []), open ? call('con.windows').catch(() => []) : []]), busy = new Set(shown.map(w => w[2]));
+  const last = localStorage.getItem('base'), [list, shown, away] = await Promise.all([call('bases').catch(() => []), open ? call('con.windows').catch(() => []) : [], far ? call('far.bases').catch(() => []) : []]), busy = new Set(shown.map(w => w[2]));
   list.sort((a, b) => (b[0] === last) - (a[0] === last));
   const go = name => { localStorage.setItem('base', name); act(name); };
-  openMenu(btn, [note, ...shown.map(([id, title, name]) => ['window', name || title, name && title !== name ? `Открыта в 1С: ${title}` : 'Открыта в 1С', () => { if (name) localStorage.setItem('base', name); open(id, name || title); }]), shown.length ? null : false, ...list.filter(b => !busy.has(b[0])).map(([name, place]) => ['data', name, place, () => go(name)]), list.length ? null : 'Список баз 1С пуст', ...extra, ['folder', 'Папка файловой базы', 'Если базы нет в списке', async () => { const p = await call('folder'); if (p) go(p); }]].filter(i => i !== false));
+  // Работаем с Конфигуратором сервера: его базы показываем первыми.
+  const there = away.flatMap(s => { const taken = new Set((s.windows || []).map(w => w[2])); return [`На сервере ${s.name}`, ...(s.bad ? [['warn', 'Базы сервера не прочитаны', s.bad, () => alarm(s.bad)]] : [
+    ...s.windows.map(([id, title, name, pid]) => ['window', name || title, name && title !== name ? `Открыта на сервере: ${title}` : 'Открыта на сервере', () => far(s.id, name || title, id, pid)]),
+    ...s.list.filter(b => !taken.has(b[0])).map(([name, place]) => ['data', name, place, () => far(s.id, name)]),
+    ['folder', 'Папка файловой базы на сервере', 'Окно выбора откроется на сервере', async () => { Code.say(`Выберите папку в окне на сервере ${s.name}`); const p = await call('far.folder', { far: s.id }).catch(e => alarm(e.message)); if (p) far(s.id, p); }]])]; });
+  const first = there.length && S.far;
+  openMenu(btn, [note, ...(first ? there : []), there.length ? 'На этом компьютере' : false, ...shown.map(([id, title, name]) => ['window', name || title, name && title !== name ? `Открыта в 1С: ${title}` : 'Открыта в 1С', () => { if (name) localStorage.setItem('base', name); open(id, name || title); }]), shown.length ? null : false, ...list.filter(b => !busy.has(b[0])).map(([name, place]) => ['data', name, place, () => go(name)]), list.length ? null : 'Список баз 1С пуст', ...extra, ['folder', 'Папка файловой базы', 'Если базы нет в списке', async () => { const p = await call('folder'); if (p) go(p); }], ...(first ? [] : there)].filter(i => i !== false));
 }
 const start1c = btn => pickBase(btn, 'Открыть в конфигураторе', name => call('launch', { name }).catch(e => alarm(e.message)), [['window', 'Окно запуска 1С', 'Обычный список баз', () => call('launch', { name: '' }).catch(e => alarm(e.message))]]);
 const alarm = t => { trouble(t); own = t; drawTop(); };

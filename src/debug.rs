@@ -3,7 +3,7 @@
 //!
 //! Простые условия проверяет сама 1С. Счётчики, запись в журнал, шаги до изменения значения
 //! и история остановок сделаны здесь, поэтому работают на любой версии платформы.
-use crate::engine::Job;
+use crate::dbgs::Dbgs;
 use crate::{onec, project};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -483,10 +483,11 @@ struct State {
 
 pub struct Session {
     /// Свой сервер отладки. У чужого, к которому подключились по адресу, его нет.
-    server: Option<Mutex<std::process::Child>>,
+    server: Option<Mutex<Dbgs>>,
+    /// Сервер отладки работает на другом компьютере, просьбы к нему идут через RDP.
+    far: Option<Far>,
     shared: bool,
     alias: String,
-    _job: Option<Job>,
     pub url: String,
     me: String,
     http: reqwest::Client,
@@ -494,15 +495,30 @@ pub struct Session {
     waits: Mutex<HashMap<String, oneshot::Sender<Value>>>,
     rev: watch::Sender<u64>,
     over: AtomicBool,
+    /// Последние события, которые агент нам передал.
+    seen: std::sync::atomic::AtomicU64,
     rt: tokio::runtime::Handle,
     /// Точки передаём серверу по одному разу, чтобы поздняя просьба не затёрла новую.
     sending: tokio::sync::Mutex<()>,
 }
 
+/// Сервер отладки, который держит агент.
+struct Far {
+    server: crate::far::Server,
+    id: String,
+}
+
+impl Far {
+    fn end(&self) {
+        let (s, id) = (self.server.clone(), self.id.clone());
+        std::thread::spawn(move || s.desk(json!({"op": "dbg.end", "id": id}), Duration::from_secs(10)));
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Some(s) = &self.server {
-            let _ = s.lock().unwrap().kill();
+        if let Some(f) = self.far.as_ref().filter(|_| !self.over.load(SeqCst)) {
+            f.end();
         }
     }
 }
@@ -537,48 +553,27 @@ impl Session {
 
     /// Запустить сервер отладки и подключиться к нему. `exe`: чем откроют базу.
     pub async fn start(exe: &Path, alias: &str) -> Result<Arc<Session>, String> {
-        let dbgs = exe.with_file_name("dbgs.exe");
-        if !dbgs.is_file() {
-            return Err(format!("Рядом с платформой нет сервера отладки {}. Установите его: в установщике 1С это часть «Сервер» или «Толстый клиент»", dbgs.display()));
-        }
-        let note = std::env::temp_dir().join(format!("ai1c-dbgs-{}.txt", onec::uuid()));
-        let mut cmd = std::process::Command::new(&dbgs);
-        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
-        let mut server = cmd
-            .args(["--addr=127.0.0.1", "--portRange=15600:15799", &format!("--ownerPID={}", std::process::id()), &format!("--notify={}", note.display())])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("Сервер отладки не запустился: {e}"))?;
-        let job = Job::new();
-        if let Some(j) = &job {
-            j.add(&server);
-        }
-        let mut url = String::new();
-        for _ in 0..100 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            url = std::fs::read(&note).map(|b| wide(&b)).unwrap_or_default();
-            if url.contains(':') || server.try_wait().is_ok_and(|s| s.is_some()) {
-                break;
-            }
-        }
-        let _ = std::fs::remove_file(&note);
-        if !url.contains(':') {
-            let _ = server.kill();
-            return Err("Сервер отладки 1С запустился, но не ответил".into());
-        }
-        let url = if url.starts_with("http") { url } else { format!("http://{url}") };
-        Self::attached(Some(server), job, url, alias).await
+        let exe = exe.to_owned();
+        let d = tokio::task::spawn_blocking(move || crate::dbgs::launch(&exe)).await.map_err(|e| e.to_string())??;
+        let url = d.url.clone();
+        Self::attached(Some(d), None, url, alias).await
     }
 
-    async fn attached(server: Option<std::process::Child>, job: Option<Job>, url: String, alias: &str) -> Result<Arc<Session>, String> {
+    /// То же на сервере, с которым есть связь по RDP.
+    pub async fn start_far(server: crate::far::Server, exe: &Path, alias: &str) -> Result<Arc<Session>, String> {
+        let (s, exe) = (server.clone(), exe.to_owned());
+        let v = tokio::task::spawn_blocking(move || s.desk(json!({"op": "dbg.start", "exe": exe}), Duration::from_secs(40))).await.map_err(|e| e.to_string())??;
+        let (Some(id), Some(url)) = (v["id"].as_str(), v["url"].as_str()) else { return Err("Сервер не запустил отладку".into()) };
+        Self::attached(None, Some(Far { server, id: id.to_owned() }), url.to_owned(), alias).await
+    }
+
+    async fn attached(server: Option<Dbgs>, far: Option<Far>, url: String, alias: &str) -> Result<Arc<Session>, String> {
         let http = reqwest::Client::builder().no_proxy().user_agent("1CV8").timeout(Duration::from_secs(60)).build().map_err(|e| e.to_string())?;
         let s = Arc::new(Session {
-            shared: server.is_none(),
+            shared: server.is_none() && far.is_none(),
+            far,
             server: server.map(Mutex::new),
             alias: alias.to_owned(),
-            _job: job,
             url,
             me: onec::uuid(),
             http,
@@ -586,6 +581,7 @@ impl Session {
             waits: Default::default(),
             rev: watch::Sender::new(1),
             over: AtomicBool::new(false),
+            seen: Default::default(),
             rt: tokio::runtime::Handle::current(),
             sending: Default::default(),
         });
@@ -611,14 +607,16 @@ impl Session {
                         failed = 0;
                         let quiet = n.kids.is_empty();
                         s.events(&n).await;
-                        if quiet {
+                        // Агент сам ждёт событий и отвечает, когда они есть.
+                        if quiet && s.far.is_none() {
                             // Пока останавливаться негде, спрашиваем реже.
                             tokio::time::sleep(Duration::from_millis(if s.idle() { 400 } else { 40 })).await;
                         }
                     }
                     Err(e) => {
                         failed += 1;
-                        if failed > 4 {
+                        // Обрыв RDP пережидаем: 1С на сервере работает, и точки остаются на месте.
+                        if failed > if s.far.is_some() && !e.contains(crate::far::NO_DEBUG) { 120 } else { 4 } {
                             s.end(&format!("Связь с сервером отладки прервалась: {e}"));
                             break;
                         }
@@ -630,18 +628,39 @@ impl Session {
         Ok(s)
     }
 
-    /// Ключи, с которыми открывают базу.
-    pub fn keys(&self) -> String {
-        format!("/DEBUG -http -attach /DEBUGGERURL {}", self.url)
+    /// Метка сервера отладки у агента.
+    pub fn far_id(&self) -> Option<&str> {
+        self.far.as_ref().map(|f| &*f.id)
     }
 
-    async fn ask(&self, cmd: &str, query: &str, body: String) -> Result<Node, String> {
+    /// Ключи, с которыми открывают базу.
+    pub fn keys(&self) -> String {
+        crate::dbgs::keys(&self.url)
+    }
+
+    /// Ответ сервера отладки: удался ли запрос, его код и текст.
+    async fn send(&self, cmd: &str, query: &str, body: String) -> Result<(bool, String, String), String> {
+        if let Some(f) = &self.far {
+            let (s, quiet) = (f.server.clone(), self.idle());
+            let q = json!({"op": "dbg.http", "id": f.id, "query": format!("cmd={cmd}{query}"), "body": body, "wait": cmd.starts_with("ping"), "idle": quiet, "seen": self.seen.load(SeqCst)});
+            let v = tokio::task::spawn_blocking(move || s.desk(q, Duration::from_secs(60))).await.map_err(|e| e.to_string())??;
+            let code = v["code"].as_u64().unwrap_or(0);
+            if let Some(n) = v["n"].as_u64() {
+                self.seen.store(n, SeqCst);
+            }
+            return Ok(((200..300).contains(&code), code.to_string(), v["text"].as_str().unwrap_or("").to_owned()));
+        }
         let r = self.http.post(format!("{}/e1crdbg/rdbg?cmd={cmd}{query}", self.url)).header("Content-Type", "application/xml").body(body).send().await.map_err(|e| e.without_url().to_string())?;
         let ok = r.status();
         let t = r.text().await.map_err(|e| e.without_url().to_string())?;
+        Ok((ok.is_success(), ok.to_string(), t))
+    }
+
+    async fn ask(&self, cmd: &str, query: &str, body: String) -> Result<Node, String> {
+        let (ok, code, t) = self.send(cmd, query, body).await?;
         let n = Node::parse(t.trim_start_matches('\u{feff}'));
-        if !ok.is_success() {
-            let said = n.deep("descr").map(|d| unbase(d.text.trim())).filter(|d| !d.is_empty()).unwrap_or_else(|| ok.to_string());
+        if !ok {
+            let said = n.deep("descr").map(|d| unbase(d.text.trim())).filter(|d| !d.is_empty()).unwrap_or(code);
             return Err(format!("Сервер отладки ответил ошибкой: {said}"));
         }
         Ok(n)
@@ -668,6 +687,13 @@ impl Session {
 
     pub fn ended(&self) -> bool {
         self.over.load(SeqCst)
+    }
+
+    /// Помощник закрывается: код, который стоит на сервере, должен пойти дальше.
+    pub fn quit(&self) {
+        if let Some(f) = self.far.as_ref().filter(|_| !self.over.swap(true, SeqCst)) {
+            let _ = f.server.desk(json!({"op": "dbg.end", "id": f.id}), Duration::from_secs(1));
+        }
     }
 
     /// Виден ли серверу отладки этот сеанс 1С.
@@ -722,7 +748,10 @@ impl Session {
         let _ = self.post("detachDebugUI", "").await;
         self.end("Отладка закончена");
         if let Some(s) = &self.server {
-            let _ = s.lock().unwrap().kill();
+            s.lock().unwrap().kill();
+        }
+        if let Some(f) = &self.far {
+            f.end();
         }
     }
 
@@ -781,17 +810,17 @@ impl Session {
         let session = self.st.lock().unwrap().targets.iter().find(|t| t.id == target).map(|t| t.session);
         // Этот сеанс отлаживать не просили: он не должен ждать ни мгновения.
         if session.is_some_and(|n| !self.chosen(n)) {
-            let _ = self.step_raw(&target, "Continue").await;
+            let _ = self.roll(&target, "Continue").await;
             return;
         }
         if !top.hidden && self.st.lock().unwrap().trace.is_some() {
             self.note_down(&target, &frames, &error).await;
-            let _ = self.step_raw(&target, "Continue").await;
+            let _ = self.roll(&target, "Continue").await;
             return;
         }
         // В коде посредника и после последней строки человека смотреть нечего.
         if muted || top.hidden || tail && error.is_empty() {
-            let _ = self.step_raw(&target, "Continue").await;
+            let _ = self.roll(&target, "Continue").await;
             if pausing && !muted {
                 let _ = self.post("setBreakOnNextStatement", "").await;
             }
@@ -839,7 +868,7 @@ impl Session {
                 if same && left > 0 {
                     let w = Walk { target: target.clone(), depth, until: Some((e, was, left - 1)) };
                     self.st.lock().unwrap().walk = Some(w);
-                    let _ = self.step_raw(&target, "Step").await;
+                    let _ = self.roll(&target, "Step").await;
                     return;
                 }
                 why = match now {
@@ -852,11 +881,11 @@ impl Session {
                     Some(_) if landed => {}
                     Some(w) => {
                         self.st.lock().unwrap().walk = Some(w);
-                        let _ = self.step_raw(&target, "StepOut").await;
+                        let _ = self.roll(&target, "StepOut").await;
                         return;
                     }
                     None => {
-                        let _ = self.step_raw(&target, "Continue").await;
+                        let _ = self.roll(&target, "Continue").await;
                         return;
                     }
                 }
@@ -934,6 +963,20 @@ impl Session {
         self.post("step", &format!("<targetID><id xmlns=\"{NS}debugBaseData\">{}</id></targetID><action>{how}</action><simple>false</simple>", esc(target))).await.map(drop)
     }
 
+    /// Шаг, который делаем сами. Обрыв RDP пережидаем, иначе код остался бы стоять без нашего ведома.
+    async fn roll(&self, target: &str, how: &str) -> Result<(), String> {
+        let mut r = self.step_raw(target, how).await;
+        for _ in 0..120 {
+            match &r {
+                Err(e) if self.far.is_some() && !self.ended() && !e.contains(crate::far::NO_DEBUG) && !e.starts_with("Сервер отладки ответил") => {}
+                _ => break,
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            r = self.step_raw(target, how).await;
+        }
+        r
+    }
+
     /// Идти дальше: go, over, into, out или until (пока `expr` не изменится).
     pub async fn go(&self, how: &str, expr: &str) -> Result<(), String> {
         let (target, depth) = {
@@ -952,13 +995,25 @@ impl Session {
             "out" => ("StepOut", depth.saturating_sub(1)),
             _ => ("Continue", 0),
         };
+        let stop;
         {
             let mut s = self.st.lock().unwrap();
-            s.stops.retain(|x| x.target != target);
+            stop = s.stops.iter().position(|x| x.target == target).map(|i| s.stops.remove(i));
             s.walk = (how != "go").then(|| Walk { target: target.clone(), depth, until });
         }
         self.told();
-        self.step_raw(&target, action).await
+        let r = self.step_raw(&target, action).await;
+        if r.is_err() && !self.ended() {
+            // Просьба не дошла: код стоит там же, шаг можно повторить.
+            let mut s = self.st.lock().unwrap();
+            if let Some(x) = stop.filter(|_| !s.stops.iter().any(|x| x.target == target)) {
+                s.stops.insert(0, x);
+                s.walk = None;
+            }
+            drop(s);
+            self.told();
+        }
+        r
     }
 
     /// Остановиться на ближайшей выполняемой строке.
@@ -1231,12 +1286,6 @@ impl Session {
 
 }
 
-/// Файл сервера отладки записан в UTF-16.
-fn wide(b: &[u8]) -> String {
-    let t = if b.starts_with(&[0xFF, 0xFE]) { String::from_utf16_lossy(&b[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()) } else { String::from_utf8_lossy(b).into_owned() };
-    t.trim_matches(['\u{feff}', '\0', ' ', '\r', '\n']).to_owned()
-}
-
 /// Слова ошибки: у вложенных причин своя запись, берём самую глубокую и общую.
 fn fault(x: &Node) -> String {
     let mut out: Vec<String> = vec![];
@@ -1294,7 +1343,7 @@ mod tests {
         assert_eq!((r.str("cmdID"), r.str("t"), r.get("targetID").unwrap().str("id")), ("callStackFormed", "1 < 2 && 3", "7"));
         let f = stack(r);
         assert_eq!((f[0].title.as_str(), f[0].method.as_str(), f[0].line, f[0].id.object.as_str()), ("Модуль сеанса", "А", 9, "ab"));
-        assert_eq!(wide(b"\xFF\xFE1\x002\x00:\x003\x00\r\x00\n\x00"), "12:3");
+        assert_eq!(crate::dbgs::wide(b"\xFF\xFE1\x002\x00:\x003\x00\r\x00\n\x00"), "12:3");
     }
 
     #[test]
@@ -1468,7 +1517,7 @@ mod tests {
         };
         println!("код {:?}", run(false, None).await.await.unwrap());
         let (exe1, connect) = con.opened().unwrap();
-        let d = con.server(&exe1, &crate::start::key_of(&connect), "DefAlias").await.unwrap();
+        let d = con.server(None, &exe1, &crate::start::key_of(&connect), "DefAlias").await.unwrap();
         con.debug_with(d.clone());
         assert_eq!(con.state()["debug"], false);
         println!("адрес {}", d.url);
@@ -1504,7 +1553,7 @@ mod tests {
         d.close().await;
         // Помощника закрыли и открыли снова: сервер отладки другой, окно то же.
         on().await;
-        let d = con.server(&exe1, &crate::start::key_of(&connect), "DefAlias").await.unwrap();
+        let d = con.server(None, &exe1, &crate::start::key_of(&connect), "DefAlias").await.unwrap();
         con.debug_with(d.clone());
         let t = Instant::now();
         while con.state()["debug"] != true && t.elapsed() < Duration::from_secs(12) {

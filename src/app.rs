@@ -164,6 +164,9 @@ impl Memory {
 }
 
 fn project_dir(cfg: &Config) -> Option<PathBuf> {
+    if crate::meta::foreign() {
+        return None;
+    }
     Some(PathBuf::from(cfg.project_dir.trim())).filter(|p| !p.as_os_str().is_empty() && p.is_dir())
 }
 
@@ -2176,6 +2179,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.keep_chat();
         self.sh.console.close();
+        self.sh.console.quit();
         if let State::Ready(s) = &self.update
             && self.sh.cfg.lock().unwrap().update
         {
