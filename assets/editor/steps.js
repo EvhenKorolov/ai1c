@@ -58,7 +58,9 @@ const Steps = (() => {
     draw();
     // Метод уже есть: модель видит его целиком, а не весь модуль.
     const at = s.method ? Code.outline().find(m => m.name.toLowerCase() === s.method.toLowerCase()) : null;
-    if (!Code.rework(at ? at.line - 1 : -1, about, `Шаг ${i + 1}: ${s.title}`)) { s.state = fix ? 'check' : 'wait'; why ||= 'Шаг не начат'; draw(); }
+    // Метода ещё нет: модель пишет только его, а место в модуле находит программа.
+    const add = !at && /^[\wА-Яа-яЁёІіЇї]+$/.test(s.method || '');
+    if (!Code.rework(at ? at.line - 1 : -1, about, `Шаг ${i + 1}: ${s.title}`, add)) { s.state = fix ? 'check' : 'wait'; why ||= 'Шаг не начат'; draw(); }
   }
   // Модель закончила: есть правки или нет.
   function answered(n) {

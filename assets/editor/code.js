@@ -231,13 +231,13 @@ const Code = (() => {
   // Приняли последнюю правку: такую версию стоит запомнить.
   function taken() { if (!hunks.length) Keep.add('Правка принята', text()); }
   // Переделать место: модель видит метод, в котором стоит строка, вместе с ещё не принятыми правками.
-  function rework(at, about, name) {
+  function rework(at, about, name, add = false) {
     if (locked()) return say(writable ? 'Дождитесь окончания работы с этим кодом' : 'Этот код открыт только для просмотра', true), false;
     if (S.running) return say('Модель занята', true), false;
     const lines = text().split('\n'), x = at < 0 ? null : Craft.core.methods(Craft.core.mask(lines)).find(m => at <= m.to && (at >= m.from || lines.slice(at, m.from).every(l => /^\s*(\/\/|&|$)/.test(l))));
     let from = x ? x.from : 0;
     while (x && from > 0 && /^\s*(\/\/|&)/.test(lines[from - 1])) from--;
-    send({ type: 'rework', text: lines.join('\n'), base: plain().text, from, to: x ? x.to + 1 : 0, about, name });
+    send({ type: 'rework', text: lines.join('\n'), base: plain().text, from, to: x ? x.to + 1 : 0, about, name, add });
     return true;
   }
 

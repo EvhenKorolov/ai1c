@@ -353,27 +353,82 @@ pub fn method_at(text: &str, line: usize) -> Option<Method> {
     methods(text).into_iter().find(|m| (m.from..m.to).contains(&line))
 }
 
+/// Методы модуля, которых нет в показанном фрагменте [from, to).
+pub fn others(text: &str, from: usize, to: usize) -> Vec<Method> {
+    let (own, mut rest): (Vec<_>, Vec<_>) = methods(text).into_iter().partition(|m| m.to > from && m.from < to);
+    // Имя, которое есть и тут и там, не повтор модели: так пишут варианты внутри #Если.
+    rest.retain(|m| !own.iter().any(|o| o.name.to_lowercase() == m.name.to_lowercase()));
+    rest
+}
+
+/// Убрать из фрагмента методы, которые уже есть в остальном модуле: дважды один метод 1С не примет.
+pub fn without(part: &str, others: &[Method]) -> String {
+    let mut lines: Vec<&str> = part.split('\n').collect();
+    for m in methods(part).iter().rev().filter(|m| others.iter().any(|o| o.name.to_lowercase() == m.name.to_lowercase())) {
+        let mut from = m.from;
+        while from > 0 && lines[from - 1].trim().is_empty() {
+            from -= 1;
+        }
+        lines.drain(from..m.to.min(lines.len()));
+    }
+    lines.join("\n")
+}
+
+/// Новые методы из ответа, без повторов того, что в модуле уже есть.
+pub fn fresh(answer: &str, others: &[Method]) -> Result<String, String> {
+    let list = edits(answer);
+    let code: Vec<String> = if list.is_empty() {
+        markup::split(answer).into_iter().filter_map(|p| if let Part::Code { code, .. } = p { Some(code) } else { None }).collect()
+    } else {
+        list.into_iter().map(|e| e.1.join("\n")).collect()
+    };
+    let code = without(&code.join("\n\n"), others);
+    let new: Vec<String> = methods(&code).iter().map(|m| lines_of(&code, m.from, m.to)).collect();
+    if new.is_empty() { Err("в ответе нет нового метода".into()) } else { Ok(new.join("\n\n")) }
+}
+
+/// Поставить новые методы в модуль: экспортные после последнего экспортного, остальные после последнего метода.
+pub fn insert(text: &str, new: &str) -> String {
+    let mut lines: Vec<&str> = text.lines().collect();
+    let all = methods(text);
+    let open = |m: &Method| ["экспорт", "export"].iter().any(|w| m.head.to_lowercase().trim_end().ends_with(w));
+    let last = all.iter().rfind(|m| open(m)).filter(|_| methods(new).iter().any(open)).or(all.last());
+    // Методов нет: код модуля должен остаться после них, а объявления переменных до.
+    let at = last.map_or_else(
+        || {
+            let code = |l: &&str| {
+                let t = l.trim().to_lowercase();
+                !(t.is_empty() || t.starts_with("//") || t.starts_with('&') || t.starts_with('#') || t.starts_with("перем ") || t.starts_with("var "))
+            };
+            lines.iter().position(|l| code(&l)).unwrap_or(lines.len())
+        },
+        |m| m.to,
+    );
+    let mut put: Vec<&str> = new.trim_matches('\n').lines().collect();
+    if at > 0 && !lines[at - 1].trim().is_empty() {
+        put.insert(0, "");
+    }
+    if lines.get(at).is_some_and(|l| !l.trim().is_empty()) {
+        put.push("");
+    }
+    lines.splice(at..at, put);
+    lines.join("\n") + if text.ends_with('\n') { "\n" } else { "" }
+}
+
 /// Большой модуль целиком модели не показать: берём подходящие к просьбе методы и заголовки остальных.
 pub fn focus(text: &str, request: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         return text.to_owned();
     }
     let all = methods(text);
-    let want = recall::stems(request);
-    let low = request.to_lowercase();
-    let mut order: Vec<(usize, f32)> = all
-        .iter()
-        .enumerate()
-        .map(|(i, m)| {
-            let have = recall::stems(&lines_of(text, m.from, m.to));
-            let name = recall::stems(&m.name);
-            let hit = want.iter().filter(|w| have.contains(*w)).count() as f32 + 2.0 * want.iter().filter(|w| name.contains(*w)).count() as f32;
-            (i, hit + if low.contains(&m.name.to_lowercase()) { 100.0 } else { 0.0 })
-        })
-        .collect();
-    order.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let heads: String = all.iter().map(|m| format!("// {}\n", m.head)).collect();
-    let heads: String = heads.chars().take(limit / 4).collect();
+    let order = ranked(text, request, &all);
+    let mut heads = String::new();
+    for m in &all {
+        if heads.chars().count() + m.head.chars().count() > limit / 4 {
+            break;
+        }
+        heads += &format!("// {}\n", m.head);
+    }
     let mut left = limit.saturating_sub(heads.chars().count());
     let mut take = vec![];
     for (i, _) in order {
@@ -389,6 +444,39 @@ pub fn focus(text: &str, request: &str, limit: usize) -> String {
     }
     let body: Vec<String> = take.iter().map(|i| lines_of(text, all[*i].from, all[*i].to)).collect();
     format!("// Все методы модуля:\n{heads}// Показаны только подходящие:\n\n{}", body.join("\n\n"))
+}
+
+/// Образцы для нового метода: самые похожие на просьбу, а если похожих нет, любой один, чтобы был виден стиль.
+pub fn nearby(text: &str, request: &str, limit: usize) -> String {
+    let all = methods(text);
+    let (mut take, mut left) = (vec![], limit);
+    for (i, hit) in ranked(text, request, &all) {
+        let n = lines_of(text, all[i].from, all[i].to).chars().count();
+        if n <= left && (hit > 0.0 || take.is_empty()) {
+            left -= n;
+            take.push(i);
+        }
+    }
+    take.sort();
+    take.iter().map(|i| lines_of(text, all[*i].from, all[*i].to)).collect::<Vec<_>>().join("\n\n")
+}
+
+/// Методы от самого подходящего к просьбе: номер и сколько совпало.
+fn ranked(text: &str, request: &str, all: &[Method]) -> Vec<(usize, f32)> {
+    let want = recall::stems(request);
+    let low = request.to_lowercase();
+    let mut order: Vec<(usize, f32)> = all
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let have = recall::stems(&lines_of(text, m.from, m.to));
+            let name = recall::stems(&m.name);
+            let hit = want.iter().filter(|w| have.contains(*w)).count() as f32 + 2.0 * want.iter().filter(|w| name.contains(*w)).count() as f32;
+            (i, hit + if low.contains(&m.name.to_lowercase()) { 100.0 } else { 0.0 })
+        })
+        .collect();
+    order.sort_by(|a, b| b.1.total_cmp(&a.1));
+    order
 }
 
 /// Ответ модели превращаем в новый текст фрагмента. Ошибка: слова для повторного вопроса.
@@ -443,6 +531,22 @@ pub fn swap(module: &str, from: &str, to: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_method_finds_its_place() {
+        let m = "#Область А\nПроцедура Раз() Экспорт\nКонецПроцедуры\n#КонецОбласти\n\nФункция Два()\nКонецФункции\n\nРаз();\n";
+        let own = fresh("Вот:\n```bsl\n// Три.\nФункция Три()\nКонецФункции\n\nФункция два()\nКонецФункции\n```", &methods(m)).unwrap();
+        assert_eq!(own, "// Три.\nФункция Три()\nКонецФункции");
+        assert_eq!(insert(m, &own), m.replace("\n\nРаз();", &format!("\n\n{own}\n\nРаз();")));
+        let open = "Функция Три() Экспорт\nКонецФункции";
+        assert_eq!(insert(m, open), m.replace("\n#КонецОбласти", &format!("\n\n{open}\n\n#КонецОбласти")));
+        assert_eq!(insert("Перем А;\n\nА = 1;\n", open), format!("Перем А;\n\n{open}\n\nА = 1;\n"));
+        // Образцы: похожий метод целиком, посторонние не нужны, но хоть один виден.
+        assert_eq!(nearby(m, "сделай как Два", 500), "Функция Два()\nКонецФункции");
+        assert_eq!(nearby(m, "ничего похожего", 500).matches("Конец").count(), 1);
+        assert_eq!(nearby("А = 1;", "что угодно", 500), "");
+        assert!(fresh("```bsl\nА = 1;\n```", &[]).is_err());
+    }
     const M: &str = "// Описание\n&НаСервере\nПроцедура А()\n\tБ = 1;\n\tВ = 2;\nКонецПроцедуры\n\nФункция Г(Д,\n\tЕ)\n\tВозврат Д;\nКонецФункции\n";
     fn v(s: &str) -> Vec<String> {
         s.lines().map(str::to_owned).collect()

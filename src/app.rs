@@ -616,7 +616,7 @@ impl Asker {
     }
 
     /// Правка кода по просьбе: новый текст и пояснение.
-    async fn edit(&self, code: &str, request: &str) -> Result<(String, String), String> {
+    async fn edit(&self, code: &str, request: &str, others: &[crate::patch::Method], add: bool) -> Result<(String, String), String> {
         let sh = &self.sh;
         let check = self.cfg.check && bsl::installed();
         if check {
@@ -624,6 +624,10 @@ impl Asker {
             sh.rt.spawn(async move { s.checker.warm().await });
         }
         let local = self.client.is_none();
+        let all = code;
+        // Для нового метода хватит похожих методов рядом: чем короче вопрос, тем быстрее ответ.
+        let near = if add { crate::patch::nearby(all, request, if local { self.cfg.room(1000) } else { 60_000 }) } else { String::new() };
+        let code = if add { near.as_str() } else { all };
         let mut background = self.about(local).await + &crate::shape::told(code);
         if let Some(root) = project_dir(&self.cfg) {
             let (q, limit) = (format!("{request}\n{code}"), if local { self.cfg.room(2500) } else { 20_000 });
@@ -639,13 +643,16 @@ impl Asker {
             background.push_str(&samples::library().style(&format!("{request}\n{code}"), if local { self.cfg.room(1500) } else { 12_000 }).1);
         }
         let root = project_dir(&self.cfg).and_then(|r| crate::project::resolve(&r, "").ok());
-        let task = edit::Task { text: code, request, background: &background, limit: if local { self.cfg.room(7500) } else { 200_000 }, root: root.as_deref() };
+        let task = edit::Task { text: if add { "" } else { code }, add: add.then_some(code), request, background: &background, limit: if local { self.cfg.room(7500) } else { 200_000 }, others, root: root.as_deref() };
         let r = edit::run(task, check.then_some(&sh.checker), |p| self.progress(p), |q| self.clone().ask(q)).await;
         if check {
             let s = sh.clone();
             sh.rt.spawn(async move { s.checker.stop_when_idle().await });
         }
-        r.map(|(new, note)| self.settle(&new, code, note))
+        r.map(|(new, note)| {
+            let new = if !add { new } else if new.is_empty() { all.to_owned() } else { crate::patch::insert(all, &new) };
+            self.settle(&new, all, note)
+        })
     }
 }
 
@@ -1270,7 +1277,7 @@ impl App {
         let sh = self.sh.clone();
         let task = self.sh.rt.spawn(async move {
             let asker = Asker { sh: sh.clone(), cfg: cfg.clone(), client, id, status: Default::default(), code: Default::default(), near };
-            let r = asker.edit(&code.text, &text).await;
+            let r = asker.edit(&code.text, &text, &[], false).await;
             let mark = cfg.mark.then(|| (cfg.mark_template.clone(), Stamp::now()));
             sh.send(Ev::Edited(id, r.map(|(new, note)| Box::new((Review::new(code.title, code.text, &new, mark), note)))));
         });

@@ -769,7 +769,7 @@ impl Asker {
             }
         }
         let root = project_dir(&self.cfg).and_then(|r| project::resolve(&r, "").ok());
-        new = translate::mend(&new, &code.text, root.as_deref());
+        new = translate::mend(&crate::lint::tidy(&new, &code.text), &code.text, root.as_deref());
         if check {
             for (_, better) in refine::run(&sh.checker, &format!("```bsl\n{new}\n```"), |p| if !matches!(p, Progress::Replace(..)) { self.progress(p) }, ask).await {
                 new = better;
@@ -777,7 +777,7 @@ impl Asker {
             let s = sh.clone();
             sh.rt.spawn(async move { s.checker.stop_when_idle().await });
         }
-        Ok(self.settle(new.trim_end(), &code.text, "Код написан.".into()))
+        Ok(self.settle(&crate::lint::tidy(new.trim_end(), &code.text), &code.text, "Код написан.".into()))
     }
 
     /// Точный ремонт запросов в готовом коде и список того, что осталось проверить человеку.
@@ -908,7 +908,7 @@ mod tests {
                 let text = "Процедура Заполнить(Товары)\n\tДля Каждого Стр Из Товары Цикл\n\t\tЗапрос = Новый Запрос(\"ВЫБРАТЬ О.КоличествоОстаток КАК Остаток ИЗ РегистрНакопления.Запасы.Остатки КАК О ГДЕ О.Номенклатура = &Номенклатура\");\n\t\tЗапрос.УстановитьПараметр(\"Номенклатура\", Стр.Номенклатура);\n\t\tВыборка = Запрос.Выполнить().Выбрать();\n\t\tЕсли Выборка.Следующий() Тогда\n\t\t\tСтр.Остаток = Выборка.Остаток;\n\t\tКонецЕсли;\n\tКонецЦикла;\nКонецПроцедуры";
                 let score = |t: &str| perf::report(&crate::types::Scope::new(t, &Default::default(), Some(&root), ""));
                 let was = score(text);
-                let r = a.edit(text, &perf::request(&was.list)).await.unwrap();
+                let r = a.edit(text, &perf::request(&was.list), &[], false).await.unwrap();
                 let now = score(&r.0);
                 println!("--- faster {:?} {} -> {}\n{}\n{:?}", t.elapsed(), was.score, now.score, r.0, now.list.iter().map(|a| &a.title).collect::<Vec<_>>());
             }

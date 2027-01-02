@@ -112,7 +112,7 @@ pub enum From {
         facts: String,
     },
     /// Переделать часть кода по замечанию или сделать шаг задачи. Правки считаются от `base`, строки [from, to) в `text`.
-    Rework { text: String, base: String, from: usize, to: usize, about: String, name: String },
+    Rework { text: String, base: String, from: usize, to: usize, about: String, name: String, #[serde(default)] add: bool },
     /// На странице что-то не получилось: об этом можно сказать голосом.
     Trouble { text: String, kind: String },
     /// Поручение модели из редактора запросов: translate, faster, write.

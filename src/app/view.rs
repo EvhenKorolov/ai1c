@@ -346,11 +346,12 @@ impl App {
 
     /// Изменить код редактора по просьбе: выделенные строки или весь текст.
     pub(super) fn desk_edit(&mut self, request: String, title: Option<&str>, code: Code) {
-        self.desk_rework(request, title, code, None);
+        self.desk_rework(request, title, code, None, false);
     }
 
     /// То же, но правки показать относительно другого текста: в нём ещё нет прошлых предложений.
-    pub(super) fn desk_rework(&mut self, request: String, title: Option<&str>, code: Code, base: Option<String>) {
+    /// `add`: нужен новый метод, остальной модуль не меняется.
+    pub(super) fn desk_rework(&mut self, request: String, title: Option<&str>, code: Code, base: Option<String>, add: bool) {
         let whole = code.to <= code.from;
         let lines = if whole { code.text.lines().count() } else { code.to - code.from };
         let about = format!("{}, строк: {lines}", if whole { self.desk_title() } else { "выделение".into() });
@@ -363,7 +364,7 @@ impl App {
                 asker.show(Progress::Place(from, to));
             }
             *asker.code.lock().unwrap() = (part.clone(), if whole { 0 } else { from });
-            let r = asker.edit(&part, &request).await.map(|(new, note)| {
+            let r = asker.edit(&part, &request, &if add { patch::methods(&text) } else if whole { vec![] } else { patch::others(&text, from, to) }, add && whole).await.map(|(new, note)| {
                 let new = if whole {
                     new
                 } else {
@@ -770,7 +771,7 @@ impl App {
                 }
             }
             From::Draft => self.open_draft(),
-            From::Rework { text, base, from, to, about, name } => {
+            From::Rework { text, base, from, to, about, name, add } => {
                 if self.running.is_some() {
                     return self.tell(json!({"type": "answer", "hunks": []}));
                 }
@@ -778,7 +779,7 @@ impl App {
                 if text.trim().is_empty() {
                     return self.desk_fresh(about, &name);
                 }
-                self.desk_rework(about, Some(&name), Code { text, from, to, at: 0 }, Some(base));
+                self.desk_rework(about, Some(&name), Code { text, from, to, at: 0 }, Some(base), add);
             }
             From::Faster { text, line } => self.desk_faster(text, line),
             From::Repair { text, line, about, facts } => self.desk_repair(text, line, about, facts),

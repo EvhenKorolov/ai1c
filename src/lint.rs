@@ -73,6 +73,119 @@ pub fn real_names(code: &str, known: &str) -> String {
     out.join("\n")
 }
 
+/// Всё, что чинится по точным правилам в коде модели.
+pub fn tidy(code: &str, known: &str) -> String {
+    columns(&loop_names(&query_loops(&real_types(&real_names(code, known), known), known)), known)
+}
+
+/// Таблицу создали, строки заполняют, а колонок нет: такая запись падает. Колонки берём из самих строк.
+pub fn columns(code: &str, known: &str) -> String {
+    use crate::types::K;
+    let known = known.to_lowercase();
+    let (toks, _) = crate::types::lex(code);
+    let low = |i: usize| toks.get(i).map_or("", |t| t.low.as_str());
+    let own = |i: usize| toks[i].k == K::Word && (i == 0 || low(i - 1) != ".");
+    let mut out = code.to_owned();
+    for i in (0..toks.len()).rev().filter(|i| own(*i) && low(i + 1) == "=" && low(i + 2) == "новый" && low(i + 3) == "таблицазначений") {
+        let table = low(i);
+        let Some(end) = (i + 4..toks.len()).find(|k| low(*k) == ";") else { continue };
+        let to = (i..toks.len()).find(|k| ["конецпроцедуры", "конецфункции"].contains(&low(*k))).unwrap_or(toks.len());
+        // Первое же обращение к таблице добавляет строку: колонки никто раньше не задал.
+        let Some(first) = (end..to).find(|k| own(*k) && low(*k) == table) else { continue };
+        let adds = |k: usize| low(k + 1) == "." && low(k + 2) == "добавить" && low(k + 3) == "(" && low(k + 4) == ")";
+        if !adds(first) || first < 2 || low(first - 1) != "=" || (i..to).any(|k| low(k) == "колонки") || known.contains(&format!("{table} = новый таблицазначений")) {
+            continue;
+        }
+        let row = low(first - 2);
+        // Строку с тем же именем берут и из другого места: чьи это поля, неясно.
+        if (i..to).any(|k| own(k) && low(k) == row && (low(k + 1) == "=" && k != first - 2 || k > 0 && low(k - 1) == "каждого")) {
+            continue;
+        }
+        let mut names: Vec<&str> = vec![];
+        for k in (first..to).filter(|k| own(*k) && low(*k) == row && low(k + 1) == "." && low(k + 3) == "=" && [";", "тогда", "иначе", "цикл"].contains(&low(k - 1))) {
+            let name = &code[toks[k + 2].at..toks[k + 2].end];
+            if !names.iter().any(|n| n.to_lowercase() == name.to_lowercase()) {
+                names.push(name);
+            }
+        }
+        let pad: String = code[..toks[i].at].rsplit('\n').next().unwrap_or("").chars().take_while(|c| c.is_whitespace()).collect();
+        let name = &code[toks[i].at..toks[i].end];
+        let add: String = names.iter().map(|n| format!("\n{pad}{name}.Колонки.Добавить(\"{n}\");")).collect();
+        out.insert_str(toks[end].end, &add);
+    }
+    out
+}
+
+/// Типы, которых в 1С нет, и настоящие.
+const TYPES: [(&str, &str); 4] = [("таблица", "ТаблицаЗначений"), ("список", "СписокЗначений"), ("дерево", "ДеревоЗначений"), ("словарь", "Соответствие")];
+
+/// «Новый Таблица» → «Новый ТаблицаЗначений». `known`: код человека, такое же место в нём не трогаем.
+pub fn real_types(code: &str, known: &str) -> String {
+    let known = known.to_lowercase();
+    let (toks, _) = crate::types::lex(code);
+    let mut out = code.to_owned();
+    for w in toks.windows(2).rev().filter(|w| w[0].k == crate::types::K::Word && w[0].low == "новый" && w[1].k == crate::types::K::Word) {
+        if let Some((name, real)) = TYPES.iter().find(|x| x.0 == w[1].low)
+            && !known.contains(&format!("новый {name}"))
+        {
+            out.replace_range(w[1].at..w[1].end, real);
+        }
+    }
+    out
+}
+
+/// Выборку запроса «Для Каждого» не обходит, только таблицу: «Выбрать()» меняется на «Выгрузить()».
+/// Заодно чинится имя: «Выборка = …; Для Каждого Строка Из Выборки». `known`: код человека.
+pub fn query_loops(code: &str, known: &str) -> String {
+    use crate::types::K;
+    let known = known.to_lowercase();
+    let (toks, _) = crate::types::lex(code);
+    let low = |i: usize| toks.get(i).map_or("", |t| t.low.as_str());
+    let word = |i: usize, s: &str| toks.get(i).is_some_and(|t| t.k == K::Word && t.low == s);
+    let own = |i: usize| toks[i].k == K::Word && (i == 0 || low(i - 1) != ".");
+    // «Выполнить().Выбрать()», i стоит на «Выбрать».
+    let picks = |i: usize| i >= 4 && word(i, "выбрать") && low(i + 1) == "(" && low(i + 2) == ")" && low(i - 1) == "." && low(i - 2) == ")" && low(i - 3) == "(" && word(i - 4, "выполнить");
+    let mut fixes: Vec<(usize, usize, String)> = vec![];
+    for i in (0..toks.len()).filter(|i| word(*i, "каждого") && low(i + 2) == "из") {
+        let Some(end) = (i + 3..toks.len()).find(|k| word(*k, "цикл")) else { continue };
+        if end >= i + 7 && picks(end - 3) {
+            fixes.push((toks[end - 3].at, toks[end - 3].end, "Выгрузить".into()));
+            continue;
+        }
+        if end != i + 4 || toks[i + 3].k != K::Word {
+            continue;
+        }
+        let from = (0..i).rfind(|k| ["процедура", "функция"].iter().any(|w| word(*k, w))).unwrap_or(0);
+        let to = (i..toks.len()).find(|k| ["конецпроцедуры", "конецфункции"].iter().any(|w| word(*k, w))).unwrap_or(toks.len());
+        let name = low(i + 3);
+        let uses = |n: &str| (from..to).filter(|k| own(*k) && low(*k) == n).collect::<Vec<_>>();
+        // Последняя выборка выше цикла: «Имя = … Выполнить().Выбрать();».
+        let Some((at, set)) = (from..i).rev().filter(|k| picks(*k) && low(k + 3) == ";").find_map(|k| {
+            let a = (from..k).rev().take_while(|j| low(*j) != ";").find(|j| low(j + 1) == "=" && own(*j))?;
+            Some((k, a))
+        }) else { continue };
+        let real = low(set);
+        let stem: String = real.chars().take(real.chars().count().saturating_sub(1).max(4)).collect();
+        // Имя другое, но похоже и больше нигде не встречается.
+        let typo = name != real && name.starts_with(&stem) && name.chars().count().abs_diff(real.chars().count()) <= 2 && toks.iter().filter(|t| t.low == name).count() == 1 && !known.contains(name);
+        // Если выборку читают и по-другому, менять её нельзя.
+        let alone = uses(real).len() == if typo { 1 } else { 2 };
+        if !alone || name != real && !typo || known.contains(&format!("из {real} цикл")) {
+            continue;
+        }
+        fixes.push((toks[at].at, toks[at].end, "Выгрузить".into()));
+        if typo {
+            fixes.push((toks[i + 3].at, toks[i + 3].end, code[toks[set].at..toks[set].end].to_owned()));
+        }
+    }
+    fixes.sort();
+    let mut out = code.to_owned();
+    for (a, b, n) in fixes.into_iter().rev() {
+        out.replace_range(a..b, &n);
+    }
+    out
+}
+
 /// Многоточие вместо кода: небольшие модели переносят его из объяснений.
 pub fn leftovers(code: &str) -> Vec<(usize, String)> {
     let (mut in_string, mut out) = (false, vec![]);
@@ -274,6 +387,49 @@ fn balanced(q: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invented_types() {
+        let c = "Т = Новый Таблица;\nА = новый Словарь();\nБ = Новый ТаблицаЗначений;\nС = \"Новый Таблица\"; // Новый Таблица";
+        assert_eq!(real_types(c, ""), c.replacen("Таблица;", "ТаблицаЗначений;", 1).replace("Словарь", "Соответствие"));
+        assert_eq!(real_types(c, c), c);
+    }
+
+    #[test]
+    fn table_gets_columns() {
+        let c = "\tТ = Новый ТаблицаЗначений;\n\tДля Каждого С Из Список Цикл\n\t\tН = Т.Добавить();\n\t\tН.Код = С.Код;\n\t\tЕсли Н.Вид = 1 Тогда\n\t\t\tН.Имя = 1;\n\t\tКонецЕсли;\n\t\tН.код = 2;\n\tКонецЦикла;";
+        assert_eq!(columns(c, ""), c.replacen("Значений;", "Значений;\n\tТ.Колонки.Добавить(\"Код\");\n\tТ.Колонки.Добавить(\"Имя\");", 1));
+        for same in [
+            &c.replacen("Значений;", "Значений;\n\tТ.Колонки.Добавить(\"Код\");", 1),
+            &c.replacen("Значений;", "Значений;\n\tЗадатьКолонки(Т);", 1),
+            &c.replacen("Новый ТаблицаЗначений", "Запрос.Выполнить().Выгрузить()", 1),
+            &c.replace("Н.код = 2", "Н = Другая.Добавить()"),
+        ] {
+            assert_eq!(columns(same, ""), *same);
+        }
+        assert_eq!(columns(c, c), c);
+    }
+
+    #[test]
+    fn loops_over_selection() {
+        let c = "Функция А()\n\tВыборка = Запрос.Выполнить().Выбрать();\n\tДля Каждого Стр Из Выборки Цикл\n\t\tБ = Стр.В;\n\tКонецЦикла;\nКонецФункции\n";
+        let good = c.replace("Выбрать", "Выгрузить").replace("Выборки", "Выборка");
+        assert_eq!(query_loops(c, ""), good);
+        assert_eq!(query_loops(&c.replace("Выборки", "Выборка"), ""), good);
+        assert_eq!(query_loops("Для Каждого С Из Запрос.Выполнить().Выбрать() Цикл\nКонецЦикла;", ""), "Для Каждого С Из Запрос.Выполнить().Выгрузить() Цикл\nКонецЦикла;");
+        // Свой список, обычный обход, выборка для других целей и код человека остаются.
+        for same in [
+            &c.replace("А()", "А(Выборки)"),
+            &c.replace("Выборки", "Товары"),
+            &c.replace("Выборки", "Выборка").replace("Б = Стр.В", "Выборка.Следующий()"),
+            &c.replace("Для Каждого Стр Из Выборки", "Пока Выборка.Следующий()"),
+            &format!("{}{}", c.split("\tДля").next().unwrap(), "КонецФункции\nФункция Б()\n\tДля Каждого Стр Из Выборка Цикл\n\tКонецЦикла;\nКонецФункции"),
+        ] {
+            assert_eq!(query_loops(same, ""), *same);
+        }
+        let own = c.replace("Выборки", "Выборка");
+        assert_eq!(query_loops(&own, &own), own);
+    }
     #[test]
     fn query_slips_found() {
         let c = "Процедура А()\n\tЗапрос = Новый Запрос;\n\tЗапрос.Текст = \"ВЫБРАТЬ 1\n\t|ГДЕ А = &Дата И Б В (&Массив)\";\n\tЗапрос.УстановитьПараметр(\"Дата\", 1);\n\tВыборка = Запрос.Выполнить().Выбрать();\n\tБ = Выборка.Найти(1).Цена;\nКонецПроцедуры";

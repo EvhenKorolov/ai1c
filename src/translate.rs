@@ -573,6 +573,14 @@ pub fn slips(code: &str, root: Option<&Path>) -> Vec<Slip> {
     out
 }
 
+/// «В Массиве(&Список)» → «В (&Список)»: слова «Массиве» в языке запросов нет.
+fn in_list(text: &str) -> String {
+    static RE: std::sync::LazyLock<[regex::Regex; 2]> = std::sync::LazyLock::new(|| {
+        [r"(?i)\b(В)\s+(?:Массиве?|Списке|Список)\s*\(\s*(&[\p{L}\p{N}_]+)\s*\)", r"(?i)\b(В)\s+(?:Массиве?|Списке|Список)\s+(&[\p{L}\p{N}_]+)"].map(|r| regex::Regex::new(r).unwrap())
+    });
+    RE.iter().fold(text.to_owned(), |t, re| re.replace_all(&t, "$1 ($2)").into_owned())
+}
+
 /// Точный ремонт запросов после модели: потерянный псевдоним, лишняя дата, отбор в ГДЕ.
 /// Прежние запросы из `old` не трогаем.
 pub fn mend(code: &str, old: &str, root: Option<&Path>) -> String {
@@ -582,7 +590,7 @@ pub fn mend(code: &str, old: &str, root: Option<&Path>) -> String {
         if old.contains(was) {
             continue;
         }
-        let mut new = q.text.clone();
+        let mut new = in_list(&q.text);
         let lost = strangers(&new, root);
         let mut sources = vec![];
         query::parse(&new).iter().for_each(|q| query::walk(q, &mut |q| sources.extend(q.selects.iter().flat_map(|s| &s.sources).cloned())));
@@ -811,6 +819,13 @@ mod tests {
         let code = "\tЗапрос.Текст =\n\t\"ВЫБРАТЬ О.К\n\t|ИЗ РегистрНакопления.З.Остатки КАК О\n\t|ГДЕ О.Н = &Н\";\n\tА = 1;";
         assert_eq!(mend(code, "", None), "\tЗапрос.Текст =\n\t\"ВЫБРАТЬ О.К\n\t|ИЗ РегистрНакопления.З.Остатки(, Н = &Н) КАК О\";\n\tА = 1;");
         assert_eq!(mend(code, code, None), code);
+        let q = |w: &str| format!("З = Новый Запрос(\"ВЫБРАТЬ Н.Ссылка ИЗ Справочник.Н КАК Н ГДЕ (Н.Ссылка {w})\");\nЗ.УстановитьПараметр(\"Список\", С);");
+        for bad in ["В Массиве(&Список)", "В МАССИВ (&Список)", "В Списке &Список"] {
+            assert_eq!(mend(&q(bad), "", None), q("В (&Список)"));
+        }
+        for same in ["В (&Список)", "В ИЕРАРХИИ(&Список)"] {
+            assert_eq!(mend(&q(same), "", None), q(same));
+        }
     }
 
     #[test]
