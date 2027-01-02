@@ -99,7 +99,7 @@ function drawTop() {
   const f = $('offer1');
   f.hidden = !S.offer && !S.load;
   if (S.load) swap(f, icon('get', 17), el('span', { text: `Модель ${S.load.name}: ${S.load.text}` }), el('button', { onclick: () => send({ type: 'settings' }) }, icon('info', 15), 'Подробнее'));
-  else if (S.offer) swap(f, icon(S.offer.id === 'auto' ? 'play' : 'spark', 17), el('span', { text: S.offer.text }), el('button', { title: 'Включить можно потом в настройках', onclick: () => send({ type: 'offer', id: S.offer.id, yes: false }) }, icon('close', 15), 'Не нужно'), el('button.primary', { onclick: () => send({ type: 'offer', id: S.offer.id, yes: true }) }, icon('check', 15), S.offer.yes));
+  else if (S.offer) swap(f, icon(S.offer.id === 'auto' ? 'play' : S.offer.id === 'far' ? 'swap' : 'spark', 17), el('span', { text: S.offer.text }), el('button', { title: S.offer.id === 'far' ? 'Выбрать можно потом в списке вверху' : 'Включить можно потом в настройках', onclick: () => send({ type: 'offer', id: S.offer.id, yes: false }) }, icon('close', 15), 'Не нужно'), el('button.primary', { onclick: () => send({ type: 'offer', id: S.offer.id, yes: true }) }, icon('check', 15), S.offer.yes));
   swap($('rail'), el('button.big', { title: 'Развернуть помощника', 'aria-label': 'Развернуть помощника', onclick: () => send({ type: 'compact', on: false }) }, logo(34)),
     ...S.actions.map(([name, about], i) => tool(ACT[i], `${name}: ${about}`, () => { send({ type: 'compact', on: false }); act(i); })),
     el('span.grow'), el('i.dot', { 'data-state': S.bsl, title: SERVER[S.bsl][0] }), tool('expand', 'Развернуть', () => send({ type: 'compact', on: false })));
@@ -389,7 +389,7 @@ function drawComposer() {
   const start = S.host === null && S.launch;
   $('host').classList.toggle('start', start);
   if (start) swap($('host'), icon('play', 14), el('span', { text: 'Запустить конфигуратор' }));
-  else swap($('host'), el('i.dot', { 'data-state': S.host === null ? 'off' : 'ready' }), el('span', { text: S.host === null ? 'Жду конфигуратор' : S.host || 'Конфигуратор' }), icon('down', 13));
+  else swap($('host'), el('i.dot', { 'data-state': S.host === null || S.far && !S.far.on ? 'off' : 'ready' }), el('span', { text: S.host === null ? 'Жду конфигуратор' : S.host || 'Конфигуратор' }), icon('down', 13));
   $('host').title = start ? 'Выбрать базу и открыть её в конфигураторе' : S.host === null ? 'Откройте базу в режиме конфигуратора' : `Конфигуратор ${S.platform || ''}: ${S.host}`;
   $('launch').hidden = $('start2').hidden = !start;
   $('take2').hidden = S.host === null;
@@ -472,12 +472,12 @@ async function pickBase(btn, note, act, extra = [], open = null) {
 }
 const start1c = btn => pickBase(btn, 'Открыть в конфигураторе', name => call('launch', { name }).catch(e => alarm(e.message)), [['window', 'Окно запуска 1С', 'Обычный список баз', () => call('launch', { name: '' }).catch(e => alarm(e.message))]]);
 const alarm = t => { trouble(t); own = t; drawTop(); };
-$('host').onclick = () => { if (S.host === null && S.launch) return start1c($('host')); if (owner === $('host')) return menu.hidePopover(); wantHosts = true; send({ type: 'hosts' }); setTimeout(showHosts, 250); };
+$('host').onclick = () => { if (S.host === null && S.launch && !S.hosts.length) return start1c($('host')); if (owner === $('host')) return menu.hidePopover(); wantHosts = true; send({ type: 'hosts' }); setTimeout(showHosts, 250); };
 function showHosts() {
   if (!wantHosts) return;
   wantHosts = false;
   const more = S.launch ? [null, ['play', 'Открыть другую базу', 'Запустит ещё один конфигуратор', () => setTimeout(() => start1c($('host')), 150)]] : [];
-  openMenu($('host'), S.hosts.length ? S.hosts.map(([id, t]) => ['window', t || 'Конфигуратор', '', () => send({ type: 'host', id }), id === S.hostId]).concat(more) : [[null, 'Открытых конфигураторов нет', 'Запустите 1С в режиме конфигуратора', () => {}]]);
+  openMenu($('host'), S.hosts.length ? S.hosts.map(([id, t, pc]) => [pc ? 'swap' : 'window', t || 'Конфигуратор', pc ? `На сервере ${pc}` : '', () => send({ type: 'host', id }), id === S.hostId]).concat(more) : [[null, 'Открытых конфигураторов нет', 'Запустите 1С в режиме конфигуратора', () => {}]]);
 }
 
 // ---------- ширина чата рядом с кодом ----------

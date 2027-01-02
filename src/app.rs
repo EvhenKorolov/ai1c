@@ -33,6 +33,8 @@ pub const TITLE: &str = "ИИшница 1С";
 
 enum Ev {
     Host(Option<Win>),
+    /// На сервере изменился список Конфигураторов.
+    Far,
     Attach(Kind, Grab),
     Ask(Grab, &'static Action),
     /// Команда из поля ввода, которой нужен код конфигуратора: название, просьба, правка ли это.
@@ -204,6 +206,8 @@ fn swapped(want: &[&str; 2], now: &[String; 2]) -> Option<String> {
 
 pub struct Shared {
     pub dock: Arc<Dock>,
+    /// Конфигуратор на сервере, если выбран он, а не окно на этом компьютере.
+    pub far: Mutex<Option<crate::far::Chosen>>,
     pub rt: Runtime,
     tx: Sender<Ev>,
     ctx: egui::Context,
@@ -227,6 +231,7 @@ impl Shared {
     fn new(dock: Arc<Dock>, tx: Sender<Ev>, ctx: egui::Context, cfg: Config, pop: Sender<Cmd>) -> Self {
         Self {
             dock,
+            far: Default::default(),
             rt: tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio"),
             tx,
             ctx,
@@ -242,6 +247,20 @@ impl Shared {
             updating: Default::default(),
         }
     }
+    /// Конфигуратор, с которым идёт обмен кодом.
+    pub fn host(&self) -> Result<crate::far::Host, String> {
+        if let Some(c) = &*self.far.lock().unwrap() {
+            return crate::far::Host::far(c);
+        }
+        self.dock.host().map(crate::far::Host::Near).ok_or_else(|| "Конфигуратор не найден. Запустите 1С в режиме конфигуратора".into())
+    }
+
+    /// Ждать серверы по RDP.
+    pub fn listen_far(self: &Arc<Self>) {
+        let me = self.clone();
+        crate::far::listen(move |t| me.send(t.map_or(Ev::Far, Ev::Notice)));
+    }
+
     fn send(&self, e: Ev) {
         let _ = self.tx.send(e);
         self.ctx.request_repaint();
@@ -345,7 +364,7 @@ impl Shared {
     fn paste(self: &Arc<Self>, text: String) {
         let me = self.clone();
         std::thread::spawn(move || {
-            let r = me.dock.host().ok_or_else(|| "Конфигуратор не найден".to_owned()).and_then(|h| editor::paste(h, &text));
+            let r = me.host().and_then(|h| h.paste(&text));
             if let Err(e) = r {
                 me.send(Ev::Notice(e));
             }
@@ -374,7 +393,7 @@ impl Shared {
     fn open_file(self: &Arc<Self>, path: PathBuf) {
         let me = self.clone();
         std::thread::spawn(move || {
-            let r = me.dock.host().ok_or_else(|| "Конфигуратор не найден. Откройте файл через Файл, Открыть".to_owned()).and_then(|h| editor::open_file(h, &path));
+            let r = me.host().and_then(|h| h.open_file(&path));
             if let Err(e) = r {
                 me.send(Ev::Notice(e));
             }
@@ -386,7 +405,7 @@ impl Shared {
         let me = self.clone();
         std::thread::spawn(move || {
             let (from, to) = (before.accepted(), after.accepted());
-            let r = me.dock.host().ok_or_else(|| "Конфигуратор не найден".to_owned()).and_then(|h| editor::rewrite(h, |m| patch::swap(m, &from, &to)));
+            let r = me.host().and_then(|h| h.rewrite(|m| patch::swap(m, &from, &to)));
             let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(me.dock.panel().h()) };
             me.send(Ev::Applied(i, r.map(|_| Box::new(after))));
         });
@@ -427,12 +446,12 @@ impl Shared {
     fn grab(self: &Arc<Self>, kind: Kind, then: impl FnOnce(Grab) -> Ev + Send + 'static) {
         let me = self.clone();
         std::thread::spawn(move || {
-            let r = match me.dock.host() {
-                None => Err("Конфигуратор не найден. Запустите 1С в режиме конфигуратора".into()),
-                Some(h) => match kind {
-                    Kind::Selection => editor::selection(h).map(|t| t.map(|t| (t, "выделение".into()))),
-                    Kind::Module => editor::context(h).map(|c| Some((c.prefix + &c.suffix, "модуль".into())).filter(|t| !t.0.trim().is_empty())),
-                    Kind::Auto => editor::auto(h),
+            let r = match me.host() {
+                Err(e) => Err(e),
+                Ok(h) => match kind {
+                    Kind::Selection => h.selection().map(|t| t.map(|t| (t, "выделение".into()))),
+                    Kind::Module => h.context().map(|c| Some((c.prefix + &c.suffix, "модуль".into())).filter(|t| !t.0.trim().is_empty())),
+                    Kind::Auto => h.auto(),
                 },
             };
             let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(me.dock.panel().h()) };
@@ -453,6 +472,10 @@ pub struct App {
     pub running: Option<(u64, AbortHandle)>,
     /// Ответ уже в истории, идёт проверка его кода.
     answered: bool,
+    /// Выбранный сервер на связи.
+    far_on: bool,
+    /// Агенты, от Конфигураторов которых человек отказался.
+    far_no: Vec<String>,
     next_id: u64,
     pub notice: Option<String>,
     /// О чём уже сказано голосом: сообщение внизу и сколько ошибок в истории.
@@ -731,6 +754,11 @@ impl App {
             ];
             menu::run(d, items.iter().map(|i| i.0).collect(), || m.cfg.lock().unwrap().menu, |i| m.send(Ev::Pick(items[i].1)));
         });
+        if sh.cfg.lock().unwrap().rdp {
+            sh.listen_far();
+            // После обновления помощника клиенту RDP нужен новый модуль.
+            std::thread::spawn(|| drop(crate::far::set_client(true)));
+        }
         let notice = warn.or(no_page).or_else(|| if backend == Backend::Claude { ai::client().err() } else { None });
         Self {
             sh,
@@ -758,6 +786,8 @@ impl App {
             page,
             shown: Default::default(),
             compact: false,
+            far_on: true,
+            far_no: vec![],
             hosts: vec![],
             partial: Default::default(),
             applying: false,
@@ -831,6 +861,16 @@ impl App {
                     self.attach(kind, t);
                     self.notice = None;
                     self.focus = true;
+                }
+                Ev::Far => {
+                    let far = self.sh.far.lock().unwrap().clone();
+                    let on = far.as_ref().is_none_or(|c| c.on());
+                    if !on && self.far_on {
+                        self.notice = far.map(|c| c.lost());
+                    } else if on && !self.far_on {
+                        self.notice = None;
+                    }
+                    self.far_on = on;
                 }
                 Ev::Renewed => self.tell_names(),
                 Ev::Folder(p) => {
@@ -1376,8 +1416,19 @@ impl App {
         self.load = None;
     }
 
+    /// Конфигуратор на сервере, о котором ещё не спрашивали.
+    fn far_offer(&self) -> Option<(String, String, crate::far::Window)> {
+        if self.sh.far.lock().unwrap().is_some() {
+            return None;
+        }
+        crate::far::all().into_iter().find(|x| !self.far_no.contains(&x.0))
+    }
+
     /// Что предложить человеку: номер, текст, кнопка.
     fn offer(&self) -> Option<(&'static str, String, &'static str)> {
+        if let Some((_, pc, w)) = self.far_offer() {
+            return Some(("far", format!("На сервере {pc} открыт Конфигуратор «{}». Работать с ним отсюда?", win::base_title(&w.title).unwrap_or(&w.title)), "Выбрать"));
+        }
         let c = self.sh.cfg.lock().unwrap();
         if let Some(m) = self.machine.as_ref().filter(|_| c.backend == Backend::Local && self.load.is_none() && !self.assessing) {
             let best = m.best().0;

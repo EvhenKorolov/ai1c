@@ -14,6 +14,7 @@ mod edit;
 mod editor;
 mod engine;
 mod epf;
+mod far;
 mod fetch;
 mod find;
 mod held;
@@ -75,7 +76,7 @@ use eframe::egui;
 /// Проверка обмена с редактором без панели и ИИ: ai1c --probe selection|context|paste ТЕКСТ
 fn probe(args: &[String]) -> Result<String, String> {
     // Окно можно задать явно, иначе берётся активный конфигуратор.
-    let host = win::foreground();
+    let host = if win::ONLY_PID.get().is_some() { win::find_configurators().first().copied().ok_or("Окна с этим номером нет")? } else { win::foreground() };
     if !win::is_configurator(host) {
         return Err("Активное окно не конфигуратор".into());
     }
@@ -83,8 +84,9 @@ fn probe(args: &[String]) -> Result<String, String> {
         Some("selection") => format!("{:?}", editor::selection(host)?),
         Some("context") => format!("{:?}", editor::context(host)?),
         Some("caret") => format!("{:?}", editor::caret(host)),
+        Some("open") => format!("{:?}", editor::open_file(host, std::path::Path::new(args.get(1).map_or("", |a| a)))?),
         Some("paste") => format!("{:?}", editor::paste(host, &args.get(1).cloned().unwrap_or_default())?),
-        _ => return Err("selection | context | caret | paste ТЕКСТ".into()),
+        _ => return Err("selection | context | caret | open ФАЙЛ | paste ТЕКСТ".into()),
     })
 }
 

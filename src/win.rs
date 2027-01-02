@@ -3,7 +3,6 @@
 //! Панель намеренно НЕ делается дочерним или подчинённым окном 1С: такая связь
 //! между процессами объединяет очереди ввода, и зависание панели подвесило бы
 //! конфигуратор. Вместо этого отдельный поток следит за рамкой конфигуратора.
-use crate::config::DockMode;
 use crate::screens::{self, Screen};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, Ordering::SeqCst};
 use std::time::Duration;
@@ -52,6 +51,20 @@ impl Win {
         let n = unsafe { GetClassNameW(self.h(), &mut b) };
         String::from_utf16_lossy(&b[..n.max(0) as usize])
     }
+}
+
+/// Где стоит панель.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DockMode {
+    /// Конфигуратор сужается, панель занимает освободившееся место.
+    Beside,
+    /// Панель лежит поверх правой части рабочей области конфигуратора.
+    Inside,
+    /// Отдельное окно: человек сам ставит его, хоть на второй монитор.
+    Free,
+    /// Конфигуратор на одном экране, панель на весь другой. С одним экраном панель стоит рядом.
+    Screens,
 }
 
 pub fn foreground() -> Win {

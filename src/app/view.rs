@@ -227,6 +227,7 @@ impl App {
         let local = c.backend == Backend::Local;
         let id = c.model();
         let short = |t: &str| win::base_title(t).unwrap_or(t).to_owned();
+        let far = self.sh.far.lock().unwrap().clone().map(|c| c.now().unwrap_or(c));
         let bsl = match self.sh.checker.state() {
             _ if !bsl::installed() => "none",
             _ if !c.check => "disabled",
@@ -248,8 +249,10 @@ impl App {
             "view": c.view, "compact": self.compact, "free": c.dock == DockMode::Free, "loose": !self.sh.dock.split() && (c.dock == DockMode::Free || self.host_title.is_none()), "screens": self.sh.dock.split(), "full": self.sh.dock.full(), "monitors": self.sh.dock.count.load(SeqCst) > 1, "launch": c.launch,
             "bsl": bsl, "local": c.backend != Backend::Claude, "limit": c.room(9000), "server": (c.backend == Backend::Server).then(|| if crate::server::near(&c.server_url) { "на этом компьютере".to_owned() } else { crate::server::origin(&c.server_url) }), "model": look::model_name(id), "modelId": id,
             "models": if local { self.models.iter().map(|m| json!([m, look::model_name(m)])).collect::<Vec<_>>() } else { vec![] },
-            "host": self.host_title.as_deref().map(short), "hostId": self.sh.dock.host().map(|h| h.0), "platform": self.version,
-            "hosts": self.hosts.iter().map(|h| json!([h.0, short(&h.title())])).collect::<Vec<_>>(),
+            "host": far.as_ref().map(|c| format!("{} · {}", short(&c.window.title), c.computer)).or_else(|| self.host_title.as_deref().map(|t| short(t))),
+            "hostId": far.as_ref().map(|c| format!("{}:{}", c.run, c.window.id)).or_else(|| self.sh.dock.host().map(|h| h.0.to_string())),
+            "platform": far.as_ref().map(|c| c.window.version.clone()).or_else(|| self.version.clone()), "far": far.as_ref().map(|c| json!({"name": c.computer, "on": c.now().is_some()})),
+            "hosts": self.hosts.iter().map(|h| json!([h.0.to_string(), short(&h.title()), ""])).chain(crate::far::all().into_iter().map(|(l, pc, w)| json!([format!("{l}:{}", w.id), short(&w.title), pc]))).collect::<Vec<_>>(),
             "running": self.running.is_some(), "status": self.status, "applying": self.applying, "loading": self.loading,
             "notice": self.notice, "update": if let State::Ready(s) = &self.update { Some(&s.version) } else { None },
             "offer": self.offer().map(|(id, text, yes)| json!({"id": id, "text": text, "yes": yes})),
@@ -624,7 +627,18 @@ impl App {
                 self.sh.dock.again.store(true, SeqCst);
             }
             From::Hosts => self.hosts = win::find_configurators(),
+            // «связь:окно»: Конфигуратор на сервере.
+            From::Host { id } if id.contains(':') => {
+                let far = id.split_once(':').and_then(|(l, w)| crate::far::Chosen::find(l, w.parse().ok()?));
+                if far.is_none() {
+                    self.notice = Some("Этот Конфигуратор на сервере уже закрыт".into());
+                }
+                self.far_on = true;
+                *self.sh.far.lock().unwrap() = far;
+            }
             From::Host { id } => {
+                let Ok(id) = id.parse() else { return };
+                *self.sh.far.lock().unwrap() = None;
                 self.sh.dock.wanted.store(id, SeqCst);
                 let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(Win(id).h()) };
             }
@@ -693,6 +707,16 @@ impl App {
             }
             From::Reopen { title, base, text } if self.running.is_none() && !self.applying => self.open_editor(title, base, &text),
             From::Update if self.running.is_none() => self.install_update(&ctx),
+            From::Offer { id, yes } if id == "far" => {
+                if let Some((run, _, w)) = self.far_offer() {
+                    // Спросили один раз. Потом окно всегда есть в списке Конфигураторов.
+                    self.far_no.push(run.clone());
+                    if yes {
+                        *self.sh.far.lock().unwrap() = crate::far::Chosen::find(&run, w.id);
+                        self.far_on = true;
+                    }
+                }
+            }
             From::Offer { id, yes } => {
                 let best = self.machine.as_ref().map(|m| m.best().0);
                 {
@@ -760,7 +784,7 @@ impl App {
                 let (from, to) = (d.base.clone(), review.accepted());
                 self.applying = true;
                 std::thread::spawn(move || {
-                    let r = sh.dock.host().ok_or_else(|| "Конфигуратор не найден".to_owned()).and_then(|h| editor::rewrite(h, |m| patch::swap(m, &from, &to)));
+                    let r = sh.host().and_then(|h| h.rewrite(|m| patch::swap(m, &from, &to)));
                     sh.send(Ev::DeskSaved(r.map(|_| to)));
                 });
             }

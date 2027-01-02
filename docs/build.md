@@ -2,7 +2,7 @@
 
 ```
 cargo test
-cargo build --release
+cargo build --release --workspace
 ```
 
 Нужны Rust 1.94+ и MSVC Build Tools. При ошибке `LNK1104` путь к проекту слишком длинный: задайте короткий
@@ -21,14 +21,14 @@ cargo build --release
 ## Установщик
 
 Установщик собирает `installer\build.ps1`: ему нужны [Inno Setup](https://jrsoftware.org/isinfo.php) 6.5+ и папка `dist`
-с `ai1c.exe`, `engine` и `bsl-language-server`. Результат: `target\installer`.
+с `ai1c.exe`, `engine`, `bsl-language-server` и `rdp` (`ai1c_rdp.dll` и `ai1c-agent.exe` из той же сборки). Результат: `target\installer`.
 
 Обычная сборка записывает в программу пути вашей домашней папки. Для публикации уберите их, иначе `build.ps1` откажется:
 
 ```
 $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$env:USERPROFILE=~"
 $env:CL = "/d1trimfile:$env:USERPROFILE\"
-cargo build --release
+cargo build --release --workspace
 ```
 
 ## Проверки

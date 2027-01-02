@@ -63,7 +63,7 @@ pub enum From {
     Swap,
     /// Обновить список открытых конфигураторов.
     Hosts,
-    Host { id: isize },
+    Host { id: String },
     Model { name: String },
     Theme,
     Settings,

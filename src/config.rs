@@ -1,20 +1,7 @@
 //! Настройки: %APPDATA%\ai1c\config.toml
+pub use crate::win::DockMode;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DockMode {
-    /// Конфигуратор сужается, панель занимает освободившееся место.
-    Beside,
-    /// Панель лежит поверх правой части рабочей области конфигуратора.
-    Inside,
-    /// Отдельное окно: человек сам ставит его, хоть на второй монитор.
-    Free,
-    /// Конфигуратор на одном экране, панель на весь другой. С одним экраном панель стоит рядом.
-    Screens,
-}
-
 /// Что показывает панель.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -120,6 +107,8 @@ pub struct Config {
     pub keys_told: String,
     /// Говорить об ошибках голосом.
     pub voice: bool,
+    /// Работать с Конфигуратором на сервере по RDP.
+    pub rdp: bool,
     /// Кнопка запуска 1С в панели.
     pub launch: bool,
     /// Чем открывать базы, когда стоят и 1С, и BAF.
@@ -182,6 +171,7 @@ impl Default for Config {
             key_chat: crate::popup::CHAT[0].into(),
             keys_told: String::new(),
             voice: true,
+            rdp: false,
             launch: true,
             platform: Default::default(),
             skipped: String::new(),

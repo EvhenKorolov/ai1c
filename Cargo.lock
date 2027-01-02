@@ -163,8 +163,9 @@ dependencies = [
 
 [[package]]
 name = "ai1c"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
+ "ai1c_rdp",
  "anthropic",
  "arboard",
  "eframe",
@@ -182,6 +183,15 @@ dependencies = [
  "windows 0.101.0",
  "winresource",
  "wry",
+]
+
+[[package]]
+name = "ai1c_rdp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
 ]
 
 [[package]]

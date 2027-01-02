@@ -64,6 +64,8 @@ Source: "..\dist\ai1c.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; Имя файла меняем вместе с рисунком: ярлык с новым именем значка не покажет старый из кэша.
 Source: "..\assets\icon.ico"; DestDir: "{app}"; DestName: "ai1c-pan.ico"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+; Работа с Конфигуратором на сервере: модуль для клиента RDP и агент, который копируют на сервер.
+Source: "..\dist\rdp\*"; DestDir: "{app}\rdp"; Flags: ignoreversion
 Source: "licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "..\dist\engine\*"; DestDir: "{app}\engine"; Flags: ignoreversion recursesubdirs
 ; Библиотеки Visual C++ нужны движку, на чистой Windows их нет.
@@ -297,6 +299,9 @@ begin
   if Step = usUninstall then begin
     StopWatch;
     RegDeleteValue(HKCU, Watch, 'ai1c');
+    // Иначе клиент RDP искал бы удалённый модуль при каждом подключении.
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Microsoft\Terminal Server Client\Default\AddIns\ai1c');
+    DelTree(ExpandConstant('{localappdata}\ai1c\rdp'), True, True, True);
   end;
   // Модели, скачанные из настроек, установщик не записывал. Они большие, поэтому спрашиваем.
   if (Step = usPostUninstall) and DirExists(ExpandConstant('{app}\models')) and not UninstallSilent then

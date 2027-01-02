@@ -23,4 +23,4 @@ jobs:
         shell: bash
         run: for f in assets/editor/*.js; do node --check "$f"; done; node tests/blocks.js; node tests/themes.js; node tests/reach.js
       - name: Тесты
-        run: cargo test --locked
+        run: cargo test --locked --workspace

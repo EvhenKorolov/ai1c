@@ -81,12 +81,12 @@ impl Shared {
                 let t = text("text").trim_end().to_owned();
                 std::thread::spawn(move || {
                     let there = std::cell::Cell::new(false);
-                    let r = me.dock.host().ok_or_else(|| "Конфигуратор не найден".to_owned()).and_then(|h| {
+                    let r = me.host().and_then(|h| {
                         if what == "paste" {
-                            return editor::paste(h, &t);
+                            return h.paste(&t);
                         }
                         // Правка могла примениться раньше, второй раз тот же код не дописываем.
-                        editor::rewrite(h, |m| Ok(if m.trim_end().replace("\r\n", "\n").ends_with(&t) { there.set(true); m.to_owned() } else { format!("{}\n\n{t}\n", m.trim_end()).trim_start().to_owned() }))
+                        h.rewrite(|m| Ok(if m.trim_end().replace("\r\n", "\n").ends_with(&t) { there.set(true); m.to_owned() } else { format!("{}\n\n{t}\n", m.trim_end()).trim_start().to_owned() }))
                     });
                     reply(r.map(|_| if there.get() { json!("Этот код уже стоит в конце модуля") } else { Value::Null }));
                 });

@@ -1,12 +1,14 @@
 ﻿# Собирает установщик. Нужны Inno Setup 6.5+, Visual C++ Build Tools и папка dist (см. docs/build.md).
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
-foreach ($f in 'ai1c.exe', 'engine\llama-server.exe', 'bsl-language-server\bsl-language-server.exe') {
+foreach ($f in 'ai1c.exe', 'rdp\ai1c_rdp.dll', 'rdp\ai1c-agent.exe', 'engine\llama-server.exe', 'bsl-language-server\bsl-language-server.exe') {
     if (-not (Test-Path "$root\dist\$f")) { throw "Нет файла dist\$f" }
 }
 # Компилятор пишет в программу пути сборки, а в них имя пользователя. Публиковать такую нельзя.
-if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$root\dist\ai1c.exe")).IndexOf($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-    throw 'В ai1c.exe есть путь к домашней папке. Соберите с --remap-path-prefix, см. docs/build.md'
+foreach ($f in 'ai1c.exe', 'rdp\ai1c_rdp.dll', 'rdp\ai1c-agent.exe') {
+    if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$root\dist\$f")).IndexOf($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        throw "В $f есть путь к домашней папке. Соберите с --remap-path-prefix, см. docs/build.md"
+    }
 }
 $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $iscc) { throw 'Не найден Inno Setup: winget install JRSoftware.InnoSetup' }

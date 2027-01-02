@@ -527,6 +527,40 @@ impl App {
             }
         });
         let p = look::pal(ui);
+        look::group(ui, "Конфигуратор на сервере", |ui| {
+            let kit = crate::far::kit();
+            let mut on = c.rdp;
+            if look::switch(ui, "Работать с Конфигуратором через RDP", "Код читается и вставляется в сеансе удалённого рабочего стола, а редактор и модели работают здесь. Действует с нового подключения к серверу", &mut on, kit.is_some() || c.rdp) {
+                match crate::far::set_client(on) {
+                    Ok(()) if on => self.sh.listen_far(),
+                    Ok(()) => {
+                        crate::far::stop();
+                        *self.sh.far.lock().unwrap() = None;
+                    }
+                    Err(e) => {
+                        self.notice = Some(e);
+                        on = c.rdp;
+                    }
+                }
+                c.rdp = on;
+            }
+            if let Some(d) = kit.filter(|_| c.rdp) {
+                look::setting(ui, "Агент для сервера", "Скопируйте ai1c-agent.exe на сервер и запустите там, в своём сеансе. Права администратора не нужны", |ui| {
+                    if look::pill(ui, icon::FOLDER, "Показать файл", true).clicked() {
+                        win::reveal(&d.join("ai1c-agent.exe"));
+                    }
+                });
+                let (names, bad) = crate::far::state();
+                look::full(ui, |ui| match bad {
+                    Some(e) => ui.label(RichText::new(format!("Связь не открыта: {e}")).color(p.error)),
+                    None if names.is_empty() => ui.label(small("Серверов на связи нет", &p)),
+                    None => ui.label(RichText::new(format!("На связи: {}", names.join(", "))).color(p.ok)),
+                });
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
+            } else if c.rdp {
+                look::full(ui, |ui| ui.label(RichText::new("Рядом с помощником нет папки rdp. Переустановите программу").color(p.error)));
+            }
+        });
         look::group(ui, "Перенос на другой компьютер", |ui| {
             look::setting(ui, "Настройки одним файлом", "Вид, правила, свои команды и адрес сервера модели. Ключи, папки и разговоры в файл не попадают", |ui| {
                 if look::pill(ui, icon::DOWNLOAD, "Загрузить", self.running.is_none()).clicked() {

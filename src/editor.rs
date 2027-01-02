@@ -1,11 +1,10 @@
 //! Обмен с редактором модулей. У конфигуратора нет API расширений, поэтому
 //! текст берётся его же командами: выделить, копировать, вставить.
-use crate::patch;
 use crate::win::{self, Win};
 use arboard::{Clipboard, SetExtWindows};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::POINT;
+use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::DataExchange::{CountClipboardFormats, GetClipboardSequenceNumber};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -74,7 +73,14 @@ fn activate(host: Win) -> Res<()> {
     }
     wait_modifiers_released()?;
     if win::foreground() != host {
-        let _ = unsafe { SetForegroundWindow(host.h()) };
+        if !unsafe { SetForegroundWindow(host.h()) }.as_bool() || win::foreground() != host {
+            // Фоновой программе Windows не даёт менять активное окно, пока последнее нажатие не её.
+            // Клавиша E8 никому не назначена, поэтому ничего не сделает. Так работает агент на сервере.
+            let idle = VIRTUAL_KEY(0xE8);
+            unsafe { SendInput(&[key(idle, false), key(idle, true)], size_of::<INPUT>() as i32) };
+            sleep(30);
+            let _ = unsafe { SetForegroundWindow(host.h()) };
+        }
         let end = Instant::now() + Duration::from_millis(800);
         while win::foreground() != host {
             if Instant::now() > end {
@@ -86,6 +92,13 @@ fn activate(host: Win) -> Res<()> {
         sleep(150);
     }
     Ok(())
+}
+
+/// Поле ввода окна, в котором стоит курсор.
+fn field(w: Win) -> Option<Win> {
+    let mut gi = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    unsafe { GetGUIThreadInfo(w.thread_pid().0, &mut gi) }.ok()?;
+    Win::of(gi.hwndFocus).some().filter(|f| f.class() == "Edit")
 }
 
 /// Системная каретка активного окна в экранных координатах (низ каретки).
@@ -402,23 +415,6 @@ fn context_in(host: Win, wait: u64) -> Res<Context> {
     r
 }
 
-/// Что правим: выделение, метод под кареткой или весь модуль. Второе значение: как назвать.
-pub fn auto(host: Win) -> Res<Option<(String, String)>> {
-    if let Some(t) = selection(host)?.filter(|t| !t.trim().is_empty()) {
-        return Ok(Some((t, "выделение".into())));
-    }
-    let c = context(host)?;
-    let line = c.prefix.matches('\n').count();
-    let text = c.prefix + &c.suffix;
-    if text.trim().is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(match patch::method_at(&text, line) {
-        Some(m) => (patch::lines_of(&text, m.from, m.to), format!("метод {}", m.name)),
-        None => (text, "модуль".into()),
-    }))
-}
-
 /// Какие строки заменить, чтобы из одного текста получился другой: [с, по) и новые строки.
 /// Обе стороны непустые: пустое выделение и пустую вставку редактор понимает по-своему.
 fn span(old: &[&str], new: &[&str]) -> Option<(usize, usize, usize)> {
@@ -538,32 +534,47 @@ fn put(host: Win, f: &impl Fn(&str) -> Res<String>) -> Res<bool> {
 pub fn open_file(host: Win, path: &std::path::Path) -> Res<()> {
     let _g = BUSY.lock().unwrap_or_else(|e| e.into_inner());
     activate(host)?;
-    let saved = save_clipboard();
-    let r = (|| {
-        chord(host, &[VK_CONTROL, VK_O])?;
-        let end = Instant::now() + Duration::from_secs(5);
-        // Диалог выбора файла принадлежит тому же процессу.
-        let dialog = loop {
-            let w = win::foreground();
-            if w != host && w.thread_pid().1 == host.thread_pid().1 && w.class() == "#32770" {
-                break w;
-            }
-            if Instant::now() > end {
-                return Err("Конфигуратор не показал выбор файла. Откройте файл сами через Файл, Открыть".into());
-            }
-            sleep(30);
-        };
-        sleep(300);
-        set_text(&path.to_string_lossy())?;
-        // Курсор уже стоит в поле имени файла.
-        chord(dialog, &[VK_CONTROL, VK_A])?;
-        chord(dialog, &[VK_CONTROL, VK_V])?;
-        sleep(250);
-        chord(dialog, &[VK_RETURN])
-    })();
-    sleep(100);
-    restore_clipboard(saved);
-    r
+    chord(host, &[VK_CONTROL, VK_O])?;
+    let end = Instant::now() + Duration::from_secs(12);
+    // Диалог выбора файла принадлежит тому же процессу.
+    let dialog = loop {
+        let w = win::foreground();
+        if w != host && w.thread_pid().1 == host.thread_pid().1 && w.class() == "#32770" {
+            break w;
+        }
+        if Instant::now() > end {
+            return Err("Конфигуратор не показал выбор файла. Откройте файл сами через Файл, Открыть".into());
+        }
+        sleep(30);
+    };
+    // Большая папка читается долго, и до этого диалог клавиш не слушает.
+    let name = loop {
+        if let Some(f) = field(dialog) {
+            break f;
+        }
+        if Instant::now() > end {
+            return Err("Окно выбора файла не ответило. Откройте файл сами через Файл, Открыть".into());
+        }
+        sleep(50);
+    };
+    sleep(300);
+    let text = windows::core::HSTRING::from(path.as_os_str());
+    // Когда папка дочитана, диалог стирает уже введённое имя. Поэтому пишем его, пока он не закроется.
+    while name.alive() {
+        if Instant::now() > end {
+            return Err("Конфигуратор не принял имя файла. Откройте файл сами через Файл, Открыть".into());
+        }
+        // Имя ставим прямо в поле: вставку диалог может разобрать, когда буфер уже другой.
+        let _ = unsafe { SendMessageTimeoutW(name.h(), WM_SETTEXT, WPARAM(0), LPARAM(text.as_ptr() as isize), SMTO_ABORTIFHUNG, 3000, None) };
+        sleep(150);
+        // Диалог мог закрыться или показать своё сообщение: тогда решает человек.
+        if win::foreground() != dialog {
+            break;
+        }
+        chord(dialog, &[VK_RETURN])?;
+        sleep(700);
+    }
+    Ok(())
 }
 
 /// Вставить текст у каретки (или вместо выделения). Отменяется обычным Ctrl+Z.
