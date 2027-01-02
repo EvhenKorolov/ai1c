@@ -131,6 +131,22 @@ pub fn far(at: &Path, id: &str) -> Option<(String, String, u64, u64)> {
     Some((s.server, s.file.to_string_lossy().into_owned(), s.size, s.when))
 }
 
+/// Прочитать обработку, которую выбрали на сервере.
+pub fn read_far(at: &Path, s: &crate::far::Server, path: &str) -> Result<String, String> {
+    let v = s.desk(json!({"op": "file.read", "path": path}), std::time::Duration::from_secs(300))?;
+    add_far(at, &s.computer, path, &v)
+}
+
+/// Файл на сервере могли сохранить заново: тогда перечитать его. Без связи остаётся прежний состав.
+pub fn renew_far(at: &Path, id: &str) -> Result<bool, String> {
+    let Some((pc, path, size, when)) = far(at, id) else { return Ok(false) };
+    let fresh = crate::far::Server::named(&pc).and_then(|s| Some((s.desk(json!({"op": "file.look", "path": path}), std::time::Duration::from_secs(10)).ok()?, s)));
+    match fresh {
+        Some((v, s)) if v["calm"] == true && (v["size"] != size || v["when"] != when) => read_far(at, &s, &path).map(|_| true),
+        _ => Ok(false),
+    }
+}
+
 fn keep(at: &Path, was: Source, bytes: &[u8], fill: impl FnOnce(&Path) -> Result<(), String>) -> Result<String, String> {
     let file = &was.file;
     let hash = was.label().to_lowercase().bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
@@ -183,9 +199,9 @@ impl Outer {
         self.dir.ancestors().take(3).find_map(at_hand)
     }
 
-    /// Сервер, на котором лежит файл.
-    pub fn server(&self) -> Option<String> {
-        self.dir.ancestors().take(3).find_map(source).map(|s| s.server).filter(|s| !s.is_empty())
+    /// Сервер, на котором лежит файл, и путь там.
+    pub fn far(&self) -> Option<(String, String)> {
+        self.dir.ancestors().take(3).find_map(source).filter(|s| !s.server.is_empty()).map(|s| (s.server, s.file.to_string_lossy().into_owned()))
     }
 }
 

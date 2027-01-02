@@ -1,6 +1,7 @@
 //! Агент для сервера. Работает в сеансе RDP рядом с Конфигуратором и выполняет просьбы помощника
 //! с компьютера человека: показать окна Конфигуратора, прочитать модуль, вставить код, выполнить
-//! код в базе, которую человек подключил, и прочитать обработку, которую он выбрал (desk.rs).
+//! код в базе, которую человек подключил, прочитать и записать обработку, которую он выбрал,
+//! выгрузить конфигурацию базы (desk.rs, unload.rs).
 //! Прав администратора не просит, портов не открывает, свои файлы держит в %LOCALAPPDATA%\ai1c\server.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 // Общие с помощником файлы нужны здесь не целиком.
@@ -13,8 +14,12 @@ mod dbgs;
 mod desk;
 #[path = "../editor.rs"]
 mod editor;
+#[path = "../keep.rs"]
+mod keep;
 #[path = "../onec.rs"]
 mod onec;
+#[path = "../plan.rs"]
+mod plan;
 #[path = "../platform.rs"]
 mod platform;
 #[path = "../screens.rs"]
@@ -23,6 +28,8 @@ mod screens;
 mod skd;
 #[path = "../spec.rs"]
 mod spec;
+#[path = "../unload.rs"]
+mod unload;
 #[path = "../win.rs"]
 mod win;
 
@@ -134,7 +141,7 @@ fn front() {
 
 fn talk(c: &Arc<Cable>) -> Res<()> {
     let name = |k: &str| std::env::var(k).unwrap_or_default();
-    c.say(&json!({"hello": SPEECH, "run": run(), "version": env!("CARGO_PKG_VERSION"), "computer": name("COMPUTERNAME"), "user": name("USERNAME"), "hosts": hosts(), "can": ["bases", "files", "debug"]}))?;
+    c.say(&json!({"hello": SPEECH, "run": run(), "version": env!("CARGO_PKG_VERSION"), "computer": name("COMPUTERNAME"), "user": name("USERNAME"), "hosts": hosts(), "can": ["bases", "files", "debug", "write", "plans", "config"]}))?;
     let mut frames = Frames::default();
     loop {
         let q = frames.next(c)?;
@@ -142,7 +149,7 @@ fn talk(c: &Arc<Cable>) -> Res<()> {
         say(LINKED);
         // База и файлы ждать клавиш Конфигуратора не должны, и наоборот.
         let c = c.clone();
-        if q["op"].as_str().is_some_and(|o| o == "bases" || o.starts_with("con.") || o.starts_with("dbg.") || o.starts_with("file.")) {
+        if q["op"].as_str().is_some_and(|o| o == "bases" || o.starts_with("con.") || o.starts_with("dbg.") || o.starts_with("file.") || o.starts_with("plan.") || o.starts_with("cfg.")) {
             std::thread::spawn(move || {
                 let r = desk::answer(&q, front).unwrap_or_else(|| Err(OLD.into()));
                 let _ = tell(&c, &q["n"], r);

@@ -149,13 +149,18 @@ const Query = (() => {
   }
   // ---------- план СУБД ----------
   let plans = false, ready = false;
-  const logs = () => localStorage.getItem('planlogs') || '';
+  // У каждого сервера своя папка журнала: её выбирают в окне там же.
+  const logkey = () => Base.server1() ? 'planlogs@' + Base.server1() : 'planlogs', logs = () => localStorage.getItem(logkey()) || '';
   const planner = () => el('button.chip.opt', { 'aria-pressed': String(plans), disabled: Boolean(running), title: plans ? 'Вместе с результатом показывается план запроса СУБД' : 'Показывать, как СУБД выполняет запрос: индексы, просмотры таблиц', onclick: () => { plans = !plans; drawResult.done = null; refresh(); } }, icon('tree', 14), el('span', { text: 'План' }));
   // Для серверной базы журнал настраивает администратор: нужна его папка.
+  async function pickLogs() {
+    say(`Выберите папку журнала в окне на сервере ${Base.server1()}`);
+    try { const p = await call('con.planfolder'); if (p) { localStorage.setItem(logkey(), p); drawResult.done = null; drawResult(); } } catch (e) { say(e.message, true); }
+  }
   function setup() {
-    const input = el('input', { value: logs(), spellcheck: 'false', placeholder: '\\\\server\\logs\\ai1c', oninput: e => localStorage.setItem('planlogs', e.target.value.trim()) });
-    return el('details.var', { open: !logs() || Boolean(result?.fail) }, el('summary', {}, el('b', { text: 'План на сервере 1С' })), el('p', { text: 'План этой базы пишет сервер 1С в свой технологический журнал. Скопируйте настройку в файл logcfg.xml папки conf на сервере и укажите папку журнала, доступную вам по сети. В журнал попадут только запросы этой консоли.' }),
-      el('div.args', {}, el('label', {}, el('span', { text: 'Папка журнала' }), input, el('button.small', { type: 'button', onclick: () => logs() ? call('con.planlog', { name: logs() }).then(t => { send({ type: 'copy', text: t }); say('Настройка журнала скопирована'); }) : say('Сначала укажите папку журнала', true) }, icon('copy', 14), 'Копировать настройку'))));
+    const there = Base.server1(), input = el('input', { value: logs(), readOnly: Boolean(there), spellcheck: 'false', placeholder: '\\\\server\\logs\\ai1c', oninput: e => localStorage.setItem(logkey(), e.target.value.trim()) });
+    return el('details.var', { open: !logs() || Boolean(result?.fail) }, el('summary', {}, el('b', { text: 'План на сервере 1С' })), el('p', { text: 'План этой базы пишет сервер 1С в свой технологический журнал. Скопируйте настройку в файл logcfg.xml папки conf на сервере и укажите папку журнала, ' + (there ? 'которую видно с сервера ' + there : 'доступную вам по сети') + '. В журнал попадут только запросы этой консоли.' }),
+      el('div.args', {}, el('label', {}, el('span', { text: 'Папка журнала' }), input, there && el('button.small', { type: 'button', onclick: pickLogs }, icon('folder', 14), 'Выбрать на сервере') || '', el('button.small', { type: 'button', onclick: () => logs() ? call('con.planlog', { name: logs() }).then(t => { send({ type: 'copy', text: t }); say('Настройка журнала скопирована'); }) : say('Сначала укажите папку журнала', true) }, icon('copy', 14), 'Копировать настройку'))));
   }
   function planView(p) {
     if (!p.plans) return '';

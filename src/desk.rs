@@ -3,7 +3,7 @@
 //! В базе работает та же обработка-посредник, что и на компьютере человека. Она меняется файлами
 //! с папкой на сервере, а агент передаёт эти файлы помощнику и обратно. Внешние обработки агент
 //! читает только те, которые человек сам выбрал в окне Windows на сервере.
-use crate::{bases, dbgs, onec, platform, win};
+use crate::{bases, dbgs, keep, onec, plan, platform, unload, win};
 use base64::Engine;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -72,6 +72,8 @@ fn theirs(n: &str) -> bool {
 
 /// Папки прошлых запусков с файлами, которые не успели убраться.
 pub fn tidy() {
+    // Агент могли закрыть, пока запись планов шла.
+    plan::disable(&home().join("plan"));
     for e in std::fs::read_dir(home().join("console")).into_iter().flatten().flatten() {
         if e.path().is_dir() && stamp(&e.path().join("beat.txt")).or_else(|| stamp(&e.path())).is_some_and(|s| s.1 > Duration::from_secs(86_400)) {
             let _ = std::fs::remove_dir_all(e.path());
@@ -82,7 +84,15 @@ pub fn tidy() {
 /// Просьбы, которые идут мимо окна Конфигуратора. Остальные: None.
 pub fn answer(q: &Value, front: impl Fn()) -> Option<Res<Value>> {
     let text = |k: &str| q[k].as_str().unwrap_or("").to_owned();
-    Some(match q["op"].as_str()? {
+    let op = q["op"].as_str()?;
+    if op == "cfg.folder" {
+        front();
+        return Some(Ok(folder("Папка с выгрузкой конфигурации")));
+    }
+    if op.starts_with("cfg.") {
+        return unload::answer(op, q, &home(), |p| allowed().iter().any(|x| x == p));
+    }
+    Some(match op {
         "bases" => Ok(json!({"list": bases::list(), "windows": bases::windows()})),
         "con.begin" => begin(&text("base"), q["window"].as_i64()),
         "con.build" => build(q),
@@ -91,7 +101,17 @@ pub fn answer(q: &Value, front: impl Fn()) -> Option<Res<Value>> {
         "con.put" => file(q).and_then(|(p, b)| put(&p, &b)).map(|()| Value::Null),
         "con.drop" => room(q).map(|d| { let _ = std::fs::remove_file(d.join("job.txt")); Value::Null }),
         "con.poll" => poll(q),
-        "con.end" => end(q),
+        "con.end" => {
+            unplan(&text("id"));
+            AGAIN.lock().unwrap().remove(&text("id"));
+            end(q)
+        }
+        "plan.folder" => {
+            front();
+            Ok(folder("Папка технологического журнала 1С"))
+        }
+        "plan.open" => plan_open(q),
+        "plan.more" | "plan.take" => plan_read(q),
         "con.bring" => room(q).map(|d| {
             match q["window"].as_i64() {
                 Some(w) => win::bring(win::Win(w as isize)),
@@ -116,6 +136,9 @@ pub fn answer(q: &Value, front: impl Fn()) -> Option<Res<Value>> {
         }
         "file.look" => look(&text("path")),
         "file.read" => read(&text("path")),
+        "file.try" => attempt(&text("path"), q),
+        "file.save" => save(&text("path"), q),
+        "file.undo" => mine(&text("path")).and_then(|p| keep::undo(&shelves(), &p)).map(|()| Value::Null),
         _ => return None,
     })
 }
@@ -150,6 +173,14 @@ fn build(q: &Value) -> Res<Value> {
     onec::assemble(&exe, &work(), name, &[], &out, |_| files.clone()).map(|()| Value::Null)
 }
 
+/// Чем открыть базу ещё раз, но без отладки: платформа, база и посредник по папкам обмена.
+/// Сервер 1С, настроенный на отладку по TCP, с нашими ключами в базу не пускает.
+static AGAIN: LazyLock<Mutex<HashMap<String, (PathBuf, String, PathBuf)>>> = LazyLock::new(Default::default);
+
+fn execute(bridge: &Path, dir: &Path, keys: &str) -> String {
+    format!("/Execute \"{}\" /C \"ai1c={}\" {keys}", bridge.display(), dir.display())
+}
+
 /// Открыть посредника: в готовом окне или в новом.
 fn start(q: &Value, base: &str, window: Option<i64>) -> Res<Value> {
     let (exe, dir) = (exe(q)?, room(q)?);
@@ -168,7 +199,13 @@ fn start(q: &Value, base: &str, window: Option<i64>) -> Res<Value> {
                 std::fs::write(&note, format!("\u{feff}{}", dir.display())).map_err(|e| e.to_string())?;
                 win::drop_file(w, &bridge)
             }
-            None => bases::launch(&exe, "ENTERPRISE", base, &format!("/Execute \"{}\" /C \"ai1c={}\" {}", bridge.display(), dir.display(), debug_keys(q)?)),
+            None => {
+                bases::launch(&exe, "ENTERPRISE", base, &execute(&bridge, &dir, &debug_keys(q)?))?;
+                if q["debug"].is_string() {
+                    AGAIN.lock().unwrap().insert(q["id"].as_str().unwrap_or("").to_owned(), (exe.clone(), base.to_owned(), bridge.clone()));
+                }
+                Ok(())
+            }
         }
     };
     if let Err(e) = run() {
@@ -184,6 +221,16 @@ fn poll(q: &Value) -> Res<Value> {
     let dir = room(q)?;
     let window = q["window"].as_i64().map(|w| win::Win(w as isize));
     let began = Instant::now();
+    let (id, mut plain) = (q["id"].as_str().unwrap_or(""), false);
+    if dir.join("alive.json").is_file() {
+        AGAIN.lock().unwrap().remove(id);
+    } else if AGAIN.lock().unwrap().contains_key(id)
+        && win::drop_held(id)
+        && let Some((exe, base, bridge)) = AGAIN.lock().unwrap().remove(id)
+    {
+        bases::launch(&exe, "ENTERPRISE", &base, &execute(&bridge, &dir, ""))?;
+        plain = true;
+    }
     loop {
         if !dir.is_dir() {
             return Ok(json!({"gone": true}));
@@ -208,13 +255,13 @@ fn poll(q: &Value) -> Res<Value> {
             // Посредник папку уже нашёл. Оставшийся файл увёл бы сюда другое окно.
             let _ = std::fs::remove_file(home().join("окно.txt"));
         }
-        if !new.is_empty() || began.elapsed() > Duration::from_millis(1500) {
+        if plain || !new.is_empty() || began.elapsed() > Duration::from_millis(1500) {
             let alive = match window {
                 Some(_) => win::running(q["pid"].as_u64().unwrap_or(0) as u32),
-                None => win::started_with(&dir.file_name().unwrap_or_default().to_string_lossy()),
+                None => plain || win::started_with(&dir.file_name().unwrap_or_default().to_string_lossy()),
             };
             let asking = !dir.join("alive.json").is_file() && window.is_some_and(win::asking);
-            return Ok(json!({"files": new, "kept": kept, "alive": alive, "asking": asking}));
+            return Ok(json!({"files": new, "kept": kept, "alive": alive, "asking": asking, "plain": plain}));
         }
         std::thread::sleep(Duration::from_millis(60));
     }
@@ -262,6 +309,8 @@ impl Debug {
 
 /// Агент закрывают.
 pub fn quit() {
+    unload::quit();
+    plan::disable(&home().join("plan"));
     let all = std::mem::take(&mut *DEBUG.lock().unwrap_or_else(|e| e.into_inner()));
     all.into_values().map(|d| std::thread::spawn(move || d.end())).collect::<Vec<_>>().into_iter().for_each(|t| drop(t.join()));
 }
@@ -409,7 +458,91 @@ fn answer_of(all: &[u8]) -> Option<(u16, String)> {
     Some((code, String::from_utf8_lossy(&text).into_owned()))
 }
 
+// ---------- планы запросов ----------
+struct Plans {
+    log: plan::Log,
+    /// Журнал пишем мы сами, а не сервер 1С.
+    own: bool,
+    at: Instant,
+}
+
+/// Журналы по папкам обмена.
+static PLANS: LazyLock<Mutex<HashMap<String, Plans>>> = LazyLock::new(Default::default);
+
+/// Убрать настройку журнала, когда она больше никому не нужна.
+fn unplan(id: &str) {
+    let mut all = PLANS.lock().unwrap();
+    if all.remove(id).is_some_and(|p| p.own) && !all.values().any(|p| p.own) {
+        plan::disable(&home().join("plan"));
+    }
+}
+
+fn plan_open(q: &Value) -> Res<Value> {
+    let (dir, id) = (room(q)?, q["id"].as_str().unwrap_or("").to_owned());
+    if !dir.is_dir() {
+        return Err("База на сервере уже отключена".into());
+    }
+    let (to, own) = match q["dir"].as_str().map(PathBuf::from) {
+        Some(d) if !allowed().contains(&d) => return Err("Выберите папку журнала на сервере ещё раз".into()),
+        Some(d) => (d, false),
+        None => (home().join("plan"), true),
+    };
+    let mut all = PLANS.lock().unwrap();
+    let on = all.get(&id).is_some_and(|p| p.own == own);
+    if own && !on {
+        plan::enable(&to)?;
+    }
+    let log = plan::Log::new(&to);
+    all.insert(id.clone(), Plans { log, own, at: Instant::now() });
+    drop(all);
+    if own && !on {
+        // Настройка действует на все окна 1С этого пользователя: забытой она остаться не должна.
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(10));
+                match PLANS.lock().unwrap().get(&id) {
+                    None => return,
+                    Some(p) if dir.is_dir() && p.at.elapsed() < Duration::from_secs(1800) => continue,
+                    Some(_) => {}
+                }
+                return unplan(&id);
+            }
+        });
+    }
+    Ok(json!({"on": on || !own}))
+}
+
+/// Дошла ли до журнала отметка, или сами планы. Остальные записи журнала с сервера не уходят.
+fn plan_read(q: &Value) -> Res<Value> {
+    let mut all = PLANS.lock().unwrap();
+    let p = all.get_mut(q["id"].as_str().unwrap_or("")).ok_or("Запись планов на сервере остановлена. Выполните запрос ещё раз")?;
+    p.at = Instant::now();
+    let mark = q["mark"].as_u64().unwrap_or(0);
+    if q["op"] == "plan.take" {
+        return Ok(p.log.collect(mark, q["count"].as_u64().unwrap_or(0).min(1000) as usize).into());
+    }
+    p.log.read();
+    Ok(p.log.reached(mark).into())
+}
+
 // ---------- внешние файлы ----------
+fn shelves() -> PathBuf {
+    home().join("copies")
+}
+
+/// Папка, которую человек выбрал в окне на сервере.
+fn folder(title: &str) -> Value {
+    #[cfg(debug_assertions)]
+    if let Some(p) = std::env::var_os("AI1C_PICK_DIR").map(PathBuf::from) {
+        allow(&p);
+        return json!(p);
+    }
+    rfd::FileDialog::new().set_title(title).pick_folder().map_or(Value::Null, |p| {
+        allow(&p);
+        json!(p)
+    })
+}
+
 static ALLOWED: Mutex<()> = Mutex::new(());
 
 /// Файлы, которые человек выбрал сам. Список живёт и после перезапуска агента.
@@ -454,7 +587,7 @@ fn look(path: &str) -> Res<Value> {
     let p = mine(path)?;
     let m = p.metadata().map_err(|e| format!("Файл на сервере не найден: {e}"))?;
     let t = m.modified().map_err(|e| e.to_string())?;
-    Ok(json!({"size": m.len(), "when": t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs(), "calm": t.elapsed().map_or(true, |e| e.as_millis() > 1000)}))
+    Ok(json!({"size": m.len(), "when": t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs(), "calm": t.elapsed().map_or(true, |e| e.as_millis() > 1000), "copies": keep::copies(&shelves(), &p).len()}))
 }
 
 /// Файл и его описание, разложенное платформой сервера.
@@ -465,13 +598,48 @@ fn read(path: &str) -> Res<Value> {
         return Err("Файл слишком большой, чтобы передать его через RDP".into());
     }
     let bytes = std::fs::read(&p).map_err(|e| format!("Файл на сервере не прочитан: {e}"))?;
+    v["files"] = json!(opened(&p, &bytes)?);
+    v["data"] = B64.encode(bytes).into();
+    Ok(v)
+}
+
+/// Новый файл до записи: прочитает ли его 1С и что в нём увидит.
+fn attempt(path: &str, q: &Value) -> Res<Value> {
+    let p = mine(path)?;
+    Ok(json!({"files": opened(&p, &sent(q)?)?}))
+}
+
+fn sent(q: &Value) -> Res<Vec<u8>> {
+    B64.decode(q["data"].as_str().unwrap_or("")).ok().filter(|b| !b.is_empty()).ok_or_else(|| "Файл пришёл повреждённым".into())
+}
+
+/// Записать файл на место прежнего, если его с тех пор не меняли. Прежний остаётся копией.
+fn save(path: &str, q: &Value) -> Res<Value> {
+    let (p, new) = (mine(path)?, sent(q)?);
+    let run = || {
+        let was = std::fs::read(&p).map_err(|e| format!("Файл на сервере не прочитан: {e}"))?;
+        if q["was"] != format!("{:016x}", keep::hash(&was)).as_str() {
+            return Err("Файл на сервере изменился. Посмотрите на изменения и сохраните ещё раз".into());
+        }
+        keep::store(&shelves(), &p, &was)?;
+        keep::place(&p, &was, &new)
+    };
+    // Отказ отличаем от обрыва связи: после обрыва файл мог и записаться.
+    match run() {
+        Ok(()) => look(path),
+        Err(e) => Ok(json!({"bad": e})),
+    }
+}
+
+/// Описание обработки, разложенное платформой.
+fn opened(p: &Path, bytes: &[u8]) -> Res<BTreeMap<String, String>> {
     let exe = platform::find(win::find_configurators().into_iter().next().and_then(win::exe)).ok_or("На сервере не найдена платформа 1С:Предприятие")?;
     let tmp = home().join(format!("read-{}", onec::uuid()));
     let run = || -> Res<BTreeMap<String, String>> {
         std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
         // Файл может быть открыт в Конфигураторе, поэтому 1С читает копию.
         let copy = tmp.join(format!("copy.{}", p.extension().unwrap_or_default().to_string_lossy()));
-        std::fs::write(&copy, &bytes).map_err(|e| e.to_string())?;
+        std::fs::write(&copy, bytes).map_err(|e| e.to_string())?;
         let to = tmp.join("x");
         std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
         onec::dump(&exe, &work(), &copy, &to.join("obj.xml"))?;
@@ -487,9 +655,7 @@ fn read(path: &str) -> Res<Value> {
     };
     let files = run();
     let _ = std::fs::remove_dir_all(&tmp);
-    v["files"] = json!(files?);
-    v["data"] = B64.encode(bytes).into();
-    Ok(v)
+    files
 }
 
 #[cfg(test)]

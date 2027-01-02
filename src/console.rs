@@ -41,6 +41,9 @@ struct Link {
     asked: bool,
     /// Номер сеанса 1С.
     session: u32,
+    /// Базу пришлось открыть без отладки: сервер 1С не пустил с ней. Здесь имя базы для памяти.
+    plain: bool,
+    place: String,
     /// База открыта на сервере по RDP.
     away: Option<std::sync::Arc<Away>>,
 }
@@ -112,8 +115,80 @@ fn age(p: &Path) -> Option<Duration> {
 }
 
 /// По чему узнаём сервер отладки: где база, какая и чем открыта.
+/// Ключи, с которыми 1С сразу открывает посредника.
+fn execute(dir: &Path, exe: &Path) -> String {
+    let bridge = dir.with_file_name(format!("ИИшница {VERSION} {}.epf", crate::platform::tag(exe)));
+    format!("/Execute \"{}\" /C \"ai1c={}\"", bridge.display(), dir.display())
+}
+
+/// Базы, которые сервер 1С с отладкой по HTTP не открывает.
+fn tcp_list() -> PathBuf {
+    update::local().join("console").join("tcp.txt")
+}
+
+fn tcp(key: &str) -> bool {
+    std::fs::read_to_string(tcp_list()).is_ok_and(|t| t.lines().any(|l| l == key))
+}
+
+fn set_tcp(key: &str, on: bool) {
+    if tcp(key) != on {
+        let mut all: Vec<String> = std::fs::read_to_string(tcp_list()).unwrap_or_default().lines().filter(|l| *l != key).map(str::to_owned).collect();
+        if on {
+            all.push(key.to_owned());
+        }
+        let _ = std::fs::write(tcp_list(), all.join("\n"));
+    }
+}
+
+/// Почему в этой базе нет отладки.
+pub const TCP: &str = "Сервер 1С открывает эту базу только с отладкой по протоколу TCP, а помощник умеет HTTP. Код и запросы работают, точки останова нет. Чтобы включить отладку, администратор запускает службу сервера 1С с ключами -debug -http, а в Конфигураторе выбирают отладку по HTTP. Потом отключите базу в помощнике и запустите отладку снова";
+
 fn place(computer: Option<&str>, key: &str, exe: &Path) -> String {
     format!("{}|{key}|{}", computer.unwrap_or(""), crate::platform::tag(exe))
+}
+
+/// Папка журнала файловых баз этого компьютера.
+pub fn plans() -> PathBuf {
+    update::local().join("console").join("plan")
+}
+
+/// Журнал с планами: здесь или на сервере. Папка бывает сетевой, поэтому читаем в стороне от остальной работы.
+enum Journal {
+    Near(dbms::Log),
+    Far(std::sync::Arc<Away>),
+}
+
+impl Journal {
+    /// Второе значение: идёт ли уже запись.
+    async fn open(away: &Option<std::sync::Arc<Away>>, dir: &Path, chosen: bool) -> Result<(Self, bool), String> {
+        if let Some(a) = away {
+            let v = a.plan("plan.open", json!({"dir": chosen.then_some(dir)})).await?;
+            return Ok((Self::Far(a.clone()), v["on"] == true));
+        }
+        let dir = dir.to_owned();
+        Ok((Self::Near(aside(move || dbms::Log::new(&dir)).await), true))
+    }
+    async fn reached(&mut self, mark: u64) -> Result<bool, String> {
+        match self {
+            Self::Near(l) => {
+                let mut log = std::mem::take(l);
+                let (log, yes) = aside(move || { log.read(); let yes = log.reached(mark); (log, yes) }).await;
+                *l = log;
+                Ok(yes)
+            }
+            Self::Far(a) => Ok(a.plan("plan.more", json!({"mark": mark})).await? == true),
+        }
+    }
+    async fn collect(&self, mark: u64, count: usize) -> Result<Vec<Value>, String> {
+        match self {
+            Self::Near(l) => Ok(l.collect(mark, count)),
+            Self::Far(a) => Ok(a.plan("plan.take", json!({"mark": mark, "count": count})).await?.as_array().cloned().unwrap_or_default()),
+        }
+    }
+}
+
+async fn aside<T: Send + Default + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f).await.unwrap_or_default()
 }
 
 impl Console {
@@ -184,7 +259,8 @@ impl Console {
         }
         let note = home.join(NOTE);
         let _ = std::fs::remove_file(&note);
-        let link = Link { dir: dir.clone(), exe: exe.to_owned(), base: base.to_owned(), since: Instant::now(), seen: false, looked: Instant::now(), ran: window.is_some(), gone: Some(Instant::now()).filter(|_| window.is_none()), debug: debug.clone(), window, pid: window.map_or(0, |w| w.thread_pid().1), asked: false, session: 0, away: None };
+        let key = place(None, &start::key(base), exe);
+        let link = Link { dir: dir.clone(), exe: exe.to_owned(), base: base.to_owned(), since: Instant::now(), seen: false, looked: Instant::now(), ran: window.is_some(), gone: Some(Instant::now()).filter(|_| window.is_none()), debug: debug.clone(), window, pid: window.map_or(0, |w| w.thread_pid().1), asked: false, session: 0, plain: debug.is_none() && tcp(&key), place: key, away: None };
         if let Some(w) = window {
             std::fs::write(&note, format!("\u{feff}{}", dir.display())).map_err(|e| e.to_string())?;
             if let Err(e) = crate::win::drop_file(w, &bridge) {
@@ -195,7 +271,7 @@ impl Console {
             *self.link.lock().unwrap() = Some(link);
             return Ok(());
         }
-        start::launch(exe, "ENTERPRISE", base, &format!("/Execute \"{}\" /C \"ai1c={}\"{}", bridge.display(), dir.display(), debug.as_ref().map_or(String::new(), |d| format!(" {}", d.keys()))))?;
+        start::launch(exe, "ENTERPRISE", base, &format!("{}{}", execute(&dir, exe), debug.as_ref().map_or(String::new(), |d| format!(" {}", d.keys()))))?;
         *self.link.lock().unwrap() = Some(link);
         Ok(())
     }
@@ -206,9 +282,12 @@ impl Console {
         self.close();
         let turn = self.turn.load(SeqCst);
         let ready = away::prepare(server, base, window, VERSION, BRIDGE, |version, note| bridge_files(version, note))?;
+        let key = place(Some(&ready.server.computer), &ready.key, &ready.exe);
+        let plain = !debug && tcp(&key);
         // Как и здесь: новое окно сразу готово к отладке, а если она не запустилась, база всё равно откроется.
         let session = match window {
             Some(_) => None,
+            None if plain => None,
             None => match tokio::runtime::Handle::current().block_on(self.server(Some(ready.server.clone()), &ready.exe, &ready.key, &ready.alias)) {
                 Err(e) if debug => return Err(e),
                 d => d.ok(),
@@ -233,8 +312,18 @@ impl Console {
             let _ = std::fs::remove_dir_all(&dir);
             return Err("Подключение отменено".into());
         }
-        *self.link.lock().unwrap() = Some(Link { dir, exe, base: base.to_owned(), since: Instant::now(), seen: false, looked: Instant::now(), ran: window.is_some(), gone: Some(Instant::now()).filter(|_| window.is_none()), debug: session, window: None, pid: 0, asked: false, session: 0, away: Some(away) });
+        *self.link.lock().unwrap() = Some(Link { dir, exe, base: base.to_owned(), since: Instant::now(), seen: false, looked: Instant::now(), ran: window.is_some(), gone: Some(Instant::now()).filter(|_| window.is_none()), debug: session, window: None, pid: 0, asked: false, session: 0, plain, place: key, away: Some(away) });
         Ok(())
+    }
+
+    /// Эту базу прошлый раз пустили только без отладки.
+    pub fn tcp(&self, exe: &Path, base: &str) -> bool {
+        tcp(&place(None, &start::key(base), exe))
+    }
+
+    /// База открыта без отладки, потому что с ней сервер 1С не пускает.
+    pub fn plain(&self) -> bool {
+        self.link.lock().unwrap().as_ref().is_some_and(|l| l.plain)
     }
 
     fn away(&self) -> Option<std::sync::Arc<Away>> {
@@ -306,7 +395,7 @@ impl Console {
             let base = link.take().unwrap().base.clone();
             self.planning.store(false, SeqCst);
             *self.late.lock().unwrap() = None;
-            dbms::disable();
+            dbms::disable(&plans());
             return json!({"state": "none", "lost": base});
         }
         // Новая отметка появляется, только когда прошлый код закончился.
@@ -337,6 +426,16 @@ impl Console {
                 return json!({"state": "none", "failed": base, "why": why});
             }
         }
+        // Сервер 1С настроен на другой протокол отладки: открываем базу без неё.
+        if about.is_none() && l.debug.is_some() && l.window.is_none() {
+            let plain = match &l.away {
+                Some(a) => a.plain(),
+                None => crate::win::drop_held(&l.dir.file_name().unwrap_or_default().to_string_lossy()) && start::launch(&l.exe, "ENTERPRISE", &l.base, &execute(&l.dir, &l.exe)).is_ok(),
+            };
+            if plain {
+                (l.debug, l.plain, l.gone) = (None, true, Some(Instant::now()));
+            }
+        }
         let asking = about.is_none() && (l.window.is_some_and(crate::win::asking) || l.away.as_ref().is_some_and(|a| a.asking()));
         if asking && !std::mem::replace(&mut l.asked, true) {
             match (&l.away, l.window) {
@@ -354,7 +453,10 @@ impl Console {
                         l.base = a["base"].as_str().and_then(start::name_of).unwrap_or_else(|| w.title());
                     }
                 }
-                if l.debug.is_none() {
+                if l.session != 0 && !l.seen && l.window.is_none() && !l.away.as_ref().is_some_and(|a| a.attached()) {
+                    set_tcp(&l.place, l.plain);
+                }
+                if l.debug.is_none() && !l.plain {
                     self.known(l, &a);
                 }
                 json!({"state": "on", "known": l.away.as_ref().map_or_else(|| start::listed(&l.base), |a| a.listed), "server": server, "cut": l.away.as_ref().is_some_and(|a| a.cut()), "debug": l.debugged(), "attached": attached, "asked": l.asked, "base": l.base, "about": a, "working": working, "fresh": !std::mem::replace(&mut l.seen, true)})
@@ -369,7 +471,7 @@ impl Console {
         self.turn.fetch_add(1, SeqCst);
         self.planning.store(false, SeqCst);
         *self.late.lock().unwrap() = None;
-        dbms::disable();
+        dbms::disable(&plans());
         let link = self.link.lock().unwrap().take();
         if let Some(mut l) = link {
             // Отладку гасит тот, кто отключает базу, и до этого места.
@@ -1097,29 +1199,27 @@ impl Console {
 
     /// Запрос вместе с планом СУБД. Планы на сервере 1С пишет он сам, тогда `logs`: папка его журнала.
     pub async fn planned(&self, text: &str, params: Value, limit: u64, logs: Option<PathBuf>) -> Result<Value, String> {
-        if self.away().is_some() {
-            return Err("План запроса с базы на сервере пока не читается. Сам запрос выполняется как обычно".into());
-        }
         let server = self.state()["about"]["base"].as_str().is_some_and(|b| b.to_lowercase().starts_with("srvr"));
         if server && logs.is_none() {
             return Err("Для серверной базы план пишет сервер 1С. Настройте на нём журнал и укажите его папку".into());
         }
         let stop = self.stop.load(SeqCst);
-        let own = dbms::own();
-        let to = logs.clone().unwrap_or(own);
-        if !self.planning.load(SeqCst) {
-            if logs.is_none() {
+        let away = self.away();
+        let to = logs.clone().unwrap_or_else(plans);
+        let (mut log, on) = Journal::open(&away, &to, logs.is_some()).await?;
+        // Агент мог сам убрать настройку, если помощник долго молчал.
+        if !on || !self.planning.load(SeqCst) {
+            if logs.is_none() && away.is_none() {
                 dbms::enable(&to)?;
+                log = Journal::open(&away, &to, false).await?.0;
             }
             // Настройку журнала платформа перечитывает раз в минуту.
-            let mut log = dbms::Log::open(&to).await;
             let t = Instant::now();
             loop {
                 let mark = self.n.fetch_add(1, SeqCst) * 1000 + 7_000_000_000;
                 self.run(&json!({"what": "query", "parts": [], "params": [], "limit": 1, "rollback": false, "mark": mark}), None).await?;
                 tokio::time::sleep(Duration::from_millis(2500)).await;
-                log = log.more().await;
-                if log.reached(mark) {
+                if log.reached(mark).await? {
                     break;
                 }
                 if self.stop.load(SeqCst) != stop {
@@ -1131,7 +1231,7 @@ impl Console {
             }
             self.planning.store(true, SeqCst);
         }
-        let mut log = dbms::Log::open(&to).await;
+        let (mut log, _) = Journal::open(&away, &to, logs.is_some()).await?;
         let mut v = self.ask(text, params, limit, true).await?;
         let mark = v["mark"].as_u64().unwrap_or(0);
         let count = split(text).len();
@@ -1139,13 +1239,12 @@ impl Console {
         let done = v["parts"].as_array().map_or(0, |p| p.len()).min(count);
         let t = Instant::now();
         loop {
-            log = log.more().await;
-            if log.reached(mark + done as u64) || t.elapsed() > QUIET {
+            if log.reached(mark + done as u64).await? || t.elapsed() > QUIET {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
-        let mut plans = log.collect(mark, done);
+        let mut plans = log.collect(mark, done).await?;
         let used = dbms::tables(&plans);
         if !used.is_empty()
             && let Ok(n) = self.run(&json!({"what": "names", "tables": used}), None).await

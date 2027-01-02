@@ -29,11 +29,6 @@ pub fn settings(to: &str) -> String {
     format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{OURS}\n<config xmlns=\"http://v8.1c.ru/v8/tech-log\">\n  <log location=\"{to}\" history=\"1\">\n{events}    <property name=\"all\"/>\n  </log>\n  <plansql/>\n</config>\n")
 }
 
-/// Папка журнала файловых баз.
-pub fn own() -> PathBuf {
-    crate::update::local().join("console").join("plan")
-}
-
 /// Включить запись. Платформа перечитывает настройку сама, раз в минуту.
 pub fn enable(to: &Path) -> Result<(), String> {
     let p = place().ok_or("Не найдена папка профиля")?;
@@ -46,9 +41,9 @@ pub fn enable(to: &Path) -> Result<(), String> {
     std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::write(&p, settings(&to.display().to_string()))).map_err(|e| format!("Настройка журнала не записана: {e}"))
 }
 
-/// Убрать настройку и сами журналы: в них тексты запросов к базе.
-pub fn disable() {
-    let _ = std::fs::remove_dir_all(own());
+/// Убрать настройку и сами журналы из папки `own`: в них тексты запросов к базе.
+pub fn disable(own: &Path) {
+    let _ = std::fs::remove_dir_all(own);
     if let Some(p) = place()
         && std::fs::read(&p).is_ok_and(|t| onec::decode(&t).contains(OURS))
     {
@@ -108,25 +103,11 @@ pub struct Log {
 }
 
 impl Log {
-    pub async fn open(dir: &Path) -> Self {
-        let dir = dir.to_owned();
-        aside(move || Self::new(&dir)).await
-    }
-
-    fn new(dir: &Path) -> Self {
+    pub fn new(dir: &Path) -> Self {
         let mut me = Self { dir: dir.to_owned(), ..Default::default() };
         // Размер берём у самого файла: в списке папки Windows обновляет его не сразу.
         me.seen = me.files().into_iter().map(|f| { let n = std::fs::File::open(&f).and_then(|f| f.metadata()).map_or(0, |m| m.len()); (f, n) }).collect();
         me
-    }
-
-    /// Дочитать новое.
-    pub async fn more(mut self) -> Self {
-        aside(move || {
-            self.read();
-            self
-        })
-        .await
     }
 
     /// Файлы называются по часу, пишется только последний. Прошлый берём из-за смены часа.
@@ -141,7 +122,8 @@ impl Log {
         .collect()
     }
 
-    fn read(&mut self) {
+    /// Дочитать новое.
+    pub fn read(&mut self) {
         use std::io::{Read, Seek, SeekFrom};
         for p in self.files() {
             let from = self.seen.entry(p.clone()).or_default();
@@ -177,11 +159,6 @@ impl Log {
             all.get(a + 1..b).unwrap_or_default().iter().filter(|e| e.context.contains(RUN)).map(|e| json!({"sql": e.sql.trim(), "plan": e.plan.trim(), "ms": e.us as f64 / 1000.0, "notes": notes(&e.plan)})).collect()
         }).collect()
     }
-}
-
-/// Папка журнала бывает сетевой, поэтому читаем в стороне от остальной работы.
-async fn aside<T: Send + Default + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio::task::spawn_blocking(f).await.unwrap_or_default()
 }
 
 /// Физические имена таблиц в запросах.

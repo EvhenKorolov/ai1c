@@ -137,6 +137,12 @@ pub fn launch(exe: &Path, mode: &str, base: &str, extra: &str) -> Result<(), Str
     std::process::Command::new(exe).raw_arg(format!("{mode} {} {extra}", target(base))).spawn().map(drop).map_err(|e| format!("1С не запустилась: {e}"))
 }
 
+/// Запустить Конфигуратор с заданием и получить его процесс. `exe`: сама 1cv8.exe, а не программа запуска.
+#[allow(dead_code)]
+pub fn designer(exe: &Path, base: &str, extra: &str) -> Result<std::process::Child, String> {
+    std::process::Command::new(exe).raw_arg(format!("DESIGNER {} {extra}", target(base))).spawn().map_err(|e| format!("1С не запустилась: {e}"))
+}
+
 /// Открыть базу в конфигураторе.
 pub fn open(base: &str) -> Result<(), String> {
     launch(&self::platform(base, None).ok_or(platform::NONE)?, "DESIGNER", base, "")

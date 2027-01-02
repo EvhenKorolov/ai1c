@@ -237,6 +237,9 @@ impl Shared {
             "con.debug" => {
                 self.rt.spawn(async move {
                     let run = async {
+                        if me.console.plain() {
+                            return Err(crate::console::TCP.to_owned());
+                        }
                         let (exe, connect) = me.console.opened().ok_or("База не подключена")?;
                         let d = match me.console.debug() {
                             Some(d) => d,
@@ -277,6 +280,7 @@ impl Shared {
                         let alias = crate::start::alias(&base);
                         let session = match server.as_str() {
                             // Отладка понадобится позже, а окно открываем один раз. Без неё база тоже откроется.
+                            "" if !debug && me.console.tcp(&exe, &base) => None,
                             "" => match me.console.server(None, &exe, &crate::start::key(&base), &alias).await {
                                 Err(e) if debug => return Err(e),
                                 d => d.ok(),
@@ -398,21 +402,40 @@ impl Shared {
                 let run = || {
                     let s = crate::far::Server::find(arg["far"].as_str().unwrap_or(""))?;
                     let p = s.desk(json!({"op": "file.pick"}), Duration::from_secs(600))?;
-                    p.as_str().map_or(Ok(Value::Null), |p| read_far(&s, p).map(Value::from))
+                    p.as_str().map_or(Ok(Value::Null), |p| crate::around::read_far(&crate::around::folder(), &s, p).map(Value::from))
                 };
                 reply(run());
             })),
+            // Выгрузка конфигурации с сервера: база там или готовая папка, которую человек выберет в окне на сервере.
+            "cfg.start" => drop(self.rt.spawn_blocking(move || {
+                let run = || {
+                    let s = crate::far::Server::find(arg["far"].as_str().unwrap_or(""))?;
+                    let base = arg["name"].as_str().unwrap_or("").to_owned();
+                    let folder = match base.is_empty() {
+                        true => s.desk(json!({"op": "cfg.folder"}), Duration::from_secs(600))?.as_str().unwrap_or("").to_owned(),
+                        false => String::new(),
+                    };
+                    if base.is_empty() && folder.is_empty() {
+                        return Ok(json!(false));
+                    }
+                    crate::haul::start(s, base, folder, move |p| me.send(Ev::Folder(p)))?;
+                    Ok(json!(true))
+                };
+                reply(run());
+            })),
+            "cfg.state" => reply(Ok(crate::haul::state())),
+            "cfg.stop" => {
+                crate::haul::stop();
+                reply(Ok(Value::Null));
+            }
+            // Папка журнала сервера 1С, которую видно с сервера, где работает агент.
+            "con.planfolder" => drop(self.rt.spawn_blocking(move || reply(me.console.far().ok_or_else(|| "База на сервере не подключена".to_owned()).and_then(|s| s.desk(json!({"op": "plan.folder"}), Duration::from_secs(600)))))),
             "far.folder" => drop(self.rt.spawn_blocking(move || reply(crate::far::Server::find(arg["far"].as_str().unwrap_or("")).and_then(|s| s.desk(json!({"op": "file.pick", "folder": true}), Duration::from_secs(600)))))),
             // Файл сохранили в конфигураторе: перечитываем состав.
             "outer.fresh" => drop(self.rt.spawn_blocking(move || {
                 let at = crate::around::folder();
-                if let Some((pc, path, size, when)) = crate::around::far(&at, arg["file"].as_str().unwrap_or("")) {
-                    // Без связи с сервером остаётся прежний состав.
-                    let fresh = crate::far::Server::named(&pc).and_then(|s| Some((s.desk(json!({"op": "file.look", "path": path}), Duration::from_secs(10)).ok()?, s)));
-                    return reply(match fresh {
-                        Some((v, s)) if v["calm"] == true && (v["size"] != size || v["when"] != when) => read_far(&s, &path).map(|_| json!(true)),
-                        _ => Ok(json!(false)),
-                    });
+                if crate::around::far(&at, arg["file"].as_str().unwrap_or("")).is_some() {
+                    return reply(crate::around::renew_far(&at, arg["file"].as_str().unwrap_or("")).map(Value::from));
                 }
                 reply(match crate::around::stale(&at, arg["file"].as_str().unwrap_or("")) {
                     Some(p) => me.read_outer(&p).map(|_| json!(true)),
@@ -641,12 +664,6 @@ impl Shared {
         let link = self.engine.link(Role::Fim, &cfg.local_completion, cfg.gpu, |_| ()).await?;
         local::complete(link, project_dir(&cfg).as_deref(), ctx, |_| ()).await
     }
-}
-
-/// Прочитать обработку, которую выбрали на сервере.
-fn read_far(s: &crate::far::Server, path: &str) -> Result<String, String> {
-    let v = s.desk(json!({"op": "file.read", "path": path}), Duration::from_secs(300))?;
-    crate::around::add_far(&crate::around::folder(), &s.computer, path, &v)
 }
 
 /// Реквизиты объекта, в модуле которого стоит запускаемый код.

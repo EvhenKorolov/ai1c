@@ -2,19 +2,19 @@
 //!
 //! Файл обработки это папка 1С: части с заголовками, большинство сжато. Меняем только часть с модулем,
 //! остальные переносим байт в байт, поэтому ссылочные типы, макеты и формы остаются прежними.
-use crate::around;
-use crate::patch;
+use crate::far::Server;
+use crate::keep::{copies, place, shelf, store, undo as restore};
+use crate::{around, keep, patch};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const NONE: usize = 0x7fff_ffff;
 const MARK: [u8; 4] = [0xff, 0xff, 0xff, 0x7f];
 const LIMIT: u64 = 200_000_000;
 const ODD: &str = "Такой файл помощник записывать не умеет";
-/// Сколько прежних файлов хранить для каждой обработки.
-const KEEP: usize = 20;
 
 #[derive(Clone)]
 struct Item {
@@ -268,6 +268,10 @@ fn merged(module: &str, code: &str) -> String {
     lines.join("\n").trim_start_matches('\n').to_owned() + "\n"
 }
 
+fn old_agent(pc: &str) -> String {
+    format!("Агент на сервере {pc} старой версии: записывать файлы он не умеет. Закройте его и запустите там ai1c-agent.exe из этой версии помощника")
+}
+
 struct Plan {
     file: PathBuf,
     part: Part,
@@ -276,14 +280,25 @@ struct Plan {
     old: String,
     /// Сюда 1С выгружает этот же модуль.
     seen: PathBuf,
+    /// Файл лежит на сервере: сервер, путь к модулю в разобранном описании и сколько там прежних копий.
+    far: Option<(Server, String, usize)>,
+}
+
+impl Plan {
+    fn name(&self) -> String {
+        self.file.file_name().unwrap_or_default().to_string_lossy().into_owned()
+    }
+    fn label(&self) -> String {
+        match &self.far {
+            Some((s, _, _)) => format!("{}: {}", s.computer, self.file.display()),
+            None => self.file.display().to_string(),
+        }
+    }
 }
 
 /// Модуль, к которому относится код: по названию контекста, а если оно общее, по самому коду.
 fn plan(s: &crate::types::Scope) -> Result<Plan, String> {
     let outer = s.outer.clone().ok_or("Выберите внешнюю обработку или отчёт кнопкой «Контекст»: без этого неизвестно, в какой файл писать")?;
-    if let Some(s) = outer.server() {
-        return Err(format!("Файл лежит на сервере {s}, записать в него отсюда пока нельзя. Вставьте код в Конфигуратор на сервере и сохраните обработку там"));
-    }
     let file = outer.file().ok_or("Файл этой обработки неизвестен. Выберите его заново кнопкой «Контекст»")?;
     let bytes = std::fs::read(&file).map_err(|e| format!("Файл {} не прочитан: {e}", file.display()))?;
     let uuid = |p: PathBuf| Some(std::fs::read_to_string(p).ok()?.split_once("<Form uuid=\"")?.1.split_once('"')?.0.to_owned());
@@ -297,7 +312,12 @@ fn plan(s: &crate::types::Scope) -> Result<Plan, String> {
         None => (Part::Object(whole(&bytes).ok_or(ODD)?), "Модуль объекта".to_owned(), outer.dir.join("Ext/ObjectModule.bsl")),
     };
     let old = module(&bytes, &part, None)?.0;
-    Ok(Plan { file, part, title, bytes, old, seen })
+    let Some((pc, path)) = outer.far() else { return Ok(Plan { file, part, title, bytes, old, seen, far: None }) };
+    let s = Server::named(&pc).ok_or_else(|| format!("Файл лежит на сервере {pc}, а связи с ним нет. Подключитесь к нему снова и запустите там агент"))?;
+    let v = s.desk(json!({"op": "file.look", "path": path}), Duration::from_secs(20))?;
+    let n = v["copies"].as_u64().ok_or_else(|| old_agent(&pc))? as usize;
+    let rel = seen.strip_prefix(outer.dir.parent().unwrap_or(Path::new(""))).map_err(|_| lost)?.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
+    Ok(Plan { file: path.into(), part, title, bytes, old, seen, far: Some((s, rel, n)) })
 }
 
 /// Что изменится в файле: человек решает до записи.
@@ -317,10 +337,10 @@ pub fn look(s: &crate::types::Scope) -> Result<Value, String> {
     let inside: HashSet<usize> = new.iter().flat_map(|m| m.from..m.to).collect();
     let loose = code.lines().enumerate().filter(|(i, l)| !inside.contains(i) && !l.trim().is_empty() && !["//", "#"].iter().any(|p| l.trim_start().starts_with(p))).count();
     Ok(json!({
-        "file": p.file, "name": p.file.file_name().map(|n| n.to_string_lossy()), "part": p.title,
+        "file": p.label(), "name": p.name(), "part": p.title,
         "was": p.old.lines().count(), "now": code.lines().count(), "methods": new.len(),
         "lost": lost, "added": added, "changed": changed, "loose": loose,
-        "same": same(&p.old, &code), "copies": copies(&p.file).len(),
+        "same": same(&p.old, &code), "copies": match &p.far { Some((_, _, n)) => *n, None => copies(&shelves(), &p.file).len() },
     }))
 }
 
@@ -331,43 +351,8 @@ pub fn text(s: &crate::types::Scope) -> Result<Value, String> {
 }
 
 // ---------- запись ----------
-fn shelf(file: &Path) -> PathBuf {
-    let hash = file.to_string_lossy().to_lowercase().bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
-    crate::update::local().join("copies").join(format!("{}-{:08x}", file.file_stem().unwrap_or_default().to_string_lossy(), hash as u32))
-}
-
-/// Прежние файлы, последний сверху.
-pub fn copies(file: &Path) -> Vec<PathBuf> {
-    let mut all: Vec<PathBuf> = std::fs::read_dir(shelf(file)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "epf" || x == "erf")).collect();
-    all.sort();
-    all.reverse();
-    all
-}
-
-fn store(file: &Path, bytes: &[u8]) -> Result<(), String> {
-    let dir = shelf(file);
-    let ext = file.extension().map_or("epf".into(), |e| e.to_string_lossy().to_lowercase());
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-    std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(format!("{now}.{ext}")), bytes)).map_err(|e| format!("Копия прежнего файла не сохранилась, поэтому файл не изменён: {e}"))?;
-    for old in copies(file).into_iter().skip(KEEP) {
-        let _ = std::fs::remove_file(old);
-    }
-    Ok(())
-}
-
-/// Файл меняется целиком: рядом пишется новый и встаёт на место прежнего.
-fn place(file: &Path, was: &[u8], new: &[u8]) -> Result<(), String> {
-    let near = file.with_file_name(format!(".{}.{}.tmp", file.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
-    let run = || -> Result<(), String> {
-        std::fs::write(&near, new).map_err(|e| format!("В папку файла не записать: {e}"))?;
-        if std::fs::read(file).map_err(|e| e.to_string())? != was {
-            return Err("Файл только что изменили в другой программе. Посмотрите на изменения и сохраните ещё раз".into());
-        }
-        std::fs::rename(&near, file).map_err(|e| format!("Файл занят: закройте его в конфигураторе и повторите. {e}"))
-    };
-    let r = run();
-    let _ = std::fs::remove_file(&near);
-    r
+fn shelves() -> PathBuf {
+    crate::update::local().join("copies")
 }
 
 /// Записать код в файл. `whole`: модуль целиком, иначе только методы из редактора.
@@ -383,7 +368,10 @@ pub fn save(s: &crate::types::Scope, whole: bool, check: impl Fn(&Path) -> Resul
         return Ok(json!({"same": true}));
     }
     let bytes = replaced(&p.bytes, &p.part, &new)?;
-    store(&p.file, &p.bytes)?;
+    if let Some((s, rel, _)) = &p.far {
+        return send(s, &p, rel, &new, &bytes);
+    }
+    store(&shelves(), &p.file, &p.bytes)?;
     place(&p.file, &p.bytes, &bytes)?;
     // 1С должна увидеть ровно тот модуль, который мы записали, а не только открыть файл.
     let agreed = check(&p.file).and_then(|_| {
@@ -394,24 +382,39 @@ pub fn save(s: &crate::types::Scope, whole: bool, check: impl Fn(&Path) -> Resul
         let back = place(&p.file, &bytes, &p.bytes);
         return Err(match back {
             Ok(()) => format!("1С не приняла новый файл, прежний возвращён. {e}"),
-            Err(b) => format!("1С не приняла новый файл, а вернуть прежний не вышло: {b}. Копия лежит в {}. {e}", shelf(&p.file).display()),
+            Err(b) => format!("1С не приняла новый файл, а вернуть прежний не вышло: {b}. Копия лежит в {}. {e}", shelf(&shelves(), &p.file).display()),
         });
     }
-    Ok(json!({"name": p.file.file_name().map(|n| n.to_string_lossy()), "part": p.title}))
+    Ok(json!({"name": p.name(), "part": p.title}))
+}
+
+/// Записать файл на сервере. Новый файл сначала читает 1С сервера, и только потом он встаёт на место прежнего.
+fn send(s: &Server, p: &Plan, rel: &str, new: &str, bytes: &[u8]) -> Result<Value, String> {
+    use base64::Engine;
+    let path = p.file.to_string_lossy();
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let mut v = s.desk(json!({"op": "file.try", "path": path, "data": data}), Duration::from_secs(300)).map_err(|e| format!("1С на сервере не приняла новый файл, прежний не изменён. {e}"))?;
+    let got = v["files"][rel].as_str().unwrap_or("").trim_start_matches('\u{feff}').replace('\r', "");
+    if !same(got.trim(), new.trim()) {
+        return Err("В прочитанном файле оказался другой текст модуля, прежний файл не изменён".into());
+    }
+    let now = s.desk(json!({"op": "file.save", "path": path, "was": format!("{:016x}", keep::hash(&p.bytes)), "data": data}), Duration::from_secs(120)).map_err(|e| format!("Ответ о записи не получен, проверьте файл на сервере: {e}")).and_then(|v| v["bad"].as_str().map_or(Ok(v.clone()), |e| Err(e.to_owned())))?;
+    (v["size"], v["when"], v["data"]) = (now["size"].clone(), now["when"].clone(), data.into());
+    // Файл уже записан: если состав не обновился, его перечитают чуть позже.
+    let _ = around::add_far(&around::folder(), &s.computer, &path, &v);
+    Ok(json!({"name": p.name(), "part": p.title}))
 }
 
 /// Вернуть последнюю копию. Нынешний файл тоже остаётся копией, поэтому возврат можно отменить.
 pub fn undo(at: &Path, id: &str, check: impl Fn(&Path) -> Result<(), String>) -> Result<Value, String> {
-    if around::far(at, id).is_some() {
-        return Err("Файл лежит на сервере, отсюда он не менялся".into());
+    if let Some((pc, path, ..)) = around::far(at, id) {
+        let s = Server::named(&pc).ok_or_else(|| format!("Файл лежит на сервере {pc}, а связи с ним нет. Подключитесь к нему снова и запустите там агент"))?;
+        s.desk(json!({"op": "file.undo", "path": path}), Duration::from_secs(60))?;
+        around::read_far(at, &s, &path)?;
+        return Ok(json!(Path::new(&path).file_name().map(|n| n.to_string_lossy())));
     }
     let file = around::file(at, id).ok_or("Файл этой обработки неизвестен")?;
-    let now = std::fs::read(&file).map_err(|e| format!("Файл не прочитан: {e}"))?;
-    let last = copies(&file).into_iter().find(|p| std::fs::read(p).is_ok_and(|b| b != now)).ok_or("Прежних копий этого файла нет")?;
-    let was = std::fs::read(&last).map_err(|e| e.to_string())?;
-    store(&file, &now)?;
-    place(&file, &now, &was)?;
-    let _ = std::fs::remove_file(&last);
+    restore(&shelves(), &file)?;
     check(&file)?;
     Ok(json!(file.file_name().map(|n| n.to_string_lossy())))
 }
@@ -560,7 +563,7 @@ mod tests {
         undo(&objects, &id, check).unwrap();
         // Второй возврат отменяет первый: снова файл с изменённым методом.
         assert!(text(&scope("", "Модуль объекта")).unwrap()["text"].as_str().unwrap().contains("иначе"));
-        std::fs::remove_dir_all(shelf(&epf)).unwrap();
+        std::fs::remove_dir_all(shelf(&shelves(), &epf)).unwrap();
         std::fs::remove_dir_all(at).ok();
     }
 }

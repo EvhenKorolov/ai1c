@@ -235,6 +235,32 @@ pub fn started_with(mark: &str) -> bool {
     }
 }
 
+/// «Ожидание запуска»: 1С не пустили в базу, и она ждёт, пока станет можно.
+pub fn holds(title: &str) -> bool {
+    ["Ожидание запуска", "Очікування запуску", "Waiting to start up"].iter().any(|t| title.starts_with(t))
+}
+
+/// Закрыть 1С с этой пометкой, если она стоит на окне «Ожидание запуска». В базу она ещё не вошла.
+pub fn drop_held(mark: &str) -> bool {
+    use windows::Win32::System::Threading::{PROCESS_TERMINATE, TerminateProcess};
+    let held = |w: &Win| {
+        // Для живых проверок: у файловой базы такого окна не бывает.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("AI1C_HELD").is_some() && w.class().starts_with("V8") {
+            return true;
+        }
+        holds(&w.title())
+    };
+    let all = windows_where(|w| unsafe { IsWindowVisible(w.h()) }.as_bool() && held(&w));
+    let Some(pid) = all.into_iter().map(|w| w.thread_pid().1).find(|p| command_line(*p).is_some_and(|l| l.contains(mark))) else { return false };
+    unsafe {
+        let Ok(p) = OpenProcess(PROCESS_TERMINATE, false, pid) else { return false };
+        let ok = TerminateProcess(p, 1).is_ok();
+        let _ = CloseHandle(p);
+        ok
+    }
+}
+
 /// Показать главное окно 1С, которую запустили с этой пометкой.
 pub fn bring_started(mark: &str) {
     let ours = windows_where(|w| unsafe { IsWindowVisible(w.h()) }.as_bool() && w.class().starts_with("V8TopLevelFrame"));

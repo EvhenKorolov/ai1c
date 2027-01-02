@@ -17,6 +17,9 @@ mod deliver;
 #[cfg(test)]
 #[allow(dead_code)]
 mod desk;
+#[cfg(test)]
+#[allow(dead_code)]
+mod unload;
 mod edit;
 mod editor;
 mod engine;
@@ -28,7 +31,9 @@ mod held;
 mod help;
 mod hints;
 mod hw;
+mod haul;
 mod join;
+mod keep;
 mod journal;
 mod lint;
 mod local;
@@ -144,7 +149,7 @@ fn main() -> eframe::Result {
     };
     // После сбоя могла остаться запись планов запросов.
     if win::ONLY_PID.get().is_none() {
-        plan::disable();
+        plan::disable(&console::plans());
     }
     // Место уточнит поток стыковки, а размер сразу близок к нужному.
     let (c, _) = config::Config::load();
@@ -172,7 +177,7 @@ fn main() -> eframe::Result {
         let _ = demo;
         Ok(Box::new(app))
     }));
-    plan::disable();
+    plan::disable(&console::plans());
     // На сервере без видеокарты Direct3D может не запуститься: пробуем OpenGL в новой копии.
     if let Err(e) = &r {
         drop(_lock);

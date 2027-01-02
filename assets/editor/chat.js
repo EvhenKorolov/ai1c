@@ -60,6 +60,33 @@ function drawMode() {
   b.title = b.ariaLabel = title;
   swap(b, el('i.dot'), icon(S.far ? 'swap' : 'window', 14), el('span', { text }));
 }
+// ---------- выгрузка конфигурации с сервера ----------
+let haul = null, hauling = 0;
+async function haulBase() {
+  const list = await call('far.bases').catch(() => []);
+  const go = (far, name) => call('cfg.start', { far, name }).then(on => on && watchHaul()).catch(e => alarm(e.message));
+  openMenu($('mode'), ['Выгрузить конфигурацию с сервера и работать с ней', ...list.flatMap(s => [`База на ${s.name}`, ...(s.bad ? [['warn', 'Базы сервера не прочитаны', s.bad, () => alarm(s.bad)]] : [
+    ...s.list.map(([name, place]) => ['data', name, `Закройте её Конфигуратор. ${place}`, () => go(s.id, name)]),
+    ['folder', 'Готовая папка с выгрузкой', 'Если Конфигуратор закрывать нельзя: выгрузите в нём сами и выберите папку', () => go(s.id, '')]])])]);
+}
+async function watchHaul() {
+  clearTimeout(hauling);
+  const was = haul?.stage;
+  haul = await call('cfg.state').catch(() => null);
+  if (haul?.stage) { drawHaul(); if (['dump', 'list', 'copy'].includes(haul.stage)) hauling = setTimeout(watchHaul, 1000); else if (was !== haul.stage && haul.stage === 'done') Code.say('Выгрузка с сервера готова, состав берётся из неё'); }
+}
+function drawHaul() {
+  const b = $('haul'), h = haul, name = h && h.name.split('\\').filter(Boolean).at(-1);
+  b.hidden = !h?.stage;
+  if (b.hidden) return;
+  const spent = h.secs < 60 ? `${h.secs} с` : `${Math.floor(h.secs / 60)} мин`, hide = () => { haul = null; drawHaul(); };
+  const text = h.stage === 'dump' ? `1С на ${h.server} выгружает «${name}», ${spent}. Если она спросит пароль, введите его в окне на сервере. Большая конфигурация в первый раз занимает десятки минут`
+    : h.stage === 'list' ? `Сравниваю выгрузку «${name}» с прошлой, файлов: ${h.done}` : h.stage === 'copy' ? `Забираю выгрузку «${name}»: ${h.done} из ${h.total}`
+    : h.stage === 'done' ? `Выгрузка «${name}» готова. Помощник работает с ней, папку можно сменить в настройках, раздел «Конфигурация»` : h.why;
+  const over = h.stage === 'done' || h.stage === 'bad';
+  swap(b, icon(h.stage === 'bad' ? 'warn' : h.stage === 'done' ? 'check' : 'get', 17), el('span', { text: (h.cut && !over ? 'Связь с сервером прервалась, жду. ' : '') + text }), over ? tool('close', 'Скрыть', hide) : el('button', { onclick: () => call('cfg.stop') }, icon('stop', 15), 'Остановить'));
+}
+
 // Вход на сервер остаётся за человеком: помощник только открывает клиент RDP.
 const JOIN = 'Войдите на сервер и запустите там ai1c-agent.exe. Помощник подключится сам';
 async function join() {
@@ -76,7 +103,7 @@ $('mode').onclick = () => {
   openMenu($('mode'), [...part('Локально, на этом компьютере', list('')),
     ...links.flatMap(([pc, can]) => part(`RDP: ${pc}, связь есть${can ? '' : ', агент старой версии'}`, list(pc))),
     ...(lost ? [`RDP: ${S.far.name}, связи нет`] : []), ...(S.rdp && !links.length && !lost ? ['RDP: сервер не подключён'] : []),
-    null, ...(S.rdp ? [['plug', 'Подключиться к серверу', 'Через MultiRDP или клиент Windows', () => setTimeout(join, 150)]] : []), ['gear', S.rdp ? 'Настройки RDP' : 'Включить работу по RDP', 'Раздел «Запуск»', () => send({ type: 'settings' })]]);
+    null, ...(links.some(l => l[1]) ? [['get', 'Выгрузить конфигурацию с сервера', 'Состав объектов, поиск и проверки по всей конфигурации', () => setTimeout(haulBase, 150)]] : []), ...(S.rdp ? [['plug', 'Подключиться к серверу', 'Через MultiRDP или клиент Windows', () => setTimeout(join, 150)]] : []), ['gear', S.rdp ? 'Настройки RDP' : 'Включить работу по RDP', 'Раздел «Запуск»', () => send({ type: 'settings' })]]);
 };
 $('top').addEventListener('mousedown', e => { if (e.button === 0 && !e.target.closest('button')) send({ type: 'drag' }); });
 $('top').addEventListener('dblclick', e => { if (!e.target.closest('button') && !S.screens) send({ type: 'full', on: !S.full }); });

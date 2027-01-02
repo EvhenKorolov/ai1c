@@ -32,6 +32,8 @@ pub struct Away {
     dir: String,
     seen: Mutex<Seen>,
     over: AtomicBool,
+    /// Базу пришлось открыть без отладки.
+    plain: AtomicBool,
     /// Что уже передано: имя и хеш.
     sent: Mutex<HashMap<String, u64>>,
 }
@@ -79,7 +81,7 @@ impl Away {
     pub fn start(r: Ready, base: &str, mirror: &Path, debug: Option<&str>) -> Res<Arc<Self>> {
         let id = mirror.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let v = r.server.desk(json!({"op": "con.start", "exe": r.exe, "base": base, "window": r.window.map(|w| w.0), "id": id, "bridge": r.bridge, "debug": debug}), Duration::from_secs(30))?;
-        let me = Arc::new(Self { server: r.server, listed: r.listed, id, window: r.window, dir: v["dir"].as_str().unwrap_or("").to_owned(), seen: Mutex::new(Seen { alive: true, heard: Some(Instant::now()), ..Default::default() }), over: AtomicBool::new(false), sent: Default::default() });
+        let me = Arc::new(Self { server: r.server, listed: r.listed, id, window: r.window, dir: v["dir"].as_str().unwrap_or("").to_owned(), seen: Mutex::new(Seen { alive: true, heard: Some(Instant::now()), ..Default::default() }), over: AtomicBool::new(false), plain: AtomicBool::new(false), sent: Default::default() });
         let (a, to) = (me.clone(), mirror.to_owned());
         std::thread::spawn(move || a.pump(&to));
         Ok(me)
@@ -88,6 +90,12 @@ impl Away {
     /// Ещё одно окно той же базы под отладкой.
     pub fn another(&self, exe: &Path, base: &str, debug: Option<&str>) -> Res<()> {
         self.ask("con.another", json!({"exe": exe, "base": base, "debug": debug})).map(drop)
+    }
+
+    /// Планы запросов: журнал платформы агент читает на сервере.
+    pub async fn plan(self: &Arc<Self>, op: &'static str, rest: Value) -> Res<Value> {
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || me.ask(op, rest)).await.map_err(|e| e.to_string())?
     }
 
     fn ask(&self, op: &str, mut rest: Value) -> Res<Value> {
@@ -107,6 +115,9 @@ impl Away {
             if v["gone"] == true {
                 let _ = std::fs::write(to.join("closed.txt"), "1");
                 return;
+            }
+            if v["plain"] == true {
+                self.plain.store(true, SeqCst);
             }
             for f in v["files"].as_array().into_iter().flatten() {
                 let (Some(name), Some(stamp), Some(data)) = (f[0].as_str(), f[1].as_str(), f[2].as_str().and_then(|d| B64.decode(d).ok())) else { continue };
@@ -132,6 +143,9 @@ impl Away {
     /// О закрытой 1С судим, только пока сервер на связи.
     pub fn alive(&self) -> bool {
         self.cut() || self.seen.lock().unwrap().alive
+    }
+    pub fn plain(&self) -> bool {
+        self.plain.load(SeqCst)
     }
     pub fn asking(&self) -> bool {
         self.seen.lock().unwrap().asking
